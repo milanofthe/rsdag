@@ -6,8 +6,9 @@
 //! On the global rayon pool it would starve the latency-bound work that
 //! runs there: a worker waiting in a `join` steals a compile chunk and
 //! holds the caller's critical path for its duration. Compiles therefore
-//! run on threads of their own, half the machine by default, so a compile
-//! burst never owns every core either.
+//! run on threads of their own, half as many as the pool of the first
+//! caller has (the pool lent to it or else its current rayon pool), so a
+//! compile burst never owns every thread the host gave either.
 //!
 //! A thread runs one job at a time, start to end. The chunks of a compile
 //! in a job (`map`) are claimed one by one by the thread that compiles and
@@ -30,10 +31,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        (cores / 2).max(1)
-    })
+    *N.get_or_init(|| (rspool::rayon::threads() / 2).max(1))
 }
 
 /// Run `job` on a compile thread, alongside the jobs submitted before it:
