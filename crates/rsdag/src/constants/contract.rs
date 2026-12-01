@@ -4,18 +4,21 @@
 //! changes results; `tests/contract_snapshot.rs` asserts each one's exact
 //! value, so a change takes an edit there too, in the same commit.
 
-/// Argument above which `exp` is linearly extrapolated (a "limited exponential",
-/// SPICE `limexp`). `exp` overflows f64 near 709; compact models routinely drive
-/// the argument far past that on intermediate Newton iterates (out-of-range
-/// internal-node guesses), producing `inf`/`NaN` that poison the whole solve.
-/// Linearizing above this threshold keeps the value and its (constant) derivative
-/// finite with ample headroom against overflow, while leaving every physical
-/// evaluation -- exp arguments are O(10) at any real operating point -- bit-for-bit
-/// unchanged. 80 is the classic SPICE `limexp` knee. A consumer may limit
-/// earlier on its own (SANE linearizes junction exponentials at 40, its
-/// `EXP_VCRIT`); this one holds for every `exp`. See
+/// Argument above which `exp` is linearly extrapolated. `exp` overflows f64
+/// near 709, and compact models drive the argument far past that on
+/// intermediate Newton iterates (out-of-range guesses of internal nodes), which
+/// gives `inf`/`NaN` that poison the whole solve. The linear tail keeps the
+/// value and its (constant) derivative finite there. Below the limit `exp` is
+/// exact, and a model's own evaluation must stay below it: a surface-potential
+/// model takes `exp` of a potential over the thermal voltage, 135 at 3.5 V and
+/// room temperature, and PSP103 limits its own exponentials only at
+/// `ln(1e200) = 460.5`. The limit is the largest whole argument the
+/// evaluation of `exp` holds: its scale is built `2^EXP_SCALE_BIAS` too
+/// large, so it is finite up to `(1023 - EXP_SCALE_BIAS) ln 2 = 664.7`. A
+/// consumer may limit earlier on its own (SANE linearizes junction
+/// exponentials at 40, its `EXP_VCRIT`); this one holds for every `exp`. See
 /// [`unary_f64`](crate::semantics::unary_f64).
-pub const EXP_LIMIT: f64 = 80.0;
+pub const EXP_LIMIT: f64 = 664.0;
 
 /// Argument at or below which `ln` is clamped (so `ln(x<=0)` returns a finite,
 /// modest `ln(LN_FLOOR)` instead of `-inf`/`NaN` on an out-of-range Newton

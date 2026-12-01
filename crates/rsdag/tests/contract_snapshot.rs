@@ -24,9 +24,9 @@ fn bits(name: &str, v: f64, want: u64) {
 
 #[test]
 fn domain_guards() {
-    bits("EXP_LIMIT", EXP_LIMIT, 0x4054_0000_0000_0000);
+    bits("EXP_LIMIT", EXP_LIMIT, 0x4084_c000_0000_0000);
     bits("LN_FLOOR", LN_FLOOR, 0x39b4_484b_feeb_c2a0);
-    bits("EXP_AT_LIMIT", EXP_AT_LIMIT, 0x4725_5779_b984_f3eb);
+    bits("EXP_AT_LIMIT", EXP_AT_LIMIT, 0x7bce_e63f_6715_8979);
     bits("LN_AT_FLOOR", LN_AT_FLOOR, 0xc051_44f6_9ff9_ffc4);
     bits("EXP_UNDERFLOW", EXP_UNDERFLOW, 0xc087_4999_9999_999a);
 }
