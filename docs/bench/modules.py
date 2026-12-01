@@ -36,7 +36,7 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 sys.setrecursionlimit(100000)
 
-EXP_LIMIT = 80.0
+EXP_LIMIT = 664.0
 LN_FLOOR = 1e-30
 DC_VALUE_OF_DERIVATIVES_AND_TIME = 0.0
 JAX_SECONDS = 60

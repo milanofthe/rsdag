@@ -110,7 +110,7 @@ const EXEMPT: &[Exempt] = &[
 ];
 
 const CONTRACT: &[(&str, Contract)] = &[
-    ("EXP_LIMIT", Contract::Float(80.0)),
+    ("EXP_LIMIT", Contract::Float(664.0)),
     ("LN_FLOOR", Contract::Float(1e-30)),
     ("EXP_UNDERFLOW", Contract::Float(-745.2)),
     ("F64_EXP_BIAS", Contract::Int(1023)),

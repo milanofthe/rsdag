@@ -178,7 +178,7 @@ pub static EXP_TABLE: [u64; 256] = [
     0x3c5305c14160cc89, 0x43eff3c22b8f71f1,
 ];
 /// `exp(EXP_LIMIT)`, the slope of the linear tail.
-pub const EXP_AT_LIMIT: f64 = f64::from_bits(0x47255779b984f3eb);
+pub const EXP_AT_LIMIT: f64 = f64::from_bits(0x7bcee63f67158979);
 
 /// `ln`'s table: `N = 2^7` subintervals of `z`.
 pub const LN_TABLE_BITS: u32 = 7;
