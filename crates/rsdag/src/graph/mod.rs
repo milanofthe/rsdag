@@ -204,6 +204,10 @@ thread_local! {
     static POOL: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_pool() {
+    POOL.with(|p| *p.borrow_mut() = Vec::new());
+}
+
 pub(crate) struct Pooled<T: Default + 'static>(std::mem::ManuallyDrop<T>);
 
 impl<T: Default + 'static> Pooled<T> {
