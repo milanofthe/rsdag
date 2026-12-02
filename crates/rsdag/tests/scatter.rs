@@ -209,6 +209,55 @@ fn an_entry_evaluates_as_its_expansion_in_the_arena_and_on_a_tape() {
 }
 
 #[test]
+fn a_view_computes_the_entries_it_reads_and_what_they_read() {
+    const ENTRIES: usize = 3;
+    let mut g: Graph<F64> = Graph::new();
+    let f = common::exp_ln_device(&mut g, 2);
+    let bound = g.bind(f, &[]);
+    let (mut syms, mut args, mut at) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..INSTANCES {
+        let (x, xs) = sym(&mut g, &format!("x{i}"));
+        let (p, ps) = sym(&mut g, &format!("p{i}"));
+        args.extend([x, p]);
+        syms.extend([xs, ps]);
+        let entry = (i % ENTRIES) as u32;
+        at.extend([entry, ENTRIES as u32 + entry]);
+    }
+    let placement = Placement {
+        bound,
+        outs: &[0, 1],
+        args: &args,
+        at: &at,
+    };
+    let entries = g.scatter(2 * ENTRIES, &[placement]);
+    let inputs: Vec<f64> = (0..syms.len()).map(|k| 0.1 + 0.01 * k as f64).collect();
+    let lowered = Lowered::new(&g, &entries, &syms, None);
+    let kernel = |tape: &Tape| -> (u32, u32) {
+        let mut found = (0, 0);
+        for op in tape.ops() {
+            match *op {
+                Op::Sums { n, .. } => found.0 = n,
+                Op::Call { n_out, .. } => found.1 = n_out,
+                _ => {}
+            }
+        }
+        found
+    };
+    let all = lowered.tape(&g, &entries);
+    assert_eq!(kernel(&all), (2 * ENTRIES as u32, 2));
+    let of_the_first_output = lowered.tape(&g, &entries[..ENTRIES]);
+    assert_eq!(
+        kernel(&of_the_first_output),
+        (ENTRIES as u32, 1),
+        "the sums of the entries read, over the one output they read"
+    );
+    assert!(identical(
+        &run(&of_the_first_output, &inputs),
+        &run(&all, &inputs)[..ENTRIES]
+    ));
+}
+
+#[test]
 fn an_entry_and_a_call_read_one_instance() {
     let mut n = net();
     let call = n.g.call(n.f, 2, &n.first_site);
