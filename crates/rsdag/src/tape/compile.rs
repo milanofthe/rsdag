@@ -21,8 +21,9 @@
 //!
 //! Passes 1 and 2 serve every tape over one set of roots: a [`Lowered`]
 //! program is lowered once, and a tape of some of its roots is a view of
-//! it, the instructions those roots reach, its calls computing the outputs
-//! read ([`Program::narrow_calls`]), then passes 3 to 5 alone.
+//! it, the instructions those roots reach, its sums the entries read and
+//! its calls computing the outputs read ([`Program::retain_reachable`],
+//! [`Program::narrow_calls`]), then passes 3 to 5 alone.
 //!
 //! A compiled tape can be lifted back into its program ([`Tape::lift`]),
 //! which is how a transform of a tape (a specialization) is compiled.
@@ -812,29 +813,76 @@ impl Program {
 
     pub(super) fn retain_reachable(&mut self) {
         let m = self.insts.len();
-        let mut dead = vec![true; m];
-        let mut stack: Vec<u32> = self
-            .roots
-            .iter()
-            .filter_map(|r| match *r {
-                Ref::Value(i, _) => Some(i),
-                Ref::Input(_) => None,
+        let mut live = vec![false; m];
+        let mut entries_read: Vec<Option<Vec<bool>>> = (self.insts.iter())
+            .map(|inst| match inst.kind {
+                Kind::Sums { .. } => Some(vec![false; inst.n_out as usize]),
+                _ => None,
             })
             .collect();
+        let mut newly_read: Vec<Ref> = self.roots.clone();
         if let Some((kept_state_start, _)) = &self.state {
             let placed_in_kept_state = |i: &u32| kept_state_start[*i as usize] != u32::MAX;
-            stack.extend((0..m as u32).filter(placed_in_kept_state));
+            let kept = (0..m as u32).filter(placed_in_kept_state);
+            newly_read.extend(
+                kept.flat_map(|i| (0..self.insts[i as usize].n_out).map(move |o| Ref::Value(i, o))),
+            );
         }
-        while let Some(i) = stack.pop() {
-            if !std::mem::replace(&mut dead[i as usize], false) {
+        while let Some(r) = newly_read.pop() {
+            let Ref::Value(i, o) = r else {
                 continue;
+            };
+            let first_read = !std::mem::replace(&mut live[i as usize], true);
+            let ins = self.ins(i as usize);
+            match (&self.insts[i as usize].kind, &mut entries_read[i as usize]) {
+                (Kind::Sums { starts }, Some(read)) => {
+                    if !std::mem::replace(&mut read[o as usize], true) {
+                        let terms = starts[o as usize] as usize..starts[o as usize + 1] as usize;
+                        newly_read.extend_from_slice(&ins[terms]);
+                    }
+                }
+                _ if first_read => newly_read.extend_from_slice(ins),
+                _ => {}
             }
-            stack.extend(self.ins(i as usize).iter().filter_map(|r| match *r {
-                Ref::Value(j, _) if dead[j as usize] => Some(j),
-                _ => None,
-            }));
         }
-        self.compact(&dead, |r| r);
+        let mut entry_now: HashMap<u32, Vec<u32>> = HashMap::default();
+        for i in 0..m {
+            let Some(read) = entries_read[i]
+                .as_ref()
+                .filter(|r| live[i] && !r.iter().all(|&e| e))
+            else {
+                continue;
+            };
+            let Kind::Sums { starts } = &self.insts[i].kind else {
+                unreachable!("only sums count the entries read")
+            };
+            let (mut terms, mut kept_starts, mut now) = (Vec::new(), vec![0u32], Vec::new());
+            for (o, &is_read) in read.iter().enumerate() {
+                now.push(kept_starts.len() as u32 - 1);
+                if is_read {
+                    let of_entry = starts[o] as usize..starts[o + 1] as usize;
+                    terms.extend_from_slice(&self.ins(i)[of_entry]);
+                    kept_starts.push(terms.len() as u32);
+                }
+            }
+            let start = self.pool.len() as u32;
+            self.pool.extend_from_slice(&terms);
+            let inst = &mut self.insts[i];
+            inst.ins = (start, terms.len() as u32);
+            inst.n_out = kept_starts.len() as u32 - 1;
+            inst.kind = Kind::Sums {
+                starts: kept_starts.into(),
+            };
+            entry_now.insert(i as u32, now);
+        }
+        let dead: Vec<bool> = live.iter().map(|&l| !l).collect();
+        self.compact(&dead, |r| match r {
+            Ref::Value(i, o) => match entry_now.get(&i) {
+                Some(now) => Ref::Value(i, now[o as usize]),
+                None => r,
+            },
+            r => r,
+        });
     }
 
     pub(super) fn narrow_calls<K: Field>(&mut self, ctx: &Graph<K>, pure_inputs: Option<&[bool]>) {
