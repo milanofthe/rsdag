@@ -334,3 +334,17 @@ fn a_module_keeps_its_bindings() {
         bits(&eval(&g2, &roots, &env2))
     );
 }
+
+#[test]
+fn a_binding_names_what_it_binds() {
+    let mut g: Graph<F64> = Graph::new();
+    let f = device(&mut g);
+    let (c1, _) = sym(&mut g, "card.c1");
+    let (w, _) = sym(&mut g, "card.w");
+    let bound = g.bind(f, &[(CARD as u32 + 2, w), (3, c1)]);
+    let pairs = g.bindings(bound);
+    assert_eq!(pairs, [(3, c1), (CARD as u32 + 2, w)]);
+    assert_eq!(g.bind(f, &pairs), bound, "the same binding");
+    let none = g.bind(f, &[]);
+    assert!(g.bindings(none).is_empty());
+}
