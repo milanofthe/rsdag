@@ -3,10 +3,14 @@
 //! stage of independent calls to [`run_stage`], so gathering, phases,
 //! batches and stages have one implementation.
 //!
-//! A call works in three regions of its program's work buffer: the slots
-//! (its operands, outputs and instance states), the gather area (its
-//! arguments, group-major at the offset the tape gave it, apart from the
-//! other calls of its stage) and the scratch its bundle works in.
+//! A call works in the slots of its program's work buffer (its operands,
+//! outputs and instance states) and in the scratch its bundle works in.
+//! Its arguments are gathered group-major, a block of instances at a time
+//! into scratch of the thread that runs the block
+//! ([`CALL_BLOCK_VALUES`](crate::constants::CALL_BLOCK_VALUES)), so a
+//! call of many instances keeps no argument row per instance. Native code
+//! that gathers the arguments of a small call itself puts them in the
+//! gather area of the work buffer, at an offset of its own choice.
 //!
 //! A stateful call's states are a block of the slots ([`state_block`]): a
 //! row per instance, then the row each instance reads. Instances whose pure
@@ -28,6 +32,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHasher};
 use crate::extern_fn::{ExternBundle, Instances, Rows};
 
 use super::input_index;
+use crate::constants::CALL_BLOCK_VALUES;
 
 /// Which entry of its bundle a call runs, in the order a body's phases
 /// run.
@@ -136,15 +141,14 @@ pub struct Call<'a> {
     /// The operands (a slot, or a tagged input). The instances of a
     /// prolog can differ in the arguments at its own columns only.
     pub operands: Operands<'a>,
-    /// Whether the arguments were gathered already.
-    pub gathered: bool,
+    /// Where in the gather area the arguments are, group-major, when they
+    /// were gathered already; `None` for a call that gathers its operands.
+    pub gathered: Option<usize>,
     /// The argument each of an instance's `n_in` operands is, when an
     /// instance gathers only some (see [`Op::Call`](super::Op::Call));
     /// `None` for all, in order.
     pub places: Option<&'a [u32]>,
-    /// Where the arguments are in the gather area, the outputs and (a main
-    /// phase) the states among the slots.
-    pub args: usize,
+    /// Where the outputs and (a main phase) the states are among the slots.
     pub out: usize,
     pub state: usize,
     /// Ops it carries: its instances times its body's.
@@ -247,8 +251,8 @@ pub unsafe fn share_rows(c: &Call, slots: Shared, gather: Shared, inputs: &[f64]
     };
     let bits = |g: usize, k: usize| {
         let v = match c.gathered {
-            false => value(c.operands.rows[g * n_own + k]),
-            true => unsafe { gather.get(c.args + g * na + own[k] as usize) },
+            None => value(c.operands.rows[g * n_own + k]),
+            Some(at) => unsafe { gather.get(at + g * na + own[k] as usize) },
         };
         v.to_bits()
     };
@@ -300,34 +304,67 @@ unsafe fn run_part(
     groups: std::ops::Range<usize>,
     scratch: &mut [f64],
 ) {
-    let (na, no, b) = (c.n_args, c.n_out, c.bundle);
-    let (g0, ng) = (groups.start, groups.len());
+    let (na, b) = (c.n_args, c.bundle);
     let shape = match c.phase {
         Phase::Prolog => b.state_len(),
         _ => b.n_outputs(),
     };
-    assert_eq!(shape, no, "bundle changed since compile");
-    if !c.gathered {
-        let ops = c.operands;
-        let value = |k: u32| match input_index(k) {
-            Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
-            None => unsafe { slots.get(k as usize) },
-        };
-        let place = |j: u32| c.places.map_or(j, |p| p[j as usize]) as usize;
-        let rows = c.out + c.n_groups * no;
-        let gathers_own_arguments =
-            |g: &usize| c.phase != Phase::Prolog || unsafe { slots.get(rows + g) } as usize == *g;
-        for g in groups.clone().filter(gathers_own_arguments) {
-            let to = c.args + g * na;
-            for (&j, &k) in ops.own.iter().zip(ops.own_row(g)) {
-                unsafe { gather.set(to + place(j), value(k)) };
-            }
-            for (j, k) in ops.shared_columns() {
-                unsafe { gather.set(to + place(j), value(k)) };
-            }
+    assert_eq!(shape, c.n_out, "bundle changed since compile");
+    if let Some(at) = c.gathered {
+        let args = unsafe { gather.slice(at + groups.start * na, groups.len() * na) };
+        return unsafe { run_gathered(c, slots, args, groups, scratch) };
+    }
+    let lanes = b.batch_lanes().max(1);
+    let block = (CALL_BLOCK_VALUES / (na * lanes).max(1)).max(1) * lanes;
+    crate::scratch::with_len(block.min(groups.len()) * na, 0.0, |args| {
+        for first in groups.clone().step_by(block) {
+            let block = first..(first + block).min(groups.end);
+            let args = &mut args[..block.len() * na];
+            unsafe { gather_block(c, slots, inputs, block.clone(), args) };
+            unsafe { run_gathered(c, slots, args, block, scratch) };
+        }
+    })
+}
+
+// SAFETY: the caller upholds the contract of `run_call`.
+unsafe fn gather_block(
+    c: &Call,
+    slots: Shared,
+    inputs: &[f64],
+    block: std::ops::Range<usize>,
+    args: &mut [f64],
+) {
+    let (na, ops) = (c.n_args, c.operands);
+    let value = |k: u32| match input_index(k) {
+        Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
+        None => unsafe { slots.get(k as usize) },
+    };
+    let place = |j: u32| c.places.map_or(j, |p| p[j as usize]) as usize;
+    let rows = c.out + c.n_groups * c.n_out;
+    let gathers_own_arguments =
+        |g: &usize| c.phase != Phase::Prolog || unsafe { slots.get(rows + g) } as usize == *g;
+    for g in block.clone().filter(gathers_own_arguments) {
+        let to = (g - block.start) * na;
+        for (&j, &k) in ops.own.iter().zip(ops.own_row(g)) {
+            args[to + place(j)] = value(k);
+        }
+        for (j, k) in ops.shared_columns() {
+            args[to + place(j)] = value(k);
         }
     }
-    let args = unsafe { gather.slice(c.args + g0 * na, ng * na) };
+}
+
+// SAFETY: the caller upholds the contract of `run_call`, and `args` holds the
+// arguments of the instances `groups`.
+unsafe fn run_gathered(
+    c: &Call,
+    slots: Shared,
+    args: &[f64],
+    groups: std::ops::Range<usize>,
+    scratch: &mut [f64],
+) {
+    let (na, no, b) = (c.n_args, c.n_out, c.bundle);
+    let (g0, ng) = (groups.start, groups.len());
     let out = unsafe { slots.slice_mut(c.out + g0 * no, ng * no) };
     match c.phase {
         Phase::Whole if ng >= 2 => b.call_batch(args, ng, na, out),

@@ -85,7 +85,7 @@ pub enum Op {
     /// arguments in order, or with `reads` (not [`ALL_ARGS`]) the ones at
     /// the positions `arg_pool[reads .. reads+n_in]`, the only ones a main
     /// phase reads (see [`Tape::main_reads`]); the others are left unset.
-    /// The arguments are gathered at `args` in the gather area (see
+    /// The arguments are gathered a block of instances at a time (see
     /// [`calls`]).
     Call {
         bundle: u32,
@@ -96,7 +96,6 @@ pub enum Op {
         reads: u32,
         n_out: u32,
         state: u32,
-        args: u32,
     },
     /// The prolog of `bundles[b]` for `n_groups` instances, their pure
     /// arguments in columns at `arg_pool[start ..]`, `n_pure` per group
@@ -109,7 +108,6 @@ pub enum Op {
         start: u32,
         n_groups: u32,
         n_pure: u32,
-        args: u32,
     },
     /// A matrix-vector product: `m` rows of `n` in `a` against `x`, the rows
     /// to `dst .. dst+m`, each row the fold of `Dot`; with `acc`, each row
@@ -1002,8 +1000,7 @@ impl Tape {
                     let call = |k| self.call(lo + k);
                     // SAFETY: `plan_stages` admits a call to a stage only if
                     // it reads no slot another call of the stage writes and
-                    // writes no slot another one reads or writes; their
-                    // arguments are apart in the gather area.
+                    // writes no slot another one reads or writes.
                     unsafe { calls::run_stage(n, call, slots, gather, inputs) };
                     i = st.hi as usize;
                     continue;
@@ -1397,7 +1394,7 @@ impl Tape {
     /// Op `i`, a call, as [`calls::run_call`] runs it.
     pub fn call(&self, i: usize) -> calls::Call<'_> {
         let op = &self.ops[i];
-        let (bundle, start, n_groups, n_args, n_in, places, n_out, state, args, phase) = match *op {
+        let (bundle, start, n_groups, n_args, n_in, places, n_out, state, phase) = match *op {
             Op::Call {
                 bundle,
                 start,
@@ -1407,7 +1404,6 @@ impl Tape {
                 reads,
                 n_out,
                 state,
-                args,
             } => {
                 let places = (reads != ALL_ARGS).then(|| self.pool(reads, n_in));
                 let phase = match state {
@@ -1415,7 +1411,7 @@ impl Tape {
                     _ => calls::Phase::Main,
                 };
                 (
-                    bundle, start, n_groups, n_args, n_in, places, n_out, state, args, phase,
+                    bundle, start, n_groups, n_args, n_in, places, n_out, state, phase,
                 )
             }
             Op::CallProlog {
@@ -1423,7 +1419,6 @@ impl Tape {
                 start,
                 n_groups,
                 n_pure,
-                args,
             } => {
                 let sl = self.bundles[bundle as usize].state_len() as u32;
                 (
@@ -1435,7 +1430,6 @@ impl Tape {
                     None,
                     sl,
                     0,
-                    args,
                     calls::Phase::Prolog,
                 )
             }
@@ -1449,9 +1443,8 @@ impl Tape {
             n_args: n_args as usize,
             n_out: n_out as usize,
             operands: self.operands(start, n_groups, n_in),
-            gathered: false,
+            gathered: None,
             places,
-            args: args as usize,
             out: self.dst[i] as usize,
             state: state as usize,
             ops: n_groups as u64 * call_ops(b, op),
