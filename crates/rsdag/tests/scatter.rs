@@ -281,12 +281,10 @@ fn specialized_and_inlined_entries_are_those_of_the_expansion() {
     ));
 }
 
-#[test]
-fn the_jacobian_of_the_entries_is_the_one_of_the_expansion() {
-    let mut n = net();
+fn same_jacobian(n: &mut Net, entries: &[ExprId], by_hand: &[ExprId]) -> rsdag::SparseRows {
     let wrt: Vec<SymbolId> = n.x.iter().chain(&n.params[..3]).copied().collect();
-    let of_entries = sparse_jacobian(&mut n.g, &n.entries, &wrt);
-    let of_expansion = sparse_jacobian(&mut n.g, &n.by_hand, &wrt);
+    let of_entries = sparse_jacobian(&mut n.g, entries, &wrt);
+    let of_expansion = sparse_jacobian(&mut n.g, by_hand, &wrt);
     let pattern = |rows: &rsdag::SparseRows| -> Vec<Vec<usize>> {
         (rows.iter())
             .map(|r| r.iter().map(|&(c, _)| c).collect())
@@ -304,6 +302,51 @@ fn the_jacobian_of_the_entries_is_the_one_of_the_expansion() {
     assert!(
         a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= bound),
         "the same partials summed in another order: a rounding per term"
+    );
+    of_entries
+}
+
+#[test]
+fn the_jacobian_of_the_entries_is_a_scatter_and_the_one_of_the_expansion() {
+    let mut n = net();
+    let wrt: Vec<SymbolId> = n.x.iter().chain(&n.params[..3]).copied().collect();
+    let before = n.g.len();
+    let jacobian = sparse_jacobian(&mut n.g, &n.entries, &wrt);
+    assert!(
+        (jacobian.iter().flatten()).all(|&(_, e)| matches!(n.g.node(e), Node::Scatter(..))),
+        "every operand is an unknown or reads none, so every entry is placed"
+    );
+    let made = before as u32..n.g.len() as u32;
+    assert!(
+        made.clone()
+            .all(|k| !matches!(n.g.node(ExprId(k)), Node::Call(..))),
+        "the nodes are the entries and the partials of the function, no call of an instance"
+    );
+    let entries = jacobian.iter().flatten().count();
+    assert!(made.len() >= entries);
+    let again = sparse_jacobian(&mut n.g, &n.entries, &wrt);
+    assert_eq!(again, jacobian, "the same Jacobian is the same nodes");
+    let (entries, by_hand) = (n.entries.clone(), n.by_hand.clone());
+    assert_eq!(same_jacobian(&mut n, &entries, &by_hand), jacobian);
+}
+
+#[test]
+fn a_site_over_an_expression_is_differentiated_as_its_calls() {
+    let mut n = net();
+    let x1 = n.g.symbol_expr(n.x[1]);
+    let moved = n.g.sin(x1);
+    let map: rustc_hash::FxHashMap<SymbolId, ExprId> = [(n.x[2], moved)].into_iter().collect();
+    let entries = rsdag::substitute(&mut n.g, &n.entries, &map);
+    let by_hand = rsdag::substitute(&mut n.g, &n.by_hand, &map);
+    let jacobian = same_jacobian(&mut n, &entries, &by_hand);
+    let kinds = |is_scatter: bool| {
+        (jacobian.iter().flatten())
+            .filter(|&&(_, e)| matches!(n.g.node(e), Node::Scatter(..)) == is_scatter)
+            .count()
+    };
+    assert!(
+        kinds(true) > 0 && kinds(false) > 0,
+        "placed entries and chain rule sums"
     );
 }
 

@@ -574,12 +574,235 @@ pub use crate::constants::REVERSE_MIN_TOUCHED;
 /// scalar output over a deep shared graph, a node many devices meet at)
 /// takes one reverse sweep instead: its cost is the row's graph once, not
 /// once per unknown.
+///
+/// A row that is an entry of a scatter ([`Graph::scatter`]) is
+/// differentiated by its sites: the entries of the Jacobian are the entries
+/// of a scatter over the same sites, which places the derivative outputs of
+/// their functions, so the Jacobian of many instances costs their maps and
+/// one derivative per function, output and parameter. That holds for a site
+/// whose operands are unknowns themselves or read none; the terms of any
+/// other site are differentiated as the calls they are.
 pub fn sparse_jacobian<K: Field>(
     ctx: &mut Graph<K>,
     residuals: &[ExprId],
     wrt: &[SymbolId],
 ) -> SparseRows {
     let _s = rsprobe::scope!("sparse jacobian");
+    let entries: Vec<(usize, ScatterId, u32)> = (residuals.iter().enumerate())
+        .filter_map(|(i, &r)| match *ctx.node(r) {
+            Node::Scatter(s, t) => Some((i, s, t)),
+            _ => None,
+        })
+        .collect();
+    if entries.is_empty() {
+        return jacobian_of_expressions(ctx, residuals, wrt);
+    }
+    let (mut rows, terms_as_calls) = {
+        let _s = rsprobe::scope!("scatter");
+        jacobian_of_entries(ctx, residuals.len(), &entries, wrt)
+    };
+    let zero = ctx.zero();
+    let mut expressions = residuals.to_vec();
+    for &(i, _, _) in &entries {
+        expressions[i] = zero;
+    }
+    expressions.extend(terms_as_calls.iter().map(|&(_, e)| e));
+    let of_expressions = jacobian_of_expressions(ctx, &expressions, wrt);
+    for (k, row) in of_expressions.into_iter().enumerate() {
+        let i = match k.checked_sub(residuals.len()) {
+            Some(k) => terms_as_calls[k].0,
+            None => k,
+        };
+        if !row.is_empty() {
+            rows[i] = sum_of_rows(ctx, &rows[i], &row);
+        }
+    }
+    rows
+}
+
+fn sum_of_rows<K: Field>(
+    ctx: &mut Graph<K>,
+    a: &[(usize, ExprId)],
+    b: &[(usize, ExprId)],
+) -> Vec<(usize, ExprId)> {
+    let mut sum = Vec::with_capacity(a.len() + b.len());
+    let (mut ia, mut ib) = (0, 0);
+    while ia < a.len() || ib < b.len() {
+        let column = |row: &[(usize, ExprId)], k: usize| row.get(k).map_or(usize::MAX, |e| e.0);
+        let (ca, cb) = (column(a, ia), column(b, ib));
+        let entry = match ca.cmp(&cb) {
+            std::cmp::Ordering::Less => a[ia].1,
+            std::cmp::Ordering::Greater => b[ib].1,
+            std::cmp::Ordering::Equal => ctx.add(a[ia].1, b[ib].1),
+        };
+        if !ctx.is_zero(entry) {
+            sum.push((ca.min(cb), entry));
+        }
+        ia += usize::from(ca <= cb);
+        ib += usize::from(cb <= ca);
+    }
+    sum
+}
+
+fn jacobian_of_entries<K: Field>(
+    ctx: &mut Graph<K>,
+    n_rows: usize,
+    entries: &[(usize, ScatterId, u32)],
+    wrt: &[SymbolId],
+) -> (SparseRows, Vec<(usize, ExprId)>) {
+    use crate::graph::{Part, Placed, Read};
+    let column: HashMap<SymbolId, u32> = (wrt.iter().enumerate())
+        .map(|(j, &s)| (s, j as u32))
+        .collect();
+    let mut rows: SparseRows = vec![Vec::new(); n_rows];
+    let mut terms_as_calls: Vec<(usize, ExprId)> = Vec::new();
+    let mut scatters: Vec<ScatterId> = entries.iter().map(|e| e.1).collect();
+    scatters.sort_unstable();
+    scatters.dedup();
+    for s in scatters {
+        let scatter = ctx.scatter_of(s).clone();
+        let of_scatter = || entries.iter().filter(move |e| e.1 == s);
+        const UNREAD: u8 = 0;
+        const DIRECT: u8 = 1;
+        const THROUGH_AN_EXPRESSION: u8 = 2;
+        let mut site_class: Vec<Vec<u8>> = (scatter.parts.iter())
+            .map(|p| vec![UNREAD; p.sites.len()])
+            .collect();
+        let operands_of = |ctx: &Graph<K>, r: &Read| -> Vec<ExprId> {
+            let mut ops = ctx.site_args(r.ctx, r.list).into_owned();
+            ops.extend_from_slice(&ctx.globals(r.func));
+            ops
+        };
+        let mut operands: Vec<ExprId> = Vec::new();
+        let mut listed = rustc_hash::FxHashSet::default();
+        for &(_, _, t) in of_scatter() {
+            for r in scatter.reads(t) {
+                let class = &mut site_class[r.part as usize][r.site as usize];
+                if *class == UNREAD {
+                    *class = DIRECT;
+                    operands.extend(
+                        operands_of(ctx, &r)
+                            .into_iter()
+                            .filter(|&a| listed.insert(a)),
+                    );
+                }
+            }
+        }
+        drop(listed);
+        let moved = ctx.flow(&operands, Through::Carries, |n| match *n {
+            Node::Symbol(s) => column
+                .get(&s)
+                .map_or(Set::bottom(), |&j| Set::one(j, wrt.len())),
+            _ => Set::bottom(),
+        });
+        let column_of = |ctx: &Graph<K>, a: ExprId| ctx.as_symbol(a).and_then(|s| column.get(&s));
+        let mut classified = rustc_hash::FxHashSet::default();
+        for &(_, _, t) in of_scatter() {
+            for r in scatter.reads(t) {
+                if !classified.insert((r.part, r.site)) {
+                    continue;
+                }
+                let direct = (operands_of(ctx, &r).iter())
+                    .all(|&a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
+                if !direct {
+                    site_class[r.part as usize][r.site as usize] = THROUGH_AN_EXPRESSION;
+                }
+            }
+        }
+        drop((classified, moved));
+        let is_direct = |r: &Read| site_class[r.part as usize][r.site as usize] == DIRECT;
+        let mut support: HashMap<(FuncId, u32), std::sync::Arc<[u32]>> = HashMap::default();
+        let mut moving_params: HashMap<(FuncId, u32), Vec<u32>> = HashMap::default();
+        for &(_, _, t) in of_scatter() {
+            for r in scatter.reads(t).filter(is_direct) {
+                let reads = (support.entry((r.func, r.out)))
+                    .or_insert_with(|| ctx.output_support(r.func, r.out));
+                let params = moving_params.entry((r.func, r.out)).or_default();
+                for &p in reads.iter() {
+                    let operand = ctx.site_operand(r.func, r.ctx, r.list, p);
+                    if column_of(ctx, operand).is_some() && !params.contains(&p) {
+                        params.push(p);
+                    }
+                }
+            }
+        }
+        let mut wanted: Vec<((FuncId, u32), Vec<u32>)> = moving_params.into_iter().collect();
+        wanted.sort_unstable();
+        let mut partial: HashMap<(FuncId, u32, u32), u32> = HashMap::default();
+        for ((f, out), mut params) in wanted {
+            params.sort_unstable();
+            let outputs = ctx.derivative_outputs(f, out, &params);
+            for (p, d) in params.into_iter().zip(outputs) {
+                if !matches!(ctx.func(f).outputs()[d as usize], crate::func::Output::Zero) {
+                    partial.insert((f, out, p), d);
+                }
+            }
+        }
+        let mut placed: Vec<(usize, u32, Placed)> = Vec::new();
+        for &(i, _, t) in of_scatter() {
+            let mut as_calls: Option<ExprId> = None;
+            for r in scatter.reads(t) {
+                if !is_direct(&r) {
+                    let call = ctx.call_list_in(r.func, r.out, r.ctx, r.list);
+                    as_calls = Some(match as_calls {
+                        Some(sum) => ctx.add(sum, call),
+                        None => call,
+                    });
+                    continue;
+                }
+                for &p in support[&(r.func, r.out)].iter() {
+                    let Some(&d) = partial.get(&(r.func, r.out, p)) else {
+                        continue;
+                    };
+                    let operand = ctx.site_operand(r.func, r.ctx, r.list, p);
+                    if let Some(&j) = column_of(ctx, operand) {
+                        let term = Placed {
+                            entry: 0,
+                            part: r.part,
+                            site: r.site,
+                            out: d,
+                        };
+                        placed.push((i, j, term));
+                    }
+                }
+            }
+            terms_as_calls.extend(as_calls.map(|e| (i, e)));
+        }
+        placed.sort_unstable_by_key(|&(i, j, term)| (i, j, term));
+        let mut at: Vec<(usize, u32)> = Vec::new();
+        let terms: Vec<Placed> = (placed.into_iter())
+            .map(|(i, j, term)| {
+                if at.last() != Some(&(i, j)) {
+                    at.push((i, j));
+                }
+                Placed {
+                    entry: at.len() as u32 - 1,
+                    ..term
+                }
+            })
+            .collect();
+        rsprobe::add!("terms", terms.len());
+        rsprobe::add!("entries", at.len());
+        let parts: Vec<Part> = (scatter.parts.iter())
+            .map(|p| Part {
+                func: p.func,
+                ctx: p.ctx,
+                sites: p.sites.clone(),
+            })
+            .collect();
+        for (entry, e) in ctx.scatter_placed(parts, terms) {
+            let (i, j) = at[entry as usize];
+            rows[i].push((j as usize, e));
+        }
+    }
+    (rows, terms_as_calls)
+}
+
+fn jacobian_of_expressions<K: Field>(
+    ctx: &mut Graph<K>,
+    residuals: &[ExprId],
+    wrt: &[SymbolId],
+) -> SparseRows {
     let nodes = ctx.len();
     let col: rustc_hash::FxHashMap<SymbolId, u32> = wrt
         .iter()
