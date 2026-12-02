@@ -7,7 +7,7 @@ mod common;
 use common::{circuit, exp_ln_device, identical, sym, Circuit};
 
 use rsdag::Program;
-use rsdag::{FuncId, Graph, OutputRole, ParamRole, Scope, Tape, F64};
+use rsdag::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
 
 const PARAMS: [f64; 12] = [0.2, 0.3, 0.2, 0.2, 0.0, -0.0, 0.3, 0.7, 0.2, 0.0, 0.7, 0.3];
 
@@ -107,22 +107,46 @@ fn instances_of_the_same_parameters_share_a_state_with_the_same_results() {
     rsdag::parallel::install_lent(pool, run);
 }
 
+fn wide(g: &mut Graph<F64>, params: usize) -> FuncId {
+    let (v, vs) = sym(g, "dev.v");
+    let ps: Vec<(ExprId, SymbolId)> = (0..params).map(|j| sym(g, &format!("dev.p{j}"))).collect();
+    let mut sum = g.zero();
+    for (j, &(p, _)) in ps.iter().enumerate() {
+        let a = g.konst_f64(1.0 + 0.01 * j as f64);
+        let scaled = g.mul(a, p);
+        let e = g.exp(scaled);
+        sum = g.add(sum, e);
+    }
+    let k = g.ln(sum);
+    let tv = g.tanh(v);
+    let (o0, o1) = (g.mul(tv, k), g.mul(v, k));
+    let mut s = Scope::new(g, "wide");
+    s.param(vs, ParamRole::State { id: 0 });
+    for &(_, p) in &ps {
+        s.param(p, ParamRole::Param);
+    }
+    s.close([(o0, OutputRole::Plain), (o1, OutputRole::Plain)])
+}
+
 #[test]
 fn a_call_of_many_blocks_of_instances_gives_each_what_one_block_gives() {
     let qs = params();
-    let states = 7;
+    let (states, n_params) = (7, 63);
     let period = states * qs.len();
+    let n_args = n_params + 1;
+    let names: Vec<String> = (0..n_params).map(|j| format!("p{j}_")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let run = |n: usize| -> (Vec<f64>, usize) {
         let Circuit {
             g,
             roots,
             syms,
             pure,
-        } = circuit(n, |g| exp_ln_device(g, 40), &["q"]);
+        } = circuit(n, |g| wide(g, n_params), &names);
         let ins: Vec<f64> = (0..syms.len())
-            .map(|k| match (k / 2 % period, k % 2) {
-                (i, 1) => qs[i % qs.len()],
-                (i, _) => 0.1 * (i % states) as f64,
+            .map(|k| match (k / n_args % period, k % n_args) {
+                (i, 0) => 0.1 * (i % states) as f64,
+                (i, j) => qs[(i + j) % qs.len()],
             })
             .collect();
         let split = Tape::compile_split(&g, &roots, &syms, &pure);
@@ -133,7 +157,7 @@ fn a_call_of_many_blocks_of_instances_gives_each_what_one_block_gives() {
         (out, split.gather_len())
     };
     let (one_block, gathered_for_one_block) = run(period);
-    let n = 2 * rsdag::constants::CALL_BLOCK_VALUES + 5;
+    let n = 2 * rsdag::constants::CALL_BLOCK_VALUES / n_args + 5;
     let (many_blocks, gathered) = run(n);
     let want: Vec<f64> = (0..n).map(|k| one_block[k % period]).collect();
     assert!(identical(&many_blocks, &want));

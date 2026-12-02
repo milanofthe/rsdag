@@ -44,7 +44,11 @@ pub(crate) const ORDER_RELABEL_GROWTH: f64 = 2.0 / ORDER_MAINTENANCE_T;
 /// instances that the bundle runs side by side) into scratch of the thread,
 /// runs them and takes the next block, so a call keeps no argument row per
 /// instance. The results are those of all instances in one block.
-pub const CALL_BLOCK_VALUES: usize = 4096;
+/// Measured on a transient of 2400 instances of a PSP103 body of 340
+/// arguments, as the time relative to all instances in one block, blocks
+/// of 256 values take 1.05, blocks of 4096 values take 1.02 and blocks of
+/// 65536 values take 1.00.
+pub const CALL_BLOCK_VALUES: usize = 65536;
 
 /// The outputs that one block of
 /// [`write_outputs`](crate::tape::write_outputs) copies. A program with more
