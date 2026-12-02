@@ -176,6 +176,18 @@ fn stage_of(tape: &Tape, i: usize) -> Option<&rsdag::tape::Stage> {
         .filter(|st| st.lo as usize <= i)
 }
 
+fn gather_area(tape: &Tape, i: usize) -> Option<std::ops::Range<usize>> {
+    let gathered_in_code = |j: usize| {
+        let c = tape.call(j);
+        let host_gathers_from_table = c.n_groups * c.operands.n_in() >= HOST_GATHER_MIN_ARGS;
+        (!host_gathers_from_table).then_some(c.n_groups * c.n_args)
+    };
+    let width = gathered_in_code(i)?;
+    let first_of_stage = stage_of(tape, i).map_or(i, |st| st.lo as usize);
+    let at: usize = (first_of_stage..i).filter_map(gathered_in_code).sum();
+    Some(at..at + width)
+}
+
 const PHASES: usize = Phase::Whole as usize + 1;
 
 struct LaneCode {
@@ -662,8 +674,10 @@ impl NativeTape {
             };
             p.1 += usize::from(routine::<A>(op).is_some() && !lane_host_call);
         }
+        let calls = (0..n).filter(|&i| matches!(ops[i], Op::Call { .. } | Op::CallProlog { .. }));
         let gather_len = match lanes {
-            1 => tape.gather_len(),
+            1 => (calls.filter_map(|i| gather_area(tape, i)).map(|a| a.end))
+                .fold(tape.gather_len(), usize::max),
             _ => ops.iter().map(lane_gather_len::<A>).max().unwrap_or(0),
         };
         let n_work = tape.n_slots();
@@ -1446,18 +1460,22 @@ impl<'a, I: Isa> Emitter<'a, I> {
         let t = self.tape;
         let c = t.call(i);
         let o = c.operands;
-        let host_gathers_from_table = c.n_groups * o.n_in() >= HOST_GATHER_MIN_ARGS;
-        if host_gathers_from_table {
-            self.publish(o.shared);
-            self.publish(o.rows);
-        } else {
-            let place = |j: usize| c.places.map_or(j as u32, |p| p[j]);
-            let operands: Vec<u32> = (0..c.n_groups).flat_map(|g| o.row(g)).collect();
-            let arg_index_of_operand: Vec<u32> = (0..c.n_groups)
-                .flat_map(|g| (0..o.n_in()).map(move |j| (g * c.n_args) as u32 + place(j)))
-                .collect();
-            self.gather_at(&operands, Some(&arg_index_of_operand), c.args);
+        let area = gather_area(t, i);
+        match &area {
+            None => {
+                self.publish(o.shared);
+                self.publish(o.rows);
+            }
+            Some(area) => {
+                let place = |j: usize| c.places.map_or(j as u32, |p| p[j]);
+                let operands: Vec<u32> = (0..c.n_groups).flat_map(|g| o.row(g)).collect();
+                let arg_index_of_operand: Vec<u32> = (0..c.n_groups)
+                    .flat_map(|g| (0..o.n_in()).map(move |j| (g * c.n_args) as u32 + place(j)))
+                    .collect();
+                self.gather_at(&operands, Some(&arg_index_of_operand), area.start);
+            }
         }
+        let host_gathers_from_table = area.is_none();
         // SAFETY: the bundles go with the code (`NativeTape::bundles`), and
         // what an `Arc` holds never moves.
         let b: &'static dyn ExternBundle =
@@ -1479,12 +1497,11 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 shared: table(self, o.shared),
                 rows: table(self, o.rows),
             },
-            gathered: !host_gathers_from_table,
+            gathered: area.map(|a| a.start),
             places: c
                 .places
                 .filter(|_| host_gathers_from_table)
                 .map(|p| self.keep(p)),
-            args: c.args,
             out: c.out,
             state: c.state,
             ops: c.ops,

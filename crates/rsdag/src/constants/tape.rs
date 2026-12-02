@@ -39,6 +39,13 @@ const ORDER_MAINTENANCE_T: f64 = 1.5;
 /// is the same whatever the labels are.
 pub(crate) const ORDER_RELABEL_GROWTH: f64 = 2.0 / ORDER_MAINTENANCE_T;
 
+/// The argument values that one block of a batched call holds. The host
+/// gathers the arguments of as many instances as fit (at least the
+/// instances that the bundle runs side by side) into scratch of the thread,
+/// runs them and takes the next block, so a call keeps no argument row per
+/// instance. The results are those of all instances in one block.
+pub const CALL_BLOCK_VALUES: usize = 4096;
+
 /// The outputs that one block of
 /// [`write_outputs`](crate::tape::write_outputs) copies. A program with more
 /// outputs than this copies them in blocks on the installed pool.

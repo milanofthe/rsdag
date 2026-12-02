@@ -3713,8 +3713,6 @@ impl Program {
                 } => {
                     let (args, state) = split_state(o, stateful);
                     let start = columns(&mut arg_pool, own, args);
-                    let whole_args_read_or_not = (n_groups * n_args) as usize;
-                    max_args = max_args.max(whole_args_read_or_not);
                     let (n_in, reads) = match reads {
                         None => (n_args, super::ALL_ARGS),
                         Some(r) => {
@@ -3732,7 +3730,6 @@ impl Program {
                         reads,
                         n_out: inst.n_out / n_groups,
                         state,
-                        args: 0,
                     }
                 }
                 Kind::CallProlog {
@@ -3742,13 +3739,11 @@ impl Program {
                     ref own,
                 } => {
                     let start = columns(&mut arg_pool, own, o);
-                    max_args = max_args.max((n_groups * n_pure) as usize);
                     Op::CallProlog {
                         bundle,
                         start,
                         n_groups,
                         n_pure,
-                        args: 0,
                     }
                 }
                 Kind::Gemv {
@@ -3840,29 +3835,6 @@ impl Program {
             .max()
             .unwrap_or(0);
         let stages = super::plan_stages(&ops, &dst, &arg_pool, &self.bundles, prolog_ops);
-        for st in &stages {
-            let mut gather_offset = 0u32;
-            for op in &mut ops[st.lo as usize..st.hi as usize] {
-                let (args, width) = match op {
-                    Op::Call {
-                        args,
-                        n_groups,
-                        n_args,
-                        ..
-                    } => (args, *n_groups * *n_args),
-                    Op::CallProlog {
-                        args,
-                        n_groups,
-                        n_pure,
-                        ..
-                    } => (args, *n_groups * *n_pure),
-                    _ => unreachable!("a stage holds calls only"),
-                };
-                *args = gather_offset;
-                gather_offset += width;
-            }
-            max_args = max_args.max(gather_offset as usize);
-        }
         Tape {
             interp: super::Interp::new(&ops, &dst, &arg_pool, &outputs, next as usize, prolog_ops),
             stages,

@@ -107,6 +107,42 @@ fn instances_of_the_same_parameters_share_a_state_with_the_same_results() {
     rsdag::parallel::install_lent(pool, run);
 }
 
+#[test]
+fn a_call_of_many_blocks_of_instances_gives_each_what_one_block_gives() {
+    let qs = params();
+    let states = 7;
+    let period = states * qs.len();
+    let run = |n: usize| -> (Vec<f64>, usize) {
+        let Circuit {
+            g,
+            roots,
+            syms,
+            pure,
+        } = circuit(n, |g| exp_ln_device(g, 40), &["q"]);
+        let ins: Vec<f64> = (0..syms.len())
+            .map(|k| match (k / 2 % period, k % 2) {
+                (i, 1) => qs[i % qs.len()],
+                (i, _) => 0.1 * (i % states) as f64,
+            })
+            .collect();
+        let split = Tape::compile_split(&g, &roots, &syms, &pure);
+        let mut w = vec![0.0; split.work_len()];
+        let mut out = vec![0.0; split.out_len()];
+        split.eval_prolog_into(&ins, &mut w);
+        split.eval_main_into(&ins, &mut w, &mut out);
+        (out, split.gather_len())
+    };
+    let (one_block, gathered_for_one_block) = run(period);
+    let n = 2 * rsdag::constants::CALL_BLOCK_VALUES + 5;
+    let (many_blocks, gathered) = run(n);
+    let want: Vec<f64> = (0..n).map(|k| one_block[k % period]).collect();
+    assert!(identical(&many_blocks, &want));
+    assert_eq!(
+        gathered, gathered_for_one_block,
+        "a call keeps no argument row per instance"
+    );
+}
+
 fn carded(g: &mut Graph<F64>) -> FuncId {
     let (v, vs) = sym(g, "dev.v");
     let (c, cs) = sym(g, "dev.c");
