@@ -158,6 +158,20 @@ impl ExternBundle for InterpretedBody {
     }
 }
 
+pub(crate) fn body_bundle(
+    tape: crate::tape::Tape,
+    n_out: usize,
+    pure: Vec<bool>,
+) -> Arc<dyn ExternBundle> {
+    let specializes =
+        (!pure.is_empty() && tape.has_param_selects(&pure)) || tape.n_main_selects() > 0;
+    let full = InterpretedBody::new(tape, n_out, pure);
+    match specializes {
+        true => Arc::new(crate::variant::VariantBody::new(full)),
+        false => Arc::new(full),
+    }
+}
+
 pub(crate) struct Globals {
     pub(crate) exprs: Arc<[ExprId]>,
     pub(crate) symbols: Arc<[SymbolId]>,
@@ -410,13 +424,7 @@ impl Function {
             Vec::new()
         };
         let tape = self.view(ctx, &roots, &params_then_globals, &pure);
-        let specializes =
-            (!pure.is_empty() && tape.has_param_selects(&pure)) || tape.n_main_selects() > 0;
-        let full = InterpretedBody::new(tape, roots.len(), pure);
-        let bundle: Arc<dyn ExternBundle> = match specializes {
-            true => Arc::new(crate::variant::VariantBody::new(full)),
-            false => Arc::new(full),
-        };
+        let bundle = body_bundle(tape, roots.len(), pure);
         let body = Body { bundle, slot_of };
         self.interpreted.lock().unwrap().push(body.clone());
         body
