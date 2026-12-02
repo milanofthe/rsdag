@@ -25,6 +25,17 @@ pub fn with<T: Default + 'static, R>(f: impl FnOnce(&mut T) -> R) -> R {
     r
 }
 
+/// Drop every buffer this thread keeps between calls: the ones of [`with`],
+/// and the tables the passes over a graph and the tape compiler keep, which
+/// are as large as the largest graph they ran on. A consumer calls it where
+/// such a phase is over (a model is built); what runs next on the thread
+/// allocates its buffers again, once.
+pub fn release() {
+    FREE.with(|s| *s.borrow_mut() = Vec::new());
+    crate::graph::release_pool();
+    crate::tape::compile::release_scratch();
+}
+
 /// Run `f` on `len` values of this thread's, `zero` where newly grown.
 pub fn with_len<T: Copy + 'static, R>(len: usize, zero: T, f: impl FnOnce(&mut [T]) -> R) -> R {
     with(|b: &mut Vec<T>| {

@@ -274,6 +274,10 @@ std::thread_local! {
     static SCRATCH: std::cell::Cell<Option<Scratch>> = const { std::cell::Cell::new(None) };
 }
 
+pub(crate) fn release_scratch() {
+    SCRATCH.with(|c| c.set(None));
+}
+
 impl Scratch {
     fn take(n_nodes: usize, n_symbols: usize) -> Scratch {
         let mut t = SCRATCH.with(|c| c.take()).unwrap_or_default();
