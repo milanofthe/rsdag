@@ -96,11 +96,7 @@ fn a_composed_program_runs_as_the_functions_do() {
         );
     }
     let flat = g.inline_composite(&roots);
-    let called: Vec<FuncId> = g
-        .free_calls_in(&flat)
-        .iter()
-        .map(|&o| g.output(o).0)
-        .collect();
+    let called: Vec<FuncId> = g.free_calls_in(&flat).iter().map(|&(f, _)| f).collect();
     assert!(
         !called.is_empty() && called.iter().all(|&f| f == imported[&dev]),
         "only the leaf is called in the composed program"

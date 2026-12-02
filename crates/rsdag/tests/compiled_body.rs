@@ -71,7 +71,7 @@ fn calls_with_constant_arguments_run_a_specialized_copy() {
     let n_funcs = g.n_funcs();
     let spec = g.specialize_calls(&[root])[0];
     assert_eq!(g.n_funcs(), n_funcs + 2, "one copy per constant pattern");
-    for (callee, _) in g.free_calls_in(&[spec]).iter().map(|&o| g.output(o)) {
+    for (callee, _) in g.free_calls_in(&[spec]) {
         assert_eq!(g.func(callee).params().len(), 1);
     }
     let vars = [ys, zs];
@@ -113,7 +113,7 @@ fn constant_parameters_stay_arguments() {
     let callee = g
         .free_calls_in(&[spec])
         .iter()
-        .map(|&o| g.output(o).0)
+        .map(|&(f, _)| f)
         .next()
         .unwrap();
     assert_eq!(

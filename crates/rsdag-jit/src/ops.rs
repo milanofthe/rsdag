@@ -38,6 +38,7 @@ pub(crate) fn routine<I: Isa>(op: &Op) -> Option<*const ()> {
         Op::Reduce(ReduceOp::Min | ReduceOp::Max, ..) => crate::host::h_reduce as *const (),
         Op::Call { .. } | Op::CallProlog { .. } => crate::host::h_call as *const (),
         Op::Gemv { .. } | Op::Gemm { .. } | Op::Solve { .. } => crate::host::h_kernel as *const (),
+        Op::Sums { .. } => crate::host::h_sums as *const (),
         _ => return None,
     })
 }

@@ -165,6 +165,29 @@ impl KernelDesc {
     pub(crate) const SOLVE_M_SYSTEMS_K_RHS: u64 = 2;
 }
 
+#[repr(C)]
+pub(crate) struct SumsDesc {
+    pub(crate) terms: &'static [u32],
+    pub(crate) counts: &'static [u32],
+    pub(crate) dst: u64,
+}
+
+pub(crate) extern "C" fn h_sums(
+    layout: *const Layout,
+    d: *const SumsDesc,
+    work: *mut f64,
+    inputs: *const f64,
+) {
+    let (l, d) = unsafe { (&*layout, &*d) };
+    // SAFETY: `work` and `inputs` are the program's buffers, laid out as
+    // `layout`; the entries are fresh slots, and the code stored every slot
+    // a term reads before the call.
+    hold_panic_past_emitted_frames(|| unsafe {
+        let (slots, _, inputs) = layout_regions(l, work, inputs);
+        rsdag::tape::sums(d.terms, d.counts, d.dst as usize, slots, inputs)
+    });
+}
+
 pub(crate) extern "C" fn h_kernel(
     layout: *const Layout,
     d: *const KernelDesc,

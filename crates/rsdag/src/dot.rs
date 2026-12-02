@@ -11,7 +11,7 @@ use crate::field::Field;
 use crate::func::Output;
 use crate::graph::{Graph, NodeTable};
 use crate::node::{ExprId, Node, ReduceOp, SymbolId};
-use crate::transform::{rewrite, Call, Rule};
+use crate::transform::{rewrite, Call, Rule, ScatterRule, Sites};
 
 /// What a node is, which decides how it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -230,6 +230,7 @@ impl<'g, K: Field> GraphView<'g, K> {
                 };
                 (name, Kind::Call)
             }
+            Node::Scatter(_, t) => (format!("scatter[{t}]"), Kind::Kernel),
         }
     }
 
@@ -342,6 +343,21 @@ impl<K: Field> Rule<K> for Frame<'_, '_, '_, K> {
                 Some(_) => drawn.next().expect("one per body"),
                 None => self.inl.draw(self.fr, e, &ops),
             });
+        }
+    }
+}
+
+impl<K: Field> ScatterRule<K> for Frame<'_, '_, '_, K> {
+    fn scatter(&mut self, sites: &Sites<u32>, entries: &[(ExprId, u32)], vals: &mut Vec<u32>) {
+        let g = self.inl.view.g;
+        for &(e, t) in entries {
+            let mut ops: Vec<u32> = Vec::new();
+            for read in sites.scatter.reads(t) {
+                ops.extend(sites.call(&read).params(g).iter().copied());
+            }
+            let mut drawn_once = FxHashSet::default();
+            ops.retain(|&n| drawn_once.insert(n));
+            vals.push(self.inl.draw(self.fr, e, &ops));
         }
     }
 }

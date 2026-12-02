@@ -117,6 +117,15 @@ impl Nonlinearity {
         self.piecewise |= other.piecewise;
         self.opaque |= other.opaque;
     }
+    fn plus(&self, other: &Nonlinearity) -> Nonlinearity {
+        let mut sum = Nonlinearity {
+            degree: self.degree.plus(other.degree),
+            ..Default::default()
+        };
+        sum.absorb(self);
+        sum.absorb(other);
+        sum
+    }
     fn unbounded(flag: impl FnOnce(&mut Nonlinearity)) -> Nonlinearity {
         let mut out = Nonlinearity {
             degree: Degree::Unbounded,
@@ -166,7 +175,7 @@ pub fn nonlinearity_of<K: Field>(
     acc
 }
 
-type CallMemo = HashMap<(crate::func::OutputId, Vec<Nonlinearity>), Nonlinearity>;
+type CallMemo = HashMap<(crate::func::FuncId, u32, Vec<Nonlinearity>), Nonlinearity>;
 
 fn classify_cone<K: Field>(
     g: &Graph<K>,
@@ -185,7 +194,18 @@ fn classify_cone<K: Field>(
                     .iter()
                     .map(|&a| memo[cone.pos(a)])
                     .collect();
-                classify_call(g, o, args, calls)
+                let (f, out) = g.output(o);
+                classify_call(g, f, out, args, calls)
+            }
+            Node::Scatter(s, t) => {
+                let mut sum = Nonlinearity::constant();
+                for r in g.scatter_of(s).reads(t) {
+                    let args = (g.site_args(r.ctx, r.list).iter())
+                        .map(|&a| memo[cone.pos(a)])
+                        .collect();
+                    sum = sum.plus(&classify_call(g, r.func, r.out, args, calls));
+                }
+                sum
             }
             _ => classify(g, e, |a| memo[cone.pos(a)]),
         };
@@ -196,17 +216,17 @@ fn classify_cone<K: Field>(
 
 fn classify_call<K: Field>(
     g: &Graph<K>,
-    o: crate::func::OutputId,
+    f: crate::func::FuncId,
+    out: u32,
     args: Vec<Nonlinearity>,
     calls: &mut CallMemo,
 ) -> Nonlinearity {
-    let key = (o, args);
+    let key = (f, out, args);
     if let Some(&c) = calls.get(&key) {
         return c;
     }
-    let (f, out) = g.output(o);
     let func = g.func(f);
-    let args = &key.1;
+    let args = &key.2;
     let c = match func.outputs()[out as usize] {
         crate::func::Output::Zero => Nonlinearity::constant(),
         crate::func::Output::Slot(_) => {
@@ -249,15 +269,11 @@ fn classify<K: Field>(
     };
     match *g.node(expr) {
         Node::Const(_) => Nonlinearity::constant(),
-        Node::Symbol(_) | Node::Call(..) => unreachable!("classified by the cone sweep"),
+        Node::Symbol(_) | Node::Call(..) | Node::Scatter(..) => {
+            unreachable!("classified by the cone sweep")
+        }
         Node::Neg(a) => sub(a),
-        Node::Add(a, b) => joined(
-            &[sub(a), sub(b)],
-            Nonlinearity {
-                degree: sub(a).degree.plus(sub(b).degree),
-                ..Default::default()
-            },
-        ),
+        Node::Add(a, b) => sub(a).plus(&sub(b)),
         Node::Mul(a, b) => joined(
             &[sub(a), sub(b)],
             Nonlinearity {

@@ -1,13 +1,13 @@
 //! The native backend's kernels: the matrix-vector and matrix-matrix
-//! products and the dense solve, inputs read in place and gathered slots,
-//! bit-identical to the interpreter.
+//! products, the dense solve and the sums of a scatter, inputs read in place
+//! and gathered slots, bit-identical to the interpreter.
 
 #[path = "../../rsdag/tests/common/mod.rs"]
 mod common;
 use common::identical;
 
 use rsdag::Program;
-use rsdag::{ExprId, Graph, SymbolId, Tape, F64};
+use rsdag::{ExprId, Graph, Placement, SymbolId, Tape, F64};
 use rsdag_jit::NativeTape;
 
 #[test]
@@ -230,6 +230,54 @@ fn a_batch_of_solves_matches_each_solve_alone() {
             );
             at += n;
             i += 1;
+        }
+    }
+}
+
+#[test]
+fn the_sums_of_a_scatter_match_the_interpreter() {
+    const ENTRIES: usize = 5;
+    for instances in [3usize, 40] {
+        let mut g: Graph<F64> = Graph::new();
+        let f = common::exp_ln_device(&mut g, 2);
+        let bound = g.bind(f, &[]);
+        let (mut syms, mut pure, mut args, mut at) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for i in 0..instances {
+            let (x, xs) = common::sym(&mut g, &format!("x{}", i % 7));
+            let (p, ps) = common::sym(&mut g, &format!("p{i}"));
+            let moved = g.sin(x);
+            args.extend([moved, p]);
+            at.extend([(i % ENTRIES) as u32, ((3 * i + 1) % ENTRIES) as u32]);
+            for (s, is_param) in [(xs, false), (ps, true)] {
+                if !syms.contains(&s) {
+                    syms.push(s);
+                    pure.push(is_param);
+                }
+            }
+        }
+        let placement = Placement {
+            bound,
+            outs: &[0, 1],
+            args: &args,
+            at: &at,
+        };
+        let entries = g.scatter(ENTRIES, &[placement]);
+        let doubled: Vec<ExprId> = entries.iter().map(|&e| g.add(e, e)).collect();
+        let roots: Vec<ExprId> = entries.iter().chain(&doubled).copied().collect();
+        let inputs: Vec<f64> = (0..syms.len())
+            .map(|k| 0.03 * (k % 17) as f64 + 0.2)
+            .collect();
+        for tape in [
+            Tape::compile(&g, &roots, &syms),
+            Tape::compile_split(&g, &roots, &syms, &pure),
+        ] {
+            assert!(tape.dump().contains("Sums"));
+            let native = NativeTape::compile(&tape).expect("compile");
+            let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            tape.eval(&inputs, &mut w1, &mut o1);
+            native.eval(&inputs, &mut w2, &mut o2);
+            assert!(identical(&o1, &o2), "instances {instances}");
         }
     }
 }

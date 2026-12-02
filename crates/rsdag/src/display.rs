@@ -128,6 +128,20 @@ fn write_node<K: Field>(
                 out,
             )
         }
+        Node::Scatter(s, t) => {
+            out.push_str("scatter(");
+            for (i, r) in ctx.scatter_of(s).reads(t).enumerate() {
+                if i > 0 {
+                    out.push_str(" + ");
+                }
+                list(
+                    &format!("{}#{}", ctx.func(r.func).name(), r.out),
+                    &ctx.site_args(r.ctx, r.list),
+                    out,
+                );
+            }
+            out.push(')');
+        }
         Node::Reduce(op, l) => list(op.name(), ctx.args(l), out),
         Node::Solve(l, i) => {
             let (n, _, _) = ctx.solve_args(l);

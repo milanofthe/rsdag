@@ -380,9 +380,13 @@ pub(super) enum Kind {
         k: u32,
         count: u32,
     },
+    Sums {
+        starts: Arc<[u32]>,
+    },
 }
 
 pub(super) const NO_FUNC: u32 = u32::MAX;
+const NO_SITE: u32 = u32::MAX;
 
 #[derive(Clone)]
 pub(crate) struct Program {
@@ -1119,6 +1123,9 @@ impl Tape {
                     acc: codes(acc),
                 },
                 Op::Solve { n, k, count, .. } => Kind::Solve { n, k, count },
+                Op::Sums { counts, n, .. } => Kind::Sums {
+                    starts: self.pool(counts, n + 1).into(),
+                },
             };
             if let Op::Gemv { acc: Some(a), .. } | Op::Gemm { acc: Some(a), .. } = self.ops[i] {
                 if a.c.is_none() {
@@ -1219,13 +1226,11 @@ impl Forest {
                 continue;
             }
             base.push(id);
-            if let Node::Call(o, l) = *ctx.node(id) {
-                let f = ctx.output(o).0;
-                let site = (ctx.context_of(o), l);
+            let mut walk_site = |f: FuncId, site: Site, stack: &mut Vec<ExprId>| {
                 let globals = ctx.globals(f);
                 if !globals.is_empty() || site.0 != NO_CONTEXT {
                     ext.entry((f.0, site)).or_insert_with(|| {
-                        let mut ops = ctx.full_args(o, l).into_owned();
+                        let mut ops = ctx.site_args(site.0, site.1).into_owned();
                         ops.extend_from_slice(&globals);
                         ops
                     });
@@ -1233,11 +1238,19 @@ impl Forest {
                         stack.extend_from_slice(&globals);
                     }
                 }
-                if !walked.insert(site) {
-                    continue;
+                if walked.insert(site) {
+                    stack.extend_from_slice(&ctx.site_args(site.0, site.1));
                 }
+            };
+            match *ctx.node(id) {
+                Node::Call(o, l) => walk_site(ctx.output(o).0, (ctx.context_of(o), l), &mut stack),
+                Node::Scatter(s, t) => {
+                    for r in ctx.scatter_of(s).reads(t) {
+                        walk_site(r.func, (r.ctx, r.list), &mut stack);
+                    }
+                }
+                _ => stack.extend_from_slice(&ctx.operands(id)),
             }
-            stack.extend_from_slice(&ctx.operands(id));
         }
         let call_ops = |f: u32, site: Site| -> &[ExprId] {
             match ext.get(&(f, site)) {
@@ -1262,6 +1275,11 @@ impl Forest {
         let mut pure = vec![false; m];
         if let Some(mask) = pure_inputs {
             let mut pure_list: HashMap<(u32, Site), bool> = HashMap::default();
+            let mut site_pure = |f: u32, site: Site, pure: &[bool]| {
+                *pure_list
+                    .entry((f, site))
+                    .or_insert_with(|| call_ops(f, site).iter().all(|a| pure[bp(*a)]))
+            };
             for (i, id) in base.iter().enumerate() {
                 pure[i] = match *ctx.node(*id) {
                     Node::Const(_) => true,
@@ -1270,11 +1288,10 @@ impl Forest {
                         Some(k) => mask.get(k as usize).copied().unwrap_or(false),
                     },
                     Node::Call(o, l) => {
-                        let (f, site) = (ctx.output(o).0 .0, (ctx.context_of(o), l));
-                        *pure_list
-                            .entry((f, site))
-                            .or_insert_with(|| call_ops(f, site).iter().all(|a| pure[bp(*a)]))
+                        site_pure(ctx.output(o).0 .0, (ctx.context_of(o), l), &pure)
                     }
+                    Node::Scatter(s, t) => (ctx.scatter_of(s).reads(t))
+                        .all(|r| site_pure(r.func.0, (r.ctx, r.list), &pure)),
                     _ => ctx.operands(*id).iter().all(|a| pure[bp(*a)]),
                 };
             }
@@ -1286,13 +1303,25 @@ impl Forest {
         let mut uses = vec![0u32; m];
         walked.clear();
         for id in &base {
-            if let Node::Call(o, l) = *ctx.node(*id) {
-                if !walked.insert((ctx.context_of(o), l)) {
-                    continue;
+            let mut use_site = |site: Site| {
+                if walked.insert(site) {
+                    for a in ctx.site_args(site.0, site.1).iter() {
+                        uses[bp(*a)] += 1;
+                    }
                 }
-            }
-            for a in ctx.operands(*id).iter() {
-                uses[bp(*a)] += 1;
+            };
+            match *ctx.node(*id) {
+                Node::Call(o, l) => use_site((ctx.context_of(o), l)),
+                Node::Scatter(s, t) => {
+                    for r in ctx.scatter_of(s).reads(t) {
+                        use_site((r.ctx, r.list));
+                    }
+                }
+                _ => {
+                    for a in ctx.operands(*id).iter() {
+                        uses[bp(*a)] += 1;
+                    }
+                }
             }
         }
         // https://github.com/milanofthe/rsdag/issues/241
@@ -1323,6 +1352,10 @@ impl Forest {
         }
     }
 
+    fn site_pure<K: Field>(&self, ctx: &Graph<K>, f: u32, site: Site) -> bool {
+        (self.call_ops(ctx, f, site).iter()).all(|&a| self.pure[self.pos(a)])
+    }
+
     fn lower<K: Field>(
         &self,
         ctx: &Graph<K>,
@@ -1330,17 +1363,12 @@ impl Forest {
         templates: &mut Templates,
     ) -> Program {
         let calls = self.call_sets(ctx);
-        let mut composite: HashSet<u32> = HashSet::default();
-        for &id in &self.base {
-            if let Node::Call(o, _) = *ctx.node(id) {
-                let f = ctx.output(o).0;
-                if ctx.func(f).composite_in(ctx) {
-                    composite.insert(f.0);
-                }
-            }
-        }
+        let composite: HashSet<u32> = (calls.sites.iter())
+            .map(|&(f, _)| f)
+            .filter(|&f| ctx.func(FuncId(f)).composite_in(ctx))
+            .collect();
         let groups = self.groups(ctx, &calls, &composite);
-        let order = self.unit_order(ctx, roots, &groups);
+        let order = self.unit_order(ctx, roots, &calls, &groups);
         let m = self.base.len();
         let mut lw = Lowering {
             p: Program {
@@ -1352,45 +1380,43 @@ impl Forest {
                 state: None,
             },
             value: vec![None; m],
+            site: vec![SiteValue::Unset; calls.sites.len()],
             template_consts_by_bits: HashMap::default(),
         };
         let mut bodies = Bodies::default();
-        let mut lowered = vec![false; groups.groups.len()];
-        for &i in &order {
-            let materialized_in_consuming_add = self.fused_into[i].is_some();
-            let lowered_with_its_call_or_kernel = lw.value[i].is_some();
-            if materialized_in_consuming_add || lowered_with_its_call_or_kernel {
-                continue;
-            }
-            match (groups.kernel_of[i], *ctx.node(self.base[i])) {
-                (Some(g), _) => {
-                    if !std::mem::replace(&mut lowered[g], true) {
-                        let (key, members) = &groups.groups[g];
-                        self.lower_group(ctx, &mut lw, &mut bodies, &calls, key, members);
+        for unit in order {
+            match unit {
+                Unit::Node(i) => {
+                    let materialized_in_consuming_add = self.fused_into[i].is_some();
+                    if !materialized_in_consuming_add {
+                        self.lower_node(ctx, &mut lw, i);
                     }
                 }
-                (None, Node::Call(o, l)) => {
-                    let (f, site) = (ctx.output(o).0 .0, (ctx.context_of(o), l));
-                    let members = &calls.members[&(f, site)];
-                    let set = calls.set_of[&(f, site)];
-                    if composite.contains(&f) {
-                        let outs = &calls.sets[set as usize];
-                        let ops = self.call_ops(ctx, f, site);
-                        let args: Vec<Ref> = ops.iter().map(|&a| self.val(&lw, a)).collect();
-                        let mask: Option<Vec<bool>> = self
-                            .split
-                            .then(|| ops.iter().map(|&a| self.pure[self.pos(a)]).collect());
-                        let t = templates.get(ctx, f, outs, mask);
-                        let values = lw.expand(&mut bodies, &t, &args);
-                        for &(mi, at) in members {
-                            lw.value[mi] = Some(values[at as usize]);
-                        }
+                Unit::Group(g) => {
+                    let (key, members) = &groups.groups[g];
+                    let sites = &groups.sites[g];
+                    self.lower_group(ctx, &mut lw, &mut bodies, &calls, key, members, sites);
+                }
+                Unit::Site(sid) => {
+                    let (f, site) = calls.sites[sid as usize];
+                    let set = calls.set_of[sid as usize];
+                    if !composite.contains(&f) {
+                        self.lower_calls(ctx, &mut lw, &mut bodies, &calls, f, set, &[sid]);
                         continue;
                     }
-                    let members: Vec<usize> = members.iter().map(|&(mi, _)| mi).collect();
-                    self.lower_calls(ctx, &mut lw, &mut bodies, &calls, f, set, &members);
+                    let outs = &calls.sets[set as usize];
+                    let ops = self.call_ops(ctx, f, site);
+                    let args: Vec<Ref> = ops.iter().map(|&a| self.val(&lw, a)).collect();
+                    let mask: Option<Vec<bool>> = self
+                        .split
+                        .then(|| ops.iter().map(|&a| self.pure[self.pos(a)]).collect());
+                    let t = templates.get(ctx, f, outs, mask);
+                    let values = lw.expand(&mut bodies, &t, &args);
+                    for &(mi, at) in &calls.members[sid as usize] {
+                        lw.value[mi] = Some(values[at as usize]);
+                    }
+                    lw.site[sid as usize] = SiteValue::Outputs(values);
                 }
-                (None, _) => self.lower_node(ctx, &mut lw, i),
             }
         }
         lw.p.roots = roots.iter().map(|&r| self.val(&lw, r)).collect();
@@ -1402,35 +1428,73 @@ impl Forest {
     }
 
     fn call_sets<K: Field>(&self, ctx: &Graph<K>) -> CallSets {
-        let mut per_call: HashMap<(u32, Site), Vec<(usize, u32)>> = HashMap::default();
+        let mut calls = CallSets {
+            site_of_node: vec![NO_SITE; self.base.len()],
+            ..Default::default()
+        };
+        let mut nodes: Vec<Vec<(usize, u32)>> = Vec::new();
+        let mut parts: Vec<Vec<(crate::node::ScatterId, u32)>> = Vec::new();
+        let mut outs_of_part: HashMap<(crate::node::ScatterId, u32), Vec<u32>> = HashMap::default();
         for (i, &id) in self.base.iter().enumerate() {
-            if let Node::Call(o, l) = *ctx.node(id) {
-                let (f, out) = ctx.output(o);
-                per_call
-                    .entry((f.0, (ctx.context_of(o), l)))
-                    .or_default()
-                    .push((i, out));
+            match *ctx.node(id) {
+                Node::Call(o, l) => {
+                    let (f, out) = ctx.output(o);
+                    let sid = calls.site_id(f.0, (ctx.context_of(o), l), &mut nodes, &mut parts);
+                    nodes[sid as usize].push((i, out));
+                    calls.site_of_node[i] = sid;
+                }
+                Node::Scatter(s, t) => {
+                    let scatter = ctx.scatter_of(s);
+                    let mut sid_of = calls.scatter_sites.remove(&s).unwrap_or_else(|| {
+                        (scatter.parts.iter())
+                            .map(|p| vec![NO_SITE; p.sites.len()])
+                            .collect()
+                    });
+                    for r in scatter.reads(t) {
+                        let sid = &mut sid_of[r.part as usize][r.site as usize];
+                        if *sid == NO_SITE {
+                            *sid = calls.site_id(r.func.0, (r.ctx, r.list), &mut nodes, &mut parts);
+                            parts[*sid as usize].push((s, r.part));
+                        }
+                        outs_of_part.entry((s, r.part)).or_default().push(r.out);
+                    }
+                    calls.scatter_sites.insert(s, sid_of);
+                }
+                _ => {}
             }
         }
+        for outs in outs_of_part.values_mut() {
+            outs.sort_unstable();
+            outs.dedup();
+        }
+        type Reads = (u32, Vec<u32>, Vec<(crate::node::ScatterId, u32)>);
+        let mut set_of_reads: HashMap<Reads, u32> = HashMap::default();
         let mut ids: HashMap<(u32, Vec<u32>), u32> = HashMap::default();
-        let mut calls = CallSets::default();
-        for ((f, site), mut calls_of_site) in per_call {
-            calls_of_site.sort_unstable_by_key(|&(i, out)| (out, i));
-            let mut outs: Vec<u32> = Vec::new();
-            let mut members = Vec::with_capacity(calls_of_site.len());
-            for (i, out) in calls_of_site {
-                if outs.last() != Some(&out) {
-                    outs.push(out);
+        for (sid, (mut of_nodes, of_parts)) in nodes.into_iter().zip(parts).enumerate() {
+            let f = calls.sites[sid].0;
+            of_nodes.sort_unstable_by_key(|&(i, out)| (out, i));
+            let mut node_outs: Vec<u32> = of_nodes.iter().map(|&(_, out)| out).collect();
+            node_outs.dedup();
+            let sets = &mut calls.sets;
+            let set = *(set_of_reads.entry((f, node_outs, of_parts))).or_insert_with_key(|key| {
+                let mut outs = key.1.clone();
+                for part in &key.2 {
+                    outs.extend_from_slice(&outs_of_part[part]);
                 }
-                members.push((i, outs.len() as u32 - 1));
-            }
-            members.sort_unstable();
-            let id = *ids.entry((f, outs.clone())).or_insert_with(|| {
-                calls.sets.push(outs);
-                calls.sets.len() as u32 - 1
+                outs.sort_unstable();
+                outs.dedup();
+                *ids.entry((f, outs)).or_insert_with_key(|(_, outs)| {
+                    sets.push(outs.clone());
+                    sets.len() as u32 - 1
+                })
             });
-            calls.set_of.insert((f, site), id);
-            calls.members.insert((f, site), members);
+            let outs = &calls.sets[set as usize];
+            let mut members: Vec<(usize, u32)> = (of_nodes.iter())
+                .map(|&(i, out)| (i, outs.partition_point(|&o| o < out) as u32))
+                .collect();
+            members.sort_unstable();
+            calls.set_of.push(set);
+            calls.members.push(members);
         }
         calls
     }
@@ -1443,20 +1507,15 @@ impl Forest {
     ) -> Groups {
         let base = &self.base;
         let m = base.len();
-        let mut lists: HashMap<u32, Vec<Site>> = HashMap::default();
-        let mut seen: HashSet<(u32, Site)> = HashSet::default();
-        for &id in base {
-            if let Node::Call(o, l) = *ctx.node(id) {
-                let (f, site) = (ctx.output(o).0 .0, (ctx.context_of(o), l));
-                if seen.insert((f, site)) {
-                    lists.entry(f).or_default().push(site);
-                }
-            }
+        let mut lists: HashMap<u32, Vec<u32>> = HashMap::default();
+        for (sid, &(f, _)) in calls.sites.iter().enumerate() {
+            lists.entry(f).or_default().push(sid as u32);
         }
         lists.retain(|&f, g| {
-            let width = |&s: &Site| self.call_ops(ctx, f, s).len();
+            let width = |&s: &u32| self.call_ops(ctx, f, calls.sites[s as usize].1).len();
             !composite.contains(&f) && g.len() >= 2 && g.iter().all(|a| width(a) == width(&g[0]))
         });
+        let batched = |sid: u32| lists.contains_key(&calls.sites[sid as usize].0);
         let mut rows_of: HashMap<Vec<ExprId>, Vec<usize>> = HashMap::default();
         for (i, &id) in base.iter().enumerate() {
             if let Node::Dot(l) = *ctx.node(id) {
@@ -1475,56 +1534,99 @@ impl Forest {
         }
         for (i, &id) in base.iter().enumerate() {
             is_member[i] |= match *ctx.node(id) {
-                Node::Call(o, _) => lists.contains_key(&ctx.output(o).0 .0),
+                Node::Call(..) => batched(calls.site_of_node[i]),
                 Node::Solve(..) => true,
                 _ => false,
             };
         }
         let mut depth = vec![0u32; m];
-        let mut list_depth: HashMap<(u32, Site), u32> = HashMap::default();
+        let mut operand_depth_of_site = vec![u32::MAX; calls.sites.len()];
+        let deepest = |depth: &[u32], ops: &[ExprId]| {
+            ops.iter().map(|&a| depth[self.pos(a)]).max().unwrap_or(0)
+        };
+        let mut site_depth = |sid: u32, depth: &[u32]| -> u32 {
+            let d = &mut operand_depth_of_site[sid as usize];
+            if *d == u32::MAX {
+                let (f, site) = calls.sites[sid as usize];
+                *d = deepest(depth, self.call_ops(ctx, f, site));
+            }
+            *d + u32::from(batched(sid))
+        };
         for (i, &id) in base.iter().enumerate() {
-            let deepest = |depth: &[u32], ops: &[ExprId]| {
-                ops.iter().map(|&a| depth[self.pos(a)]).max().unwrap_or(0)
-            };
-            let over = match *ctx.node(id) {
-                Node::Call(o, l) => {
-                    let (f, site) = (ctx.output(o).0 .0, (ctx.context_of(o), l));
-                    *list_depth
-                        .entry((f, site))
-                        .or_insert_with(|| deepest(&depth, self.call_ops(ctx, f, site)))
+            depth[i] = match *ctx.node(id) {
+                Node::Call(..) => site_depth(calls.site_of_node[i], &depth),
+                Node::Scatter(s, t) => {
+                    let sid_of = &calls.scatter_sites[&s];
+                    (ctx.scatter_of(s).reads(t))
+                        .map(|r| site_depth(sid_of[r.part as usize][r.site as usize], &depth))
+                        .max()
+                        .unwrap_or(0)
                 }
-                _ => deepest(&depth, &ctx.operands(id)),
+                _ => deepest(&depth, &ctx.operands(id)) + u32::from(is_member[i]),
             };
-            depth[i] = over + u32::from(is_member[i]);
         }
         let mut index: HashMap<GroupKey, usize> = HashMap::default();
         let mut groups: Vec<(GroupKey, Vec<usize>)> = Vec::new();
-        for (i, &id) in base.iter().enumerate() {
-            if !is_member[i] {
-                continue;
+        let mut sites: Vec<Vec<u32>> = Vec::new();
+        let mut batch_of_site: Vec<Option<usize>> = vec![None; calls.sites.len()];
+        let mut group =
+            |key: GroupKey, groups: &mut Vec<(GroupKey, Vec<usize>)>, sites: &mut Vec<Vec<u32>>| {
+                *index.entry(key.clone()).or_insert_with(|| {
+                    groups.push((key, Vec::new()));
+                    sites.push(Vec::new());
+                    groups.len() - 1
+                })
+            };
+        let batch_key = |sid: u32| {
+            let (f, site) = calls.sites[sid as usize];
+            GroupKey::Call {
+                func: f,
+                depth: operand_depth(&operand_depth_of_site, sid) + 1,
+                pure: self.site_pure(ctx, f, site),
+                output_set: calls.set_of[sid as usize],
             }
+        };
+        for (i, &id) in base.iter().enumerate() {
+            let mut join_batch = |sid: u32,
+                                  groups: &mut Vec<(GroupKey, Vec<usize>)>,
+                                  sites: &mut Vec<Vec<u32>>|
+             -> usize {
+                let g = group(batch_key(sid), groups, sites);
+                if batch_of_site[sid as usize].is_none() {
+                    batch_of_site[sid as usize] = Some(g);
+                    sites[g].push(sid);
+                }
+                g
+            };
             let key = match *ctx.node(id) {
-                Node::Call(o, l) => {
-                    let (f, site) = (ctx.output(o).0 .0, (ctx.context_of(o), l));
-                    GroupKey::Call {
-                        func: f,
+                Node::Call(..) if is_member[i] => {
+                    let g = join_batch(calls.site_of_node[i], &mut groups, &mut sites);
+                    groups[g].1.push(i);
+                    continue;
+                }
+                Node::Scatter(s, t) => {
+                    let sid_of = &calls.scatter_sites[&s];
+                    for r in ctx.scatter_of(s).reads(t) {
+                        let sid = sid_of[r.part as usize][r.site as usize];
+                        if batched(sid) {
+                            join_batch(sid, &mut groups, &mut sites);
+                        }
+                    }
+                    GroupKey::Scatter {
+                        id: s,
                         depth: depth[i],
                         pure: self.pure[i],
-                        output_set: calls.set_of[&(f, site)],
                     }
                 }
-                Node::Dot(l) => GroupKey::Gemv {
+                Node::Dot(l) if is_member[i] => GroupKey::Gemv {
                     vector: ctx.dot_args(l).1.to_vec(),
                     depth: depth[i],
                     pure: self.pure[i],
                 },
                 Node::Solve(l, _) => GroupKey::Solve(l, self.pure[i]),
-                _ => unreachable!("members are calls, rows or components"),
+                _ => continue,
             };
-            let g = *index.entry(key.clone()).or_insert_with(|| {
-                groups.push((key, Vec::new()));
-                groups.len() - 1
-            });
+            let g = group(key, &mut groups, &mut sites);
             groups[g].1.push(i);
         }
         self.merge_gemm(ctx, &mut groups);
@@ -1534,27 +1636,29 @@ impl Forest {
         for (g, (key, members)) in groups.iter().enumerate() {
             let is_kernel = match key {
                 GroupKey::Gemv { .. } => members.len() >= GEMV_MIN_ROWS,
-                GroupKey::Call { .. } => {
-                    let mut distinct: HashSet<Site> = HashSet::default();
-                    for &i in members {
-                        if let Node::Call(o, l) = *ctx.node(base[i]) {
-                            distinct.insert((ctx.context_of(o), l));
-                        }
-                    }
-                    distinct.len() >= 2
-                }
+                GroupKey::Call { .. } => sites[g].len() >= 2,
                 GroupKey::Gemm { .. }
                 | GroupKey::Solve(..)
                 | GroupKey::SolveMany { .. }
-                | GroupKey::SolveBatch(..) => true,
+                | GroupKey::SolveBatch(..)
+                | GroupKey::Scatter { .. } => true,
             };
             if is_kernel {
                 for &i in members {
                     kernel_of[i] = Some(g);
                 }
+            } else {
+                for &sid in &sites[g] {
+                    batch_of_site[sid as usize] = None;
+                }
             }
         }
-        Groups { groups, kernel_of }
+        Groups {
+            groups,
+            sites,
+            kernel_of,
+            batch_of_site,
+        }
     }
 
     // https://github.com/milanofthe/rsdag/issues/241
@@ -1724,76 +1828,85 @@ impl Forest {
         &self,
         ctx: &Graph<K>,
         roots: &[ExprId],
+        calls: &CallSets,
         groups: &Groups,
-    ) -> Vec<usize> {
+    ) -> Vec<Unit> {
         let m = self.base.len();
-        let (groups, kernel_of) = (&groups.groups, &groups.kernel_of);
-        let first_member: Vec<usize> = groups
-            .iter()
-            .map(|(_, ms)| ms.first().copied().unwrap_or(0))
-            .collect();
-        let mut site_first: HashMap<(u32, Site), usize> = HashMap::default();
-        let mut site_of: Vec<usize> = (0..m).collect();
-        for (i, &id) in self.base.iter().enumerate() {
-            if let Node::Call(o, l) = *ctx.node(id) {
-                let key = (ctx.output(o).0 .0, (ctx.context_of(o), l));
-                site_of[i] = *site_first.entry(key).or_insert(i);
-            }
-        }
-        let unit_of = |i: usize| -> usize {
-            match kernel_of[i] {
-                Some(g) => first_member[g],
-                None => site_of[i],
-            }
+        let n_groups = groups.groups.len();
+        let n_units = m + n_groups + calls.sites.len();
+        let unit = |u: usize| match u {
+            i if i < m => Unit::Node(i),
+            g if g < m + n_groups => Unit::Group(g - m),
+            s => Unit::Site((s - m - n_groups) as u32),
         };
-        let deps_of_node = |i: usize, out: &mut Vec<usize>| {
-            if let Node::Call(o, l) = *ctx.node(self.base[i]) {
-                let ops = self.call_ops(ctx, ctx.output(o).0 .0, (ctx.context_of(o), l));
-                out.extend(ops.iter().map(|&a| unit_of(self.pos(a))));
-                return;
-            }
-            for &a in ctx.operands(self.base[i]).iter() {
-                let pa = self.pos(a);
-                if self.fused_into[pa] == Some(i) {
-                    for &x in ctx.operands(a).iter() {
-                        out.push(unit_of(self.pos(x)));
-                    }
-                } else {
-                    out.push(unit_of(pa));
-                }
-            }
+        let unit_of_site = |sid: u32| match groups.batch_of_site[sid as usize] {
+            Some(g) => m + g,
+            None => m + n_groups + sid as usize,
+        };
+        let unit_of = |i: usize| match (groups.kernel_of[i], calls.site_of_node[i]) {
+            (Some(g), _) => m + g,
+            (None, NO_SITE) => i,
+            (None, sid) => unit_of_site(sid),
         };
         // https://github.com/milanofthe/rsdag/issues/241
-        let mut last_unit_listing: Vec<usize> = vec![usize::MAX; m];
-        let mut instances_listed: HashSet<Site> = HashSet::default();
-        let mut raw: Vec<usize> = Vec::new();
-        let mut deps: Vec<usize> = Vec::new();
+        let mut last_unit_listing: Vec<usize> = vec![usize::MAX; n_units];
         let mut deps_of_unit = |u: usize, deps: &mut Vec<usize>| {
-            raw.clear();
-            match kernel_of[u] {
-                Some(g) => {
-                    instances_listed.clear();
-                    for &mi in &groups[g].1 {
-                        if let Node::Call(o, l) = *ctx.node(self.base[mi]) {
-                            if !instances_listed.insert((ctx.context_of(o), l)) {
-                                continue;
-                            }
-                        }
-                        deps_of_node(mi, &mut raw);
-                    }
-                }
-                None => deps_of_node(u, &mut raw),
-            }
             deps.clear();
-            for &d in &raw {
+            let mut dep = |d: usize| {
                 if last_unit_listing[d] != u {
                     last_unit_listing[d] = u;
                     deps.push(d);
                 }
+            };
+            let of_site = |sid: u32, dep: &mut dyn FnMut(usize)| {
+                let (f, site) = calls.sites[sid as usize];
+                for &a in self.call_ops(ctx, f, site) {
+                    dep(unit_of(self.pos(a)));
+                }
+            };
+            let of_node = |i: usize, dep: &mut dyn FnMut(usize)| {
+                for &a in ctx.operands(self.base[i]).iter() {
+                    let pa = self.pos(a);
+                    if self.fused_into[pa] == Some(i) {
+                        for &x in ctx.operands(a).iter() {
+                            dep(unit_of(self.pos(x)));
+                        }
+                    } else {
+                        dep(unit_of(pa));
+                    }
+                }
+            };
+            match unit(u) {
+                Unit::Node(i) => of_node(i, &mut dep),
+                Unit::Site(sid) => of_site(sid, &mut dep),
+                Unit::Group(g) => match groups.groups[g].0 {
+                    GroupKey::Call { .. } => {
+                        for &sid in &groups.sites[g] {
+                            of_site(sid, &mut dep);
+                        }
+                    }
+                    GroupKey::Scatter { id, .. } => {
+                        let sid_of = &calls.scatter_sites[&id];
+                        for &mi in &groups.groups[g].1 {
+                            let Node::Scatter(_, t) = *ctx.node(self.base[mi]) else {
+                                unreachable!("the members of a scatter are its entries")
+                            };
+                            for r in ctx.scatter_of(id).reads(t) {
+                                dep(unit_of_site(sid_of[r.part as usize][r.site as usize]));
+                            }
+                        }
+                    }
+                    _ => {
+                        for &mi in &groups.groups[g].1 {
+                            of_node(mi, &mut dep);
+                        }
+                    }
+                },
             }
         };
-        let mut done = vec![false; m];
-        let mut order: Vec<usize> = Vec::with_capacity(m);
+        let mut deps: Vec<usize> = Vec::new();
+        let mut done = vec![false; n_units];
+        let mut order: Vec<Unit> = Vec::with_capacity(m);
         let mut stack: Vec<(usize, bool)> = roots
             .iter()
             .map(|r| (unit_of(self.pos(*r)), false))
@@ -1804,7 +1917,7 @@ impl Forest {
             }
             if expanded {
                 done[u] = true;
-                order.push(u);
+                order.push(unit(u));
                 continue;
             }
             stack.push((u, true));
@@ -1818,6 +1931,7 @@ impl Forest {
         order
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_group<K: Field>(
         &self,
         ctx: &Graph<K>,
@@ -1826,6 +1940,7 @@ impl Forest {
         calls: &CallSets,
         key: &GroupKey,
         members: &[usize],
+        sites: &[u32],
     ) {
         let base = &self.base;
         let pure = members.iter().all(|&mi| self.pure[mi]);
@@ -1837,7 +1952,10 @@ impl Forest {
         match key {
             GroupKey::Call {
                 func, output_set, ..
-            } => self.lower_calls(ctx, lw, bodies, calls, *func, *output_set, members),
+            } => self.lower_calls(ctx, lw, bodies, calls, *func, *output_set, sites),
+            GroupKey::Scatter { id, .. } => {
+                self.lower_scatter(ctx, lw, bodies, calls, *id, members)
+            }
             GroupKey::Gemv { vector: x, .. } => {
                 let mut ins: Vec<Ref> = Vec::new();
                 for &mi in members {
@@ -1963,26 +2081,17 @@ impl Forest {
         calls: &CallSets,
         f: u32,
         set: u32,
-        members: &[usize],
+        sites: &[u32],
     ) {
         let (bundle, body) = bodies.get(ctx, &mut lw.p.bundles, f, set, &calls.sets);
         let b = body.bundle.clone();
         let n_out = b.n_outputs() as u32;
-        let mut lists: Vec<Site> = Vec::new();
-        let mut group_of: HashMap<Site, u32> = HashMap::default();
-        for &mi in members {
-            let Node::Call(o, l) = *ctx.node(self.base[mi]) else {
-                unreachable!()
-            };
-            let site = (ctx.context_of(o), l);
-            group_of.entry(site).or_insert_with(|| {
-                lists.push(site);
-                lists.len() as u32 - 1
-            });
-        }
+        let lists: Vec<Site> = (sites.iter())
+            .map(|&sid| calls.sites[sid as usize].1)
+            .collect();
         let args: Vec<&[ExprId]> = lists.iter().map(|&l| self.call_ops(ctx, f, l)).collect();
         let (n_groups, n_args) = (lists.len() as u32, args[0].len() as u32);
-        let pure = members.iter().all(|&mi| self.pure[mi]);
+        let pure = lists.iter().all(|&l| self.site_pure(ctx, f, l));
         let stateful = !pure && self.stateful(&*b, &args);
         // https://github.com/milanofthe/rsdag/issues/241
         let main_phase_reads: Option<Arc<[u32]>> = stateful
@@ -2028,15 +2137,71 @@ impl Forest {
             stateful,
         };
         let inst = lw.push(kind, ins, n_groups * n_out, pure);
-        for &mi in members {
-            let Node::Call(o, l) = *ctx.node(self.base[mi]) else {
-                unreachable!()
+        let outs = &calls.sets[set as usize];
+        let mut call_nodes: Vec<(usize, u32, u32)> = Vec::new();
+        for (g, &sid) in sites.iter().enumerate() {
+            let first = g as u32 * n_out;
+            lw.site[sid as usize] = SiteValue::Block {
+                inst,
+                first,
+                f,
+                set,
             };
-            let carried_slot = body.slot_of[ctx.output(o).1 as usize];
-            lw.value[mi] = Some(match carried_slot {
-                Some(slot) => Ref::Value(inst, group_of[&(ctx.context_of(o), l)] * n_out + slot),
+            let members = calls.members[sid as usize].iter();
+            call_nodes.extend(members.map(|&(mi, at)| (mi, first, outs[at as usize])));
+        }
+        call_nodes.sort_unstable();
+        for (mi, first, out) in call_nodes {
+            lw.value[mi] = Some(match body.slot_of[out as usize] {
+                Some(slot) => Ref::Value(inst, first + slot),
                 None => lw.constant(0.0),
             });
+        }
+    }
+
+    fn lower_scatter<K: Field>(
+        &self,
+        ctx: &Graph<K>,
+        lw: &mut Lowering,
+        bodies: &Bodies,
+        calls: &CallSets,
+        id: crate::node::ScatterId,
+        members: &[usize],
+    ) {
+        let (scatter, sid_of) = (ctx.scatter_of(id), &calls.scatter_sites[&id]);
+        let mut terms: Vec<Ref> = Vec::new();
+        let mut starts: Vec<u32> = vec![0];
+        for &mi in members {
+            let Node::Scatter(_, t) = *ctx.node(self.base[mi]) else {
+                unreachable!("the members of a scatter are its entries")
+            };
+            for r in scatter.reads(t) {
+                let sid = sid_of[r.part as usize][r.site as usize];
+                let carried = match &lw.site[sid as usize] {
+                    SiteValue::Block {
+                        inst,
+                        first,
+                        f,
+                        set,
+                    } => (bodies.of[&(*f, *set)].1.slot_of[r.out as usize])
+                        .map(|slot| Ref::Value(*inst, first + slot)),
+                    SiteValue::Outputs(values) => {
+                        let outs = &calls.sets[calls.set_of[sid as usize] as usize];
+                        Some(values[outs.partition_point(|&o| o < r.out)])
+                    }
+                    SiteValue::Unset => unreachable!("a site precedes the entries reading it"),
+                };
+                terms.extend(carried);
+            }
+            starts.push(terms.len() as u32);
+        }
+        let pure = members.iter().all(|&mi| self.pure[mi]);
+        let kind = Kind::Sums {
+            starts: starts.into(),
+        };
+        let inst = lw.push(kind, terms, members.len() as u32, pure);
+        for (j, &mi) in members.iter().enumerate() {
+            lw.value[mi] = Some(Ref::Value(inst, j as u32));
         }
     }
 
@@ -2085,7 +2250,9 @@ impl Forest {
                 Kind::Dot(l.len() as u32 / 2),
                 ctx.args(l).iter().map(|&a| val(lw, a)).collect(),
             ),
-            Node::Call(..) | Node::Solve(..) => unreachable!("calls and solves lower as groups"),
+            Node::Call(..) | Node::Solve(..) | Node::Scatter(..) => {
+                unreachable!("calls, solves and scatters lower as groups")
+            }
         };
         let inst = lw.push(kind, ins, 1, self.pure[i]);
         lw.value[i] = Some(Ref::Value(inst, 0));
@@ -2094,9 +2261,53 @@ impl Forest {
 
 #[derive(Default)]
 struct CallSets {
-    set_of: HashMap<(u32, Site), u32>,
+    id_of: HashMap<(u32, Site), u32>,
+    sites: Vec<(u32, Site)>,
+    set_of: Vec<u32>,
     sets: Vec<Vec<u32>>,
-    members: HashMap<(u32, Site), Vec<(usize, u32)>>,
+    members: Vec<Vec<(usize, u32)>>,
+    site_of_node: Vec<u32>,
+    scatter_sites: HashMap<crate::node::ScatterId, Vec<Vec<u32>>>,
+}
+
+impl CallSets {
+    fn site_id<A, B>(
+        &mut self,
+        f: u32,
+        site: Site,
+        a: &mut Vec<Vec<A>>,
+        b: &mut Vec<Vec<B>>,
+    ) -> u32 {
+        *self.id_of.entry((f, site)).or_insert_with(|| {
+            self.sites.push((f, site));
+            a.push(Vec::new());
+            b.push(Vec::new());
+            self.sites.len() as u32 - 1
+        })
+    }
+}
+
+fn operand_depth(of_site: &[u32], sid: u32) -> u32 {
+    of_site[sid as usize]
+}
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Node(usize),
+    Group(usize),
+    Site(u32),
+}
+
+#[derive(Clone)]
+enum SiteValue {
+    Unset,
+    Block {
+        inst: u32,
+        first: u32,
+        f: u32,
+        set: u32,
+    },
+    Outputs(Vec<Ref>),
 }
 
 // https://github.com/milanofthe/rsdag/issues/241
@@ -2118,6 +2329,11 @@ enum GroupKey {
         vectors: Vec<Vec<ExprId>>,
     },
     Solve(ArgList, bool),
+    Scatter {
+        id: crate::node::ScatterId,
+        depth: u32,
+        pure: bool,
+    },
     SolveMany {
         matrix: Vec<ExprId>,
         rhs_lists: Vec<ArgList>,
@@ -2129,12 +2345,15 @@ type System = (Vec<ExprId>, Vec<ArgList>);
 
 struct Groups {
     groups: Vec<(GroupKey, Vec<usize>)>,
+    sites: Vec<Vec<u32>>,
     kernel_of: Vec<Option<usize>>,
+    batch_of_site: Vec<Option<usize>>,
 }
 
 struct Lowering {
     p: Program,
     value: Vec<Option<Ref>>,
+    site: Vec<SiteValue>,
     template_consts_by_bits: HashMap<u64, Ref>,
 }
 
@@ -2254,6 +2473,7 @@ impl Templates {
         let mut lw = Lowering {
             p,
             value: Vec::new(),
+            site: Vec::new(),
             template_consts_by_bits: HashMap::default(),
         };
         let all: Vec<Ref> = outs
@@ -2434,6 +2654,7 @@ impl Program {
             | Kind::Gemv { .. }
             | Kind::Gemm { .. }
             | Kind::Solve { .. }
+            | Kind::Sums { .. }
             | Kind::Reduce(ReduceOp::Min | ReduceOp::Max) => false,
             _ => self.insts[i as usize].n_out == 1,
         };
@@ -2919,6 +3140,17 @@ impl Program {
                     let b = dense(&mut arg_pool, &mut max_args, b);
                     max_args = max_args.max((count * (n * n + n * k)) as usize);
                     Op::Solve { a, b, n, k, count }
+                }
+                Kind::Sums { ref starts } => {
+                    let start = arg_pool.len() as u32;
+                    arg_pool.extend_from_slice(o);
+                    let counts = arg_pool.len() as u32;
+                    arg_pool.extend_from_slice(starts);
+                    Op::Sums {
+                        start,
+                        counts,
+                        n: inst.n_out,
+                    }
                 }
             };
             ops.push(op);

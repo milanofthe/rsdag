@@ -184,6 +184,14 @@ impl Cone {
     pub(crate) fn pos(&self, e: ExprId) -> usize {
         self.at.get(e).expect("a node of the cone") as usize
     }
+
+    pub(crate) fn in_arena_order(mut self) -> Cone {
+        self.nodes.sort_unstable();
+        for (k, &e) in self.nodes.iter().enumerate() {
+            self.at.set(e, k as u32);
+        }
+        self
+    }
 }
 
 pub(crate) struct Flow<V> {
@@ -231,18 +239,22 @@ impl<K: Field> Graph<K> {
             at.set(e, VISITED_NOT_FINISHED);
             stack.push((e, true));
             ops.clear();
+            let mut site = |f: FuncId, c: u32, l: ArgList, ops: &mut Vec<ExprId>| {
+                if lists.insert(l) {
+                    ops.extend_from_slice(self.args(l));
+                }
+                if c != NO_CONTEXT && contexts.insert(c) {
+                    ops.extend_from_slice(self.args(self.contexts[c as usize].exprs));
+                }
+                if call_globals_as_operands && funcs.insert(f) {
+                    ops.extend_from_slice(self.globals_of(f));
+                }
+            };
             match *self.node(e) {
-                Node::Call(o, l) => {
-                    if lists.insert(l) {
-                        ops.extend_from_slice(self.args(l));
-                    }
-                    let c = self.output_ctx[o.0 as usize];
-                    if c != NO_CONTEXT && contexts.insert(c) {
-                        ops.extend_from_slice(self.args(self.contexts[c as usize].exprs));
-                    }
-                    let f = self.output(o).0;
-                    if call_globals_as_operands && funcs.insert(f) {
-                        ops.extend_from_slice(self.globals_of(f));
+                Node::Call(o, l) => site(self.output(o).0, self.output_ctx[o.0 as usize], l, ops),
+                Node::Scatter(s, t) => {
+                    for r in self.scatter_of(s).reads(t) {
+                        site(r.func, r.ctx, r.list, ops);
                     }
                 }
                 ref node => ops.extend_from_slice(&node.operands(&self.arg_pool)),
@@ -273,13 +285,16 @@ impl<K: Field> Graph<K> {
     }
 
     pub(crate) fn call_operand(&self, o: OutputId, l: ArgList, p: u32) -> ExprId {
-        let f = self.output(o).0;
+        self.site_operand(self.output(o).0, self.output_ctx[o.0 as usize], l, p)
+    }
+
+    pub(crate) fn site_operand(&self, f: FuncId, ctx: u32, l: ArgList, p: u32) -> ExprId {
         let n = self.funcs[f.0 as usize].params().len();
         if p as usize >= n {
             return self.globals_of(f)[p as usize - n];
         }
         let args = self.args(l);
-        match self.output_ctx[o.0 as usize] {
+        match ctx {
             NO_CONTEXT => args[p as usize],
             c => {
                 let c = &self.contexts[c as usize];
@@ -305,29 +320,38 @@ impl<K: Field> Graph<K> {
         for &e in cone.nodes.iter() {
             let val = |c: &ExprId| &vals[cone.pos(*c)];
             let node = *self.node(e);
+            let mut output_of_site = |f: FuncId, ctx: u32, l: ArgList, k: u32| -> V {
+                let (args, globals) = (self.site_args(ctx, l), self.globals(f));
+                let operand = |p: u32| match args.get(p as usize) {
+                    Some(a) => a,
+                    None => &globals[p as usize - args.len()],
+                };
+                let site = (f, ctx, l);
+                let reads = match reads_per_instance.get(&site) {
+                    Some(r) => r.clone(),
+                    None => {
+                        let moving: Vec<u32> = (0..(args.len() + globals.len()) as u32)
+                            .filter(|&p| !val(operand(p)).is_bottom())
+                            .collect();
+                        let r = self.reads(f, through, &moving);
+                        reads_per_instance.insert(site, r.clone());
+                        r
+                    }
+                };
+                let read = reads.get(k as usize).map_or(&[][..], |r| &r[..]);
+                V::join_all(read.iter().map(|&p| val(operand(p))))
+            };
             let v = match node {
                 Node::Const(_) | Node::Symbol(_) => leaf(&node),
                 Node::Call(o, l) => {
                     let (f, k) = self.output(o);
-                    let (args, globals) = (self.full_args(o, l), self.globals(f));
-                    let operand = |p: u32| match args.get(p as usize) {
-                        Some(a) => a,
-                        None => &globals[p as usize - args.len()],
-                    };
-                    let site = (f, self.output_ctx[o.0 as usize], l);
-                    let reads = match reads_per_instance.get(&site) {
-                        Some(r) => r.clone(),
-                        None => {
-                            let moving: Vec<u32> = (0..(args.len() + globals.len()) as u32)
-                                .filter(|&p| !val(operand(p)).is_bottom())
-                                .collect();
-                            let r = self.reads(f, through, &moving);
-                            reads_per_instance.insert(site, r.clone());
-                            r
-                        }
-                    };
-                    let read = reads.get(k as usize).map_or(&[][..], |r| &r[..]);
-                    V::join_all(read.iter().map(|&p| val(operand(p))))
+                    output_of_site(f, self.output_ctx[o.0 as usize], l, k)
+                }
+                Node::Scatter(s, t) => {
+                    let terms: Vec<V> = (self.scatter_of(s).reads(t))
+                        .map(|r| output_of_site(r.func, r.ctx, r.list, r.out))
+                        .collect();
+                    V::join_all(terms.iter())
                 }
                 _ => {
                     let ops = self.operands(e);

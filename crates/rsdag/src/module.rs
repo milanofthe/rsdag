@@ -46,6 +46,31 @@ pub struct FunctionData {
     pub extern_body: Option<String>,
 }
 
+/// A scatter as data (see [`Graph::scatter`]).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScatterData {
+    /// Its entries are the nodes from this one on.
+    pub first: ExprId,
+    pub parts: Vec<ScatterPart>,
+    /// Entry `t` has the terms `starts[t]..starts[t + 1]`.
+    pub starts: Vec<u32>,
+    /// A term is a part, one of its sites and an output of its function.
+    pub terms: Vec<(u32, u32, u32)>,
+}
+
+/// The instances of one function a scatter reads.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScatterPart {
+    pub func: FuncId,
+    /// The context the instances run in, as in
+    /// [`Module::call_contexts`].
+    pub context: Option<(Vec<u32>, ArgList)>,
+    /// The argument list of each instance.
+    pub sites: Vec<ArgList>,
+}
+
 /// A module as data: the nodes, the constants, the operand pool, the symbol
 /// names and the functions. Everything else in a [`Graph`] is a cache.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +95,9 @@ pub struct Module<K> {
     /// [`Graph::bind`]): the bound parameters and the list of their
     /// expressions; `None` for none.
     pub call_contexts: Vec<Option<(Vec<u32>, ArgList)>>,
+    /// The scatters the `Scatter` nodes name, in id order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scatters: Vec<ScatterData>,
 }
 
 pub use crate::constants::MODULE_VERSION;
@@ -124,6 +152,7 @@ impl<K> Module<K> {
             funcs: self.funcs,
             call_outputs: self.call_outputs,
             call_contexts: self.call_contexts,
+            scatters: self.scatters,
         }
     }
 
@@ -225,6 +254,65 @@ impl<K> Module<K> {
                         return dangling("operand");
                     }
                 }
+                Node::Scatter(s, t) => {
+                    let Some(data) = self.scatters.get(s.0 as usize) else {
+                        return dangling("scatter");
+                    };
+                    let n = data.starts.len().saturating_sub(1);
+                    if t as usize >= n || data.first.0 as usize + t as usize != i {
+                        return shape("scatter entry out of its scatter's nodes");
+                    }
+                    if t != 0 {
+                        continue;
+                    }
+                    let ascending = data.starts.windows(2).all(|w| w[0] <= w[1]);
+                    if !ascending || data.starts[n] as usize != data.terms.len() {
+                        return shape("scatter entries that are no ranges of its terms");
+                    }
+                    for p in &data.parts {
+                        let Some(f) = self.funcs.get(p.func.0 as usize) else {
+                            return dangling("scatter function");
+                        };
+                        if definable_from_node[p.func.0 as usize] > i {
+                            return dangling("callee parameter after its scatter");
+                        }
+                        let bound = match &p.context {
+                            None => 0,
+                            Some((at, l)) => {
+                                let fits = at.len() == l.len as usize
+                                    && at.windows(2).all(|w| w[0] < w[1])
+                                    && at.iter().all(|&q| (q as usize) < f.params.len());
+                                match list(l) {
+                                    Some(exprs) if fits && exprs.iter().all(before) => at.len(),
+                                    _ => return dangling("scatter context"),
+                                }
+                            }
+                        };
+                        for l in &p.sites {
+                            let Some(args) = list(l) else {
+                                return dangling("operand list");
+                            };
+                            if !args.iter().all(before) {
+                                return dangling("operand");
+                            }
+                            if f.params.len() != args.len() + bound {
+                                return shape("site with another argument count than its function");
+                            }
+                        }
+                    }
+                    for &(part, site, out) in &data.terms {
+                        let Some(p) = data.parts.get(part as usize) else {
+                            return dangling("scatter part");
+                        };
+                        let f = &self.funcs[p.func.0 as usize];
+                        if site as usize >= p.sites.len() || out as usize >= f.outputs.len() {
+                            return dangling("scatter term");
+                        }
+                        if matches!(f.outputs[out as usize], Output::Expr(e) if !before(&e)) {
+                            return dangling("callee output after its scatter");
+                        }
+                    }
+                }
                 Node::Reduce(_, l) | Node::Dot(l) | Node::Solve(l, _) | Node::Call(_, l) => {
                     let Some(args) = list(&l) else {
                         return dangling("operand list");
@@ -318,7 +406,33 @@ impl<K: Field> Graph<K> {
                     })
                 })
                 .collect(),
+            scatters: (self.scatters_slice().iter())
+                .map(|s| {
+                    let mut starts = vec![0u32];
+                    let mut terms = Vec::with_capacity(s.n_terms());
+                    for t in 0..s.n() as u32 {
+                        terms.extend(s.reads(t).map(|r| (r.part, r.site, r.out)));
+                        starts.push(terms.len() as u32);
+                    }
+                    ScatterData {
+                        first: s.first,
+                        parts: (s.parts.iter())
+                            .map(|p| ScatterPart {
+                                func: p.func,
+                                context: self.context_data(p.ctx),
+                                sites: p.sites.to_vec(),
+                            })
+                            .collect(),
+                        starts,
+                        terms,
+                    }
+                })
+                .collect(),
         }
+    }
+
+    fn context_data(&self, c: u32) -> Option<(Vec<u32>, ArgList)> {
+        (c != crate::graph::NO_CONTEXT).then(|| (self.context_at(c).to_vec(), self.context_list(c)))
     }
 
     /// Rebuild a graph from a module, re-interning every node so the
@@ -388,13 +502,16 @@ impl<K: Field> Graph<K> {
             funcs: Vec::with_capacity(module.funcs.len()),
         };
         let mut ops: Vec<ExprId> = Vec::new();
+        let mut entries: Vec<ExprId> = Vec::new();
         for node in &module.nodes {
             ops.clear();
-            ops.extend(
-                node.operands(&module.arg_pool)
-                    .iter()
-                    .map(|x| map.exprs[x.0 as usize]),
-            );
+            if !matches!(node, Node::Scatter(..)) {
+                ops.extend(
+                    node.operands(&module.arg_pool)
+                        .iter()
+                        .map(|x| map.exprs[x.0 as usize]),
+                );
+            }
             let e = match *node {
                 Node::Const(c) => self.konst(module.consts[c.0 as usize].clone()),
                 Node::Symbol(s) => {
@@ -423,6 +540,16 @@ impl<K: Field> Graph<K> {
                         }
                     }
                 }
+                Node::Scatter(s, 0) => {
+                    entries = self.load_scatter(
+                        module,
+                        &module.scatters[s.0 as usize],
+                        &mut map,
+                        &bodies,
+                    );
+                    entries[0]
+                }
+                Node::Scatter(_, t) => entries[t as usize],
                 _ => self.intern_unfolded(*node, &ops),
             };
             map.exprs.push(e);
@@ -435,6 +562,56 @@ impl<K: Field> Graph<K> {
             symbols: map.symbols,
             funcs: map.funcs,
         })
+    }
+
+    fn load_scatter(
+        &mut self,
+        module: &Module<K>,
+        data: &ScatterData,
+        map: &mut LoadMap,
+        bodies: &[Option<Arc<dyn ExternBundle>>],
+    ) -> Vec<ExprId> {
+        let list = |l: &ArgList, map: &LoadMap| -> Vec<ExprId> {
+            module.arg_pool[l.start as usize..(l.start + l.len) as usize]
+                .iter()
+                .map(|x| map.exprs[x.0 as usize])
+                .collect()
+        };
+        let mut parts = Vec::with_capacity(data.parts.len());
+        for p in &data.parts {
+            let func = self.sync_loaded(module, p.func, map, bodies);
+            let ctx = match &p.context {
+                None => crate::graph::NO_CONTEXT,
+                Some((at, l)) => {
+                    let pairs: Vec<(u32, ExprId)> = at.iter().copied().zip(list(l, map)).collect();
+                    self.bind(func, &pairs).ctx
+                }
+            };
+            let sites: Vec<ArgList> = (p.sites.iter())
+                .map(|l| self.site(ctx, &list(l, map)))
+                .collect();
+            parts.push(crate::graph::Part {
+                func,
+                ctx,
+                sites: sites.into(),
+            });
+        }
+        let mut placed = Vec::with_capacity(data.terms.len());
+        for (t, w) in data.starts.windows(2).enumerate() {
+            for &(part, site, out) in &data.terms[w[0] as usize..w[1] as usize] {
+                placed.push(crate::graph::Placed {
+                    entry: t as u32,
+                    part,
+                    site,
+                    out,
+                });
+            }
+        }
+        let mut entries = vec![self.zero(); data.starts.len() - 1];
+        for (t, e) in self.scatter_placed(parts, placed) {
+            entries[t as usize] = e;
+        }
+        entries
     }
 
     fn sync_loaded(
