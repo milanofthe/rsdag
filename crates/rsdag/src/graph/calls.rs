@@ -341,6 +341,20 @@ impl<K: Field> Graph<K> {
         Bound { func: f, ctx }
     }
 
+    /// What `b` binds: its function's bound parameters, ascending, and their
+    /// expressions (see [`bind`](Self::bind)).
+    pub fn bindings(&self, b: Bound) -> Vec<(u32, ExprId)> {
+        match b.ctx {
+            NO_CONTEXT => Vec::new(),
+            c => {
+                let c = &self.contexts[c as usize];
+                (c.at.iter().copied())
+                    .zip(self.args(c.exprs).iter().copied())
+                    .collect()
+            }
+        }
+    }
+
     pub(crate) fn context_over(&mut self, c: u32, f: FuncId, exprs: &[ExprId]) -> u32 {
         if c == NO_CONTEXT {
             return NO_CONTEXT;
