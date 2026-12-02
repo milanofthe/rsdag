@@ -318,7 +318,7 @@ struct Forest {
     tables: Scratch,
     pure: Vec<bool>,
     fused_into: Vec<Option<usize>>,
-    split: bool,
+    pure_inputs: Option<Vec<bool>>,
     extended_call_operands: HashMap<(u32, Site), Vec<ExprId>>,
 }
 
@@ -917,10 +917,6 @@ impl Program {
                 }
             }
         }
-        let is_pure = |p: &Program, r: Ref| match r {
-            Ref::Value(j, _) => p.insts[j as usize].pure,
-            Ref::Input(k) => pure_inputs.is_some_and(|m| m.get(k as usize) == Some(&true)),
-        };
         let mut calls: Vec<(u32, Vec<bool>)> = group_outputs_read.into_iter().collect();
         calls.sort_unstable_by_key(|c| c.0);
         let mut dead = vec![false; m];
@@ -934,13 +930,11 @@ impl Program {
                 func,
                 n_groups,
                 n_args,
-                ref reads,
-                stateful,
+                ..
             } = self.insts[i as usize].kind
             else {
                 unreachable!()
             };
-            let reads = reads.clone();
             let function = ctx.func(FuncId(func));
             let old = self.bundles[bundle as usize].clone();
             let Some(outs) = function.slot_outputs(&old) else {
@@ -954,46 +948,7 @@ impl Program {
             if Arc::ptr_eq(&body.bundle, &old) {
                 continue;
             }
-            let own = self.ins(i as usize).to_vec();
-            let own = &own[..own.len() - usize::from(stateful)];
-            let mask = old.pure_args().to_vec();
-            let prolog = stateful.then(|| match own_last(self, i) {
-                Ref::Value(p, 0) => p,
-                _ => unreachable!("a stateful call's last operand is its state"),
-            });
-            let n_in = own.len() / n_groups as usize;
-            let n_pure = mask.iter().filter(|&&p| p).count();
-            let mut from_list_or_prolog: Vec<Result<usize, usize>> =
-                Vec::with_capacity(n_args as usize);
-            let mut rank = 0;
-            let mut at_read: Vec<Option<usize>> = vec![None; n_args as usize];
-            if let Some(r) = &reads {
-                for (k, &q) in r.iter().enumerate() {
-                    at_read[q as usize] = Some(k);
-                }
-            }
-            for p in 0..n_args as usize {
-                from_list_or_prolog.push(match (&reads, at_read[p]) {
-                    (None, _) => Ok(p),
-                    (Some(_), Some(k)) => Ok(k),
-                    (Some(_), None) => Err(rank),
-                });
-                rank += usize::from(mask.get(p) == Some(&true));
-            }
-            let pro_ins: Option<Vec<Ref>> = prolog.map(|p| self.ins(p as usize).to_vec());
-            let mut whole_args: Vec<Ref> = Vec::with_capacity(n_groups as usize * n_args as usize);
-            for g in 0..n_groups as usize {
-                let list = &own[g * n_in..(g + 1) * n_in];
-                for f in &from_list_or_prolog {
-                    whole_args.push(match *f {
-                        Ok(k) => list[k],
-                        Err(k) => {
-                            let pro = pro_ins.as_ref().expect("an argument not read is pure");
-                            pro[g * n_pure + k]
-                        }
-                    });
-                }
-            }
+            let (whole_args, prolog) = self.whole_args(i);
             if let Some(p) = prolog {
                 dead[p as usize] = true;
             }
@@ -1007,50 +962,14 @@ impl Program {
                     self.bundles.len() as u32 - 1
                 }
             };
-            let lists: Vec<&[Ref]> = whole_args.chunks(n_args as usize).collect();
-            let mask = b.pure_args();
-            let stateful = !pure
-                && pure_inputs.is_some()
-                && b.state_len() > 0
-                && mask.iter().any(|&p| p)
-                && lists.iter().all(|a| {
-                    a.len() == mask.len()
-                        && a.iter().zip(mask).all(|(&r, &p)| !p || is_pure(self, r))
-                });
-            let reads: Option<Arc<[u32]>> = stateful
-                .then(|| b.main_reads())
-                .flatten()
-                .filter(|r| r.len() < n_args as usize)
-                .map(Into::into);
-            let mut ins: Vec<Ref> = match &reads {
-                None => whole_args.clone(),
-                Some(r) => (lists.iter())
-                    .flat_map(|a| r.iter().map(move |&p| a[p as usize]))
-                    .collect(),
-            };
-            if stateful {
-                let pure_args: Vec<Ref> = (lists.iter())
-                    .flat_map(|a| a.iter().zip(mask).filter(|&(_, &p)| p).map(|(&r, _)| r))
-                    .collect();
-                let kind = Kind::CallProlog {
-                    bundle: at_bundle,
-                    n_groups,
-                    n_pure: mask.iter().filter(|&&p| p).count() as u32,
-                };
-                let width = super::calls::state_block(n_groups, b.state_len() as u32);
-                let p = self.push(kind, pure_args, width, true);
-                ins.push(Ref::Value(p, 0));
-            }
-            let width = b.n_outputs() as u32;
-            let kind = Kind::Call {
-                bundle: at_bundle,
-                func,
+            let at = self.call(
+                (at_bundle, func),
                 n_groups,
                 n_args,
-                reads,
-                stateful,
-            };
-            let at = self.push(kind, ins, n_groups * width, pure);
+                &whole_args,
+                pure,
+                pure_inputs,
+            );
             let slots: Vec<u32> = (outs.iter())
                 .map(|&k| {
                     body.slot_of
@@ -1085,6 +1004,125 @@ impl Program {
             },
             r => r,
         });
+    }
+}
+
+impl Program {
+    fn is_pure(&self, r: Ref, pure_inputs: Option<&[bool]>) -> bool {
+        match r {
+            Ref::Value(j, _) => self.insts[j as usize].pure,
+            Ref::Input(k) => pure_inputs.is_some_and(|m| m.get(k as usize) == Some(&true)),
+        }
+    }
+
+    fn whole_args(&self, i: u32) -> (Vec<Ref>, Option<u32>) {
+        let Kind::Call {
+            bundle,
+            n_groups,
+            n_args,
+            ref reads,
+            stateful,
+            ..
+        } = self.insts[i as usize].kind
+        else {
+            unreachable!("the arguments of a call")
+        };
+        let own = self.ins(i as usize);
+        let own = &own[..own.len() - usize::from(stateful)];
+        let mask = self.bundles[bundle as usize].pure_args();
+        let prolog = stateful.then(|| match own_last(self, i) {
+            Ref::Value(p, 0) => p,
+            _ => unreachable!("a stateful call's last operand is its state"),
+        });
+        let n_in = own.len() / (n_groups as usize).max(1);
+        let n_pure = mask.iter().filter(|&&p| p).count();
+        let mut from_list_or_prolog: Vec<Result<usize, usize>> =
+            Vec::with_capacity(n_args as usize);
+        let mut rank = 0;
+        let mut at_read: Vec<Option<usize>> = vec![None; n_args as usize];
+        if let Some(r) = reads {
+            for (k, &q) in r.iter().enumerate() {
+                at_read[q as usize] = Some(k);
+            }
+        }
+        for p in 0..n_args as usize {
+            from_list_or_prolog.push(match (reads, at_read[p]) {
+                (None, _) => Ok(p),
+                (Some(_), Some(k)) => Ok(k),
+                (Some(_), None) => Err(rank),
+            });
+            rank += usize::from(mask.get(p) == Some(&true));
+        }
+        let pro_ins: &[Ref] = prolog.map_or(&[], |p| self.ins(p as usize));
+        let mut whole_args: Vec<Ref> = Vec::with_capacity(n_groups as usize * n_args as usize);
+        for g in 0..n_groups as usize {
+            let list = &own[g * n_in..(g + 1) * n_in];
+            for f in &from_list_or_prolog {
+                whole_args.push(match *f {
+                    Ok(k) => list[k],
+                    Err(k) => pro_ins[g * n_pure + k],
+                });
+            }
+        }
+        (whole_args, prolog)
+    }
+
+    fn call(
+        &mut self,
+        (bundle, func): (u32, u32),
+        n_groups: u32,
+        n_args: u32,
+        whole_args: &[Ref],
+        pure: bool,
+        pure_inputs: Option<&[bool]>,
+    ) -> u32 {
+        let b = self.bundles[bundle as usize].clone();
+        let list = |g: usize| &whole_args[g * n_args as usize..(g + 1) * n_args as usize];
+        let groups = 0..n_groups as usize;
+        let mask = b.pure_args();
+        let stateful = !pure
+            && pure_inputs.is_some()
+            && b.state_len() > 0
+            && mask.iter().any(|&p| p)
+            && mask.len() == n_args as usize
+            && groups.clone().all(|g| {
+                (list(g).iter().zip(mask)).all(|(&r, &p)| !p || self.is_pure(r, pure_inputs))
+            });
+        // https://github.com/milanofthe/rsdag/issues/241
+        let reads: Option<Arc<[u32]>> = stateful
+            .then(|| b.main_reads())
+            .flatten()
+            .filter(|r| r.len() < n_args as usize)
+            .map(Into::into);
+        let mut ins: Vec<Ref> = match &reads {
+            None => whole_args.to_vec(),
+            Some(r) => (groups.clone())
+                .flat_map(|g| r.iter().map(move |&p| list(g)[p as usize]))
+                .collect(),
+        };
+        if stateful {
+            let pure_args: Vec<Ref> = groups
+                .flat_map(|g| list(g).iter().zip(mask).filter(|&(_, &p)| p))
+                .map(|(&r, _)| r)
+                .collect();
+            let kind = Kind::CallProlog {
+                bundle,
+                n_groups,
+                n_pure: mask.iter().filter(|&&p| p).count() as u32,
+            };
+            let width = super::calls::state_block(n_groups, b.state_len() as u32);
+            let prolog = self.push(kind, pure_args, width, true);
+            ins.push(Ref::Value(prolog, 0));
+        }
+        let kind = Kind::Call {
+            bundle,
+            func,
+            n_groups,
+            n_args,
+            reads,
+            stateful,
+        };
+        self.push(kind, ins, n_groups * b.n_outputs() as u32, pure)
     }
 }
 
@@ -1226,20 +1264,6 @@ impl Forest {
     #[inline]
     fn pos(&self, e: ExprId) -> usize {
         self.tables.pos[e.0 as usize] as usize
-    }
-
-    fn stateful(&self, b: &dyn ExternBundle, lists: &[&[ExprId]]) -> bool {
-        let mask = b.pure_args();
-        self.split
-            && b.state_len() > 0
-            && mask.iter().any(|&p| p)
-            && lists.iter().all(|args| {
-                args.len() == mask.len()
-                    && args
-                        .iter()
-                        .zip(mask)
-                        .all(|(&a, &p)| !p || self.pure[self.pos(a)])
-            })
     }
 
     #[inline]
@@ -1395,9 +1419,13 @@ impl Forest {
             tables: t,
             pure,
             fused_into,
-            split: pure_inputs.is_some(),
+            pure_inputs: pure_inputs.map(<[bool]>::to_vec),
             extended_call_operands: ext,
         }
+    }
+
+    fn mask(&self, ops: &[ExprId]) -> Option<Vec<bool>> {
+        (self.pure_inputs.as_ref()).map(|_| ops.iter().map(|&a| self.pure[self.pos(a)]).collect())
     }
 
     fn site_pure<K: Field>(&self, ctx: &Graph<K>, f: u32, site: Site) -> bool {
@@ -1455,9 +1483,7 @@ impl Forest {
                     let outs = &calls.sets[set as usize];
                     let ops = self.call_ops(ctx, f, site);
                     let args: Vec<Ref> = ops.iter().map(|&a| self.val(&lw, a)).collect();
-                    let mask: Option<Vec<bool>> = self
-                        .split
-                        .then(|| ops.iter().map(|&a| self.pure[self.pos(a)]).collect());
+                    let mask = self.mask(ops);
                     let t = templates.get(ctx, f, outs, mask);
                     let values = lw.expand(&mut bodies, &t, &args);
                     for &(mi, at) in &calls.members[sid as usize] {
@@ -2140,51 +2166,11 @@ impl Forest {
         let args: Vec<&[ExprId]> = lists.iter().map(|&l| self.call_ops(ctx, f, l)).collect();
         let (n_groups, n_args) = (lists.len() as u32, args[0].len() as u32);
         let pure = lists.iter().all(|&l| self.site_pure(ctx, f, l));
-        let stateful = !pure && self.stateful(&*b, &args);
-        // https://github.com/milanofthe/rsdag/issues/241
-        let main_phase_reads: Option<Arc<[u32]>> = stateful
-            .then(|| b.main_reads())
-            .flatten()
-            .filter(|r| r.len() < n_args as usize)
-            .map(Into::into);
-        let mut ins: Vec<Ref> = match &main_phase_reads {
-            None => args
-                .iter()
-                .flat_map(|a| a.iter())
-                .map(|&a| self.val(lw, a))
-                .collect(),
-            Some(r) => args
-                .iter()
-                .flat_map(|a| r.iter().map(move |&p| a[p as usize]))
-                .map(|a| self.val(lw, a))
-                .collect(),
-        };
-        if stateful {
-            let mask = b.pure_args();
-            let pure_args: Vec<Ref> = args
-                .iter()
-                .flat_map(|a| a.iter().zip(mask).filter(|&(_, &p)| p))
-                .map(|(&a, _)| self.val(lw, a))
-                .collect();
-            let n_pure = mask.iter().filter(|&&p| p).count() as u32;
-            let kind = Kind::CallProlog {
-                bundle,
-                n_groups,
-                n_pure,
-            };
-            let width = super::calls::state_block(n_groups, b.state_len() as u32);
-            let prolog = lw.push(kind, pure_args, width, true);
-            ins.push(Ref::Value(prolog, 0));
-        }
-        let kind = Kind::Call {
-            bundle,
-            func: f,
-            n_groups,
-            n_args,
-            reads: main_phase_reads,
-            stateful,
-        };
-        let inst = lw.push(kind, ins, n_groups * n_out, pure);
+        let whole_args: Vec<Ref> = (args.iter().flat_map(|a| a.iter()))
+            .map(|&a| self.val(lw, a))
+            .collect();
+        let split = self.pure_inputs.as_deref();
+        let inst = (lw.p).call((bundle, f), n_groups, n_args, &whole_args, pure, split);
         let outs = &calls.sets[set as usize];
         let mut call_nodes: Vec<(usize, u32, u32)> = Vec::new();
         for (g, &sid) in sites.iter().enumerate() {
