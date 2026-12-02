@@ -32,7 +32,7 @@
 //! transcendental through the same host function.
 
 use rsdag::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
-use rsdag::tape::calls::{Call, Phase};
+use rsdag::tape::calls::{Call, Operands, Phase};
 use rsdag::tape::{input_index, read, Accum, Fold, Op, Operand, Src, INPUT};
 use rsdag::{ExternBundle, Instances, Program, Tape};
 use rustc_hash::FxHashMap;
@@ -1445,34 +1445,45 @@ impl<'a, I: Isa> Emitter<'a, I> {
     fn call_op(&mut self, i: usize, bundle: u32) {
         let t = self.tape;
         let c = t.call(i);
-        let operands = c.operands.expect("a call of the tape names its operands");
-        let host_gathers_from_table = operands.len() >= HOST_GATHER_MIN_ARGS;
+        let o = c.operands;
+        let host_gathers_from_table = c.n_groups * o.n_in() >= HOST_GATHER_MIN_ARGS;
         if host_gathers_from_table {
-            self.publish(operands);
+            self.publish(o.shared);
+            self.publish(o.rows);
         } else {
-            let arg_index_of_operand: Option<Vec<u32>> = c.places.map(|p| {
-                (0..operands.len())
-                    .map(|k| ((k / p.len()) * c.n_args) as u32 + p[k % p.len()])
-                    .collect()
-            });
-            self.gather_at(operands, arg_index_of_operand.as_deref(), c.args);
+            let place = |j: usize| c.places.map_or(j as u32, |p| p[j]);
+            let operands: Vec<u32> = (0..c.n_groups).flat_map(|g| o.row(g)).collect();
+            let arg_index_of_operand: Vec<u32> = (0..c.n_groups)
+                .flat_map(|g| (0..o.n_in()).map(move |j| (g * c.n_args) as u32 + place(j)))
+                .collect();
+            self.gather_at(&operands, Some(&arg_index_of_operand), c.args);
         }
         // SAFETY: the bundles go with the code (`NativeTape::bundles`), and
         // what an `Arc` holds never moves.
         let b: &'static dyn ExternBundle =
             unsafe { &*(&*self.bundles[bundle as usize] as *const dyn ExternBundle) };
+        let table = |e: &mut Self, v: &[u32]| -> &'static [u32] {
+            match host_gathers_from_table {
+                true => e.keep(v),
+                false => &[],
+            }
+        };
         let call = Call {
             bundle: b,
             phase: c.phase,
             n_groups: c.n_groups,
             n_args: c.n_args,
             n_out: c.n_out,
-            operands: host_gathers_from_table.then(|| self.keep(operands)),
+            operands: Operands {
+                own: self.keep(o.own),
+                shared: table(self, o.shared),
+                rows: table(self, o.rows),
+            },
+            gathered: !host_gathers_from_table,
             places: c
                 .places
                 .filter(|_| host_gathers_from_table)
                 .map(|p| self.keep(p)),
-            own: c.own.map(|o| self.keep(o)),
             args: c.args,
             out: c.out,
             state: c.state,

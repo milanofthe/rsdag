@@ -81,11 +81,11 @@ pub enum Op {
     /// `n_out` outputs to `dst + g*n_out ..`; with a `state` slot (not
     /// [`NO_STATE`]), the bundle's main phase over group `g`'s instance
     /// state at `state + g*state_len`. The operands are `n_in` per group,
-    /// group-major at `arg_pool[start ..]`: the arguments in order, or with
-    /// `reads` (not [`ALL_ARGS`]) the ones at the positions
-    /// `arg_pool[reads .. reads+n_in]`, the only ones a main phase reads
-    /// (see [`Tape::main_reads`]); the others are left unset. The
-    /// arguments are gathered at `args` in the gather area (see
+    /// in columns at `arg_pool[start ..]` (see [`Tape::operands`]): the
+    /// arguments in order, or with `reads` (not [`ALL_ARGS`]) the ones at
+    /// the positions `arg_pool[reads .. reads+n_in]`, the only ones a main
+    /// phase reads (see [`Tape::main_reads`]); the others are left unset.
+    /// The arguments are gathered at `args` in the gather area (see
     /// [`calls`]).
     Call {
         bundle: u32,
@@ -99,19 +99,16 @@ pub enum Op {
         args: u32,
     },
     /// The prolog of `bundles[b]` for `n_groups` instances, their pure
-    /// arguments group-major at `arg_pool[start ..]`, `n_pure` per group:
-    /// instance `g`'s state to `dst + g*state_len ..`. The pure arguments
-    /// in which the instances can differ are the `n_own` positions at
-    /// `arg_pool[own ..]`; at every other position all instances read one
-    /// operand, so only these decide which instances share a state row
-    /// (see [`calls::share_rows`]).
+    /// arguments in columns at `arg_pool[start ..]`, `n_pure` per group
+    /// (see [`Tape::operands`]): instance `g`'s state to
+    /// `dst + g*state_len ..`. The instances can differ in the arguments
+    /// at the own columns only, so only these decide which instances share
+    /// a state row (see [`calls::share_rows`]).
     CallProlog {
         bundle: u32,
         start: u32,
         n_groups: u32,
         n_pure: u32,
-        own: u32,
-        n_own: u32,
         args: u32,
     },
     /// A matrix-vector product: `m` rows of `n` in `a` against `x`, the rows
@@ -456,6 +453,16 @@ pub fn call_ops(bundle: &dyn ExternBundle, call: &Op) -> u64 {
     }
 }
 
+/// The operands of a call of `n_groups` instances of `n_in` operands, as
+/// the pool holds them from `start`: the number of own columns, the own
+/// columns, the shared operands and the rows (see [`calls::Operands`]).
+pub fn operands(pool: &[u32], start: u32, n_groups: u32, n_in: u32) -> calls::Operands<'_> {
+    let (at, n_own) = (start as usize + 1, pool[start as usize] as usize);
+    let (own, rest) = pool[at..].split_at(n_own);
+    let n_operands = n_in as usize - n_own + n_groups as usize * n_own;
+    calls::Operands::of(own, &rest[..n_operands], n_groups as usize)
+}
+
 struct CallFootprint {
     slot_ranges_read: Vec<(u32, u32)>,
     slot_range_written: (u32, u32),
@@ -472,9 +479,9 @@ fn plan_stages(
 ) -> Vec<Stage> {
     let call = |i: usize| -> Option<CallFootprint> {
         let d = dst[i];
-        let slots = |start: u32, len: u32| {
-            pool[start as usize..(start + len) as usize]
-                .iter()
+        let slots = |start: u32, n_groups: u32, n_in: u32| {
+            let o = operands(pool, start, n_groups, n_in);
+            (o.shared.iter().chain(o.rows))
                 .filter(|&&k| input_index(k).is_none())
                 .map(|&k| (k, k + 1))
                 .collect::<Vec<_>>()
@@ -489,7 +496,7 @@ fn plan_stages(
                 state,
                 ..
             } => {
-                let mut r = slots(start, n_groups * n_in);
+                let mut r = slots(start, n_groups, n_in);
                 if state != NO_STATE {
                     let sl = bundles[bundle as usize].state_len() as u32;
                     r.push((state, state + calls::state_block(n_groups, sl)));
@@ -506,7 +513,7 @@ fn plan_stages(
                 let sl = bundles[bundle as usize].state_len() as u32;
                 (
                     bundle,
-                    slots(start, n_groups * n_pure),
+                    slots(start, n_groups, n_pure),
                     calls::state_block(n_groups, sl),
                     n_groups,
                 )
@@ -751,6 +758,11 @@ impl Tape {
             let names: Vec<String> = self.pool(start, len).iter().map(|&k| name(k)).collect();
             names.join(", ")
         };
+        let table = |start: u32, n_groups: u32, n_in: u32| -> String {
+            let o = self.operands(start, n_groups, n_in);
+            let rows = (0..n_groups as usize).flat_map(|g| o.row(g));
+            rows.map(name).collect::<Vec<String>>().join(", ")
+        };
         let src = |s: Src, len: u32| match s {
             Src::Inputs(k) => format!("i{k}..i{}", k + len),
             Src::Pool(start) => format!("[{}]", list(start, len)),
@@ -785,7 +797,7 @@ impl Tape {
                     ..
                 } => format!(
                     "Call(b{bundle}, [{}]{}) -> {n_out}",
-                    list(start, n_in),
+                    table(start, 1, n_in),
                     state_text(state)
                 ),
                 Op::Call {
@@ -798,7 +810,7 @@ impl Tape {
                     ..
                 } => format!(
                     "CallBatch(b{bundle}, {n_groups} x [{}]{}) -> {n_groups} x {n_out}",
-                    list(start, n_groups * n_in),
+                    table(start, n_groups, n_in),
                     state_text(state)
                 ),
                 Op::CallProlog {
@@ -806,13 +818,11 @@ impl Tape {
                     start,
                     n_groups,
                     n_pure,
-                    own,
-                    n_own,
                     ..
                 } => format!(
                     "CallProlog(b{bundle}, {n_groups} x [{}], own {:?}) -> {n_groups} x {}",
-                    list(start, n_groups * n_pure),
-                    self.pool(own, n_own),
+                    table(start, n_groups, n_pure),
+                    self.operands(start, n_groups, n_pure).own,
                     self.bundles[bundle as usize].state_len()
                 ),
                 Op::Gemv { a, x, m, n, acc } => {
@@ -1414,7 +1424,6 @@ impl Tape {
                 n_groups,
                 n_pure,
                 args,
-                ..
             } => {
                 let sl = self.bundles[bundle as usize].state_len() as u32;
                 (
@@ -1432,10 +1441,6 @@ impl Tape {
             }
             _ => panic!("op {i} is not a call"),
         };
-        let own = match *op {
-            Op::CallProlog { own, n_own, .. } => Some(self.pool(own, n_own)),
-            _ => None,
-        };
         let b = &*self.bundles[bundle as usize];
         calls::Call {
             bundle: b,
@@ -1443,9 +1448,9 @@ impl Tape {
             n_groups: n_groups as usize,
             n_args: n_args as usize,
             n_out: n_out as usize,
-            operands: Some(self.pool(start, n_groups * n_in)),
+            operands: self.operands(start, n_groups, n_in),
+            gathered: false,
             places,
-            own,
             args: args as usize,
             out: self.dst[i] as usize,
             state: state as usize,
@@ -1520,6 +1525,12 @@ impl Tape {
     /// The operand list `start .. start + len` of the pool.
     pub fn pool(&self, start: u32, len: u32) -> &[u32] {
         &self.arg_pool[start as usize..(start + len) as usize]
+    }
+
+    /// The operands of a call of `n_groups` instances of `n_in` operands
+    /// that the pool holds from `start` (see [`operands`]).
+    pub fn operands(&self, start: u32, n_groups: u32, n_in: u32) -> calls::Operands<'_> {
+        operands(&self.arg_pool, start, n_groups, n_in)
     }
 
     /// The bundles the calls call, by index.
@@ -1597,7 +1608,8 @@ impl Tape {
                 state,
                 ..
             } => {
-                dense(Src::Pool(start), n_groups * n_in, f);
+                let o = self.operands(start, n_groups, n_in);
+                o.shared.iter().chain(o.rows).for_each(|&k| f(k));
                 if state != NO_STATE {
                     f(state);
                 }
@@ -1607,7 +1619,10 @@ impl Tape {
                 n_groups,
                 n_pure,
                 ..
-            } => dense(Src::Pool(start), n_groups * n_pure, f),
+            } => {
+                let o = self.operands(start, n_groups, n_pure);
+                o.shared.iter().chain(o.rows).for_each(|&k| f(k));
+            }
             Op::Gemv { a, x, m, n, acc: c } => {
                 dense(a, m * n, f);
                 dense(x, n, f);

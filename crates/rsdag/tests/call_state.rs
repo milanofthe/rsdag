@@ -163,7 +163,10 @@ fn instances_share_rows_by_the_arguments_they_own() {
         let c = split.call(prolog);
         assert_eq!(c.n_groups, qs.len());
         let own: &[u32] = if shared_q { &[] } else { &[1] };
-        assert_eq!(c.own, Some(own), "{}", split.dump());
+        assert_eq!(c.operands.own, own, "{}", split.dump());
+        let (card_and_q, instances) = (2, qs.len());
+        assert_eq!(c.operands.shared.len(), card_and_q - own.len());
+        assert_eq!(c.operands.rows.len(), own.len() * instances);
 
         let mut w = vec![0.0; split.work_len()];
         split.eval_prolog_into(&vals, &mut w);
