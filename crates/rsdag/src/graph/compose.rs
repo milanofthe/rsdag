@@ -56,7 +56,7 @@ impl<K: Field> Graph<K> {
             imported,
             imported_contexts: HashMap::default(),
         };
-        crate::transform::rewrite(&mut rule, roots)
+        crate::transform::rewrite_sites(&mut rule, roots)
     }
 }
 
@@ -85,6 +85,16 @@ impl<K: Field> crate::transform::Rule<K> for Import<'_, K> {
         outs: &[(ExprId, u32)],
         vals: &mut Vec<ExprId>,
     ) {
+        let (f, ctx) = self.site(call);
+        let l = self.g.intern_args(call.args);
+        for &(_, k) in outs {
+            vals.push(self.g.call_list_in(f, k, ctx, l));
+        }
+    }
+}
+
+impl<K: Field> Import<'_, K> {
+    fn site(&mut self, call: &crate::transform::Call<ExprId>) -> (FuncId, u32) {
         let f = self.g.import(self.other, call.f, self.imported);
         let ctx = match call.ctx {
             NO_CONTEXT => NO_CONTEXT,
@@ -95,9 +105,17 @@ impl<K: Field> crate::transform::Rule<K> for Import<'_, K> {
                 self.g.bind(f, &pairs).ctx
             }),
         };
-        let l = self.g.intern_args(call.args);
-        for &(_, k) in outs {
-            vals.push(self.g.call_list_in(f, k, ctx, l));
-        }
+        (f, ctx)
+    }
+}
+
+impl<K: Field> crate::transform::Resite<K> for Import<'_, K> {
+    const IN_PLACE: bool = false;
+    fn target(&mut self) -> &mut Graph<K> {
+        self.g
+    }
+    fn resite(&mut self, call: &crate::transform::Call<ExprId>) -> crate::transform::Resited {
+        let (f, ctx) = self.site(call);
+        crate::transform::Resited::Site(f, ctx)
     }
 }

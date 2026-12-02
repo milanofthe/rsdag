@@ -6,12 +6,13 @@
 //! orders from [`crate::semantics`], so a value cannot depend on which
 //! evaluator computed it. An unbound symbol is `NaN`, as a missing input is
 //! for a tape. Calls evaluate their function once per distinct argument
-//! list through the function's body, a bundle.
+//! list through the function's body, a bundle; an entry of a scatter adds
+//! its terms from the left.
 
 use std::collections::HashMap;
 
 use crate::field::Field;
-use crate::func::{Body, FuncId, Output, OutputId};
+use crate::func::{Body, FuncId, Output};
 use crate::graph::Graph;
 use crate::node::ArgList;
 use crate::node::{ExprId, Node, SymbolId};
@@ -22,9 +23,17 @@ fn node_value<K: Field>(
     node: &Node,
     mut get: impl FnMut(ExprId) -> f64,
     sym: &mut impl FnMut(SymbolId) -> f64,
-    call: &mut impl FnMut(OutputId, ArgList, &[f64]) -> f64,
+    call: &mut impl FnMut(Site, u32, &[f64]) -> f64,
     solve: &mut impl FnMut(ArgList, &[f64], u32) -> f64,
 ) -> f64 {
+    let mut output_of_site = |site: Site, out: u32, get: &mut dyn FnMut(ExprId) -> f64| {
+        let globals = ctx.globals(site.0);
+        let params_in_order = ctx.site_args(site.1, site.2);
+        let vals: Vec<f64> = (params_in_order.iter().chain(&globals[..]))
+            .map(|&a| get(a))
+            .collect();
+        call(site, out, &vals)
+    };
     match *node {
         Node::Const(c) => ctx.const_val(c).to_f64(),
         Node::Symbol(s) => sym(s),
@@ -56,12 +65,14 @@ fn node_value<K: Field>(
             dot_slice(&va, &vb)
         }
         Node::Call(o, l) => {
-            let globals = ctx.globals(ctx.output(o).0);
-            let params_in_order = ctx.full_args(o, l);
-            let vals: Vec<f64> = (params_in_order.iter().chain(&globals[..]))
-                .map(|&a| get(a))
-                .collect();
-            call(o, l, &vals)
+            let (f, out) = ctx.output(o);
+            output_of_site((f, ctx.context_of(o), l), out, &mut get)
+        }
+        Node::Scatter(s, t) => {
+            let mut terms = (ctx.scatter_of(s).reads(t))
+                .map(|r| output_of_site((r.func, r.ctx, r.list), r.out, &mut get));
+            let first = terms.next().unwrap_or(0.0);
+            terms.fold(first, |sum, v| sum + v)
         }
         Node::Solve(l, i) => {
             let vals: Vec<f64> = ctx.args(l).iter().map(|&a| get(a)).collect();
@@ -81,10 +92,19 @@ pub fn eval<K: Field>(ctx: &Graph<K>, roots: &[ExprId], env: &HashMap<SymbolId, 
     let cone = ctx.cone(roots, true);
     let at = |e: ExprId| cone.pos(e);
     let mut fe = FuncEval::new();
+    let mut scatters_seen = rustc_hash::FxHashSet::default();
     for &e in cone.nodes.iter() {
-        if let Node::Call(o, _) = *ctx.node(e) {
-            let (f, out) = ctx.output(o);
-            fe.need(f, out);
+        match *ctx.node(e) {
+            Node::Call(o, _) => {
+                let (f, out) = ctx.output(o);
+                fe.need(f, out);
+            }
+            Node::Scatter(s, _) if scatters_seen.insert(s) => {
+                for (f, out) in ctx.scatter_of(s).outputs_read() {
+                    fe.need(f, out);
+                }
+            }
+            _ => {}
         }
     }
     let mut w: Vec<f64> = Vec::with_capacity(cone.nodes.len());
@@ -92,7 +112,7 @@ pub fn eval<K: Field>(ctx: &Graph<K>, roots: &[ExprId], env: &HashMap<SymbolId, 
     for &e in cone.nodes.iter() {
         let node = *ctx.node(e);
         let mut sym = |s: SymbolId| env.get(&s).copied().unwrap_or(f64::NAN);
-        let mut call = |o: OutputId, l: ArgList, args: &[f64]| fe.output(ctx, o, l, args);
+        let mut call = |site: Site, out: u32, args: &[f64]| fe.output(ctx, site, out, args);
         let mut solve = |l: ArgList, vals: &[f64], i: u32| -> f64 {
             solved.entry(l).or_insert_with(|| {
                 let n = Graph::<K>::solve_n(vals.len());
@@ -107,9 +127,11 @@ pub fn eval<K: Field>(ctx: &Graph<K>, roots: &[ExprId], env: &HashMap<SymbolId, 
     roots.iter().map(|&r| w[at(r)]).collect()
 }
 
+type Site = (FuncId, u32, ArgList);
+
 struct FuncEval {
     bodies: rustc_hash::FxHashMap<FuncId, Body>,
-    vals: rustc_hash::FxHashMap<(FuncId, u32, ArgList), Vec<f64>>,
+    vals: rustc_hash::FxHashMap<Site, Vec<f64>>,
     needed: rustc_hash::FxHashMap<FuncId, Vec<u32>>,
 }
 
@@ -129,9 +151,8 @@ impl FuncEval {
         }
     }
 
-    fn output<K: Field>(&mut self, ctx: &Graph<K>, o: OutputId, l: ArgList, args: &[f64]) -> f64 {
-        let (f, out) = ctx.output(o);
-        let site = (f, ctx.context_of(o), l);
+    fn output<K: Field>(&mut self, ctx: &Graph<K>, site: Site, out: u32, args: &[f64]) -> f64 {
+        let f = site.0;
         let func = ctx.func(f);
         let output = func.outputs()[out as usize];
         if matches!(output, Output::Zero) {
@@ -158,7 +179,7 @@ impl FuncEval {
         self.eval_slot(site, args, slot)
     }
 
-    fn eval_slot(&mut self, site: (FuncId, u32, ArgList), args: &[f64], slot: u32) -> f64 {
+    fn eval_slot(&mut self, site: Site, args: &[f64], slot: u32) -> f64 {
         let body = &self.bodies[&site.0];
         let vals = self.vals.entry(site).or_insert_with(|| {
             let mut out = vec![0.0; body.bundle.n_outputs()];

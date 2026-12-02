@@ -17,5 +17,6 @@ pub const NATIVE_NS_PER_OP: f32 = 0.5;
 /// for the native code, lower waits more.
 pub const COMPILE_NS_PER_OP: f64 = 550.0;
 /// The ns per value a block of a program's outputs costs (a gather from all
-/// over the slots). Machine: an estimate.
+/// over the slots), and per term the sums of a scatter cost (a gather and an
+/// add). Machine: an estimate.
 pub const OUTPUT_NS_PER_VALUE: f32 = 1.0;

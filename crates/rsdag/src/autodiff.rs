@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use crate::func::{FuncId, OutputId};
 use crate::graph::{non_diff_prefix, Graph, Join, NodeTable, Set, Through};
-use crate::node::{ArgList, BinOp, CmpOp, ExprId, Node, ReduceOp, SymbolId, UnaryOp};
+use crate::node::{ArgList, BinOp, CmpOp, ExprId, Node, ReduceOp, ScatterId, SymbolId, UnaryOp};
 
 /// Derivative of `expr` with respect to the symbol `wrt`.
 pub fn differentiate<K: Field>(ctx: &mut Graph<K>, expr: ExprId, wrt: SymbolId) -> ExprId {
@@ -250,6 +250,7 @@ fn cofactors<K: Field>(
 pub(crate) struct CallOperands<'a> {
     live: &'a dyn Fn(ExprId) -> bool,
     live_by_call: HashMap<ExprId, Box<[(u32, ExprId)]>>,
+    live_by_entry: HashMap<ExprId, Box<[(u32, u32, ExprId)]>>,
 }
 
 impl<'a> CallOperands<'a> {
@@ -257,7 +258,30 @@ impl<'a> CallOperands<'a> {
         CallOperands {
             live,
             live_by_call: HashMap::default(),
+            live_by_entry: HashMap::default(),
         }
+    }
+
+    fn live_terms<K: Field>(
+        &mut self,
+        ctx: &Graph<K>,
+        e: ExprId,
+        s: ScatterId,
+        t: u32,
+    ) -> &[(u32, u32, ExprId)] {
+        let live = self.live;
+        self.live_by_entry.entry(e).or_insert_with(|| {
+            let mut all = Vec::new();
+            for (i, r) in ctx.scatter_of(s).reads(t).enumerate() {
+                for &p in ctx.output_support(r.func, r.out).iter() {
+                    let c = ctx.site_operand(r.func, r.ctx, r.list, p);
+                    if live(c) {
+                        all.push((i as u32, p, c));
+                    }
+                }
+            }
+            all.into()
+        })
     }
 
     fn live_operands<K: Field>(
@@ -288,6 +312,14 @@ pub(crate) fn carrying<K: Field>(ctx: &Graph<K>, e: ExprId, out: &mut Vec<ExprId
                     .iter()
                     .map(|&p| ctx.call_operand(o, l, p)),
             );
+        }
+        Node::Scatter(s, t) => {
+            for r in ctx.scatter_of(s).reads(t) {
+                out.extend(
+                    (ctx.output_support(r.func, r.out).iter())
+                        .map(|&p| ctx.site_operand(r.func, r.ctx, r.list, p)),
+                );
+            }
         }
         ref node => out.extend_from_slice(&ctx.operands(e)[non_diff_prefix(node)..]),
     }
@@ -342,6 +374,10 @@ pub(crate) fn forward<K: Field>(
                     ops.clear();
                     ops.extend(calls.live_operands(ctx, e, o, l).iter().map(|&(_, c)| c));
                 }
+                Node::Scatter(s, t) => {
+                    ops.clear();
+                    ops.extend(calls.live_terms(ctx, e, s, t).iter().map(|&(_, _, c)| c));
+                }
                 _ => carrying(ctx, e, &mut ops),
             }
             for &c in ops.iter().rev() {
@@ -379,6 +415,9 @@ fn tangent<K: Field>(
             .live_operands(ctx, e, o, l)
             .iter()
             .all(|&(_, c)| d(c) == zero),
+        Node::Scatter(s, t) => {
+            (calls.live_terms(ctx, e, s, t).iter()).all(|&(_, _, c)| d(c) == zero)
+        }
         _ => ctx.operands(e)[non_diff_prefix(&node)..]
             .iter()
             .all(|&c| d(c) == zero),
@@ -479,17 +518,40 @@ fn tangent<K: Field>(
                 .map(|&(i, c)| (i, d(c)))
                 .filter(|&(_, da)| da != zero)
                 .collect();
-            let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
-            let partial_outputs = ctx.derivative_outputs(f, out, &params);
+            chain(ctx, (f, ctx.context_of(o), l), out, &moving, zero)
+        }
+        Node::Scatter(s, t) => {
+            let moving: Vec<(u32, (u32, ExprId))> = (calls.live_terms(ctx, e, s, t).iter())
+                .map(|&(term, i, c)| (term, (i, d(c))))
+                .filter(|&(_, (_, da))| da != zero)
+                .collect();
+            let reads: Vec<crate::graph::Read> = ctx.scatter_of(s).reads(t).collect();
             let mut acc = zero;
-            for (&(_, dai), k) in moving.iter().zip(partial_outputs) {
-                let partial = ctx.call_list_in(f, k, ctx.context_of(o), l);
-                let term = ctx.mul(partial, dai);
-                acc = ctx.add(acc, term);
+            for of_term in moving.chunk_by(|a, b| a.0 == b.0) {
+                let r = reads[of_term[0].0 as usize];
+                let moving: Vec<(u32, ExprId)> = of_term.iter().map(|m| m.1).collect();
+                acc = chain(ctx, (r.func, r.ctx, r.list), r.out, &moving, acc);
             }
             acc
         }
     }
+}
+
+fn chain<K: Field>(
+    ctx: &mut Graph<K>,
+    (f, context, l): (FuncId, u32, ArgList),
+    out: u32,
+    moving: &[(u32, ExprId)],
+    mut acc: ExprId,
+) -> ExprId {
+    let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
+    let partial_outputs = ctx.derivative_outputs(f, out, &params);
+    for (&(_, dai), k) in moving.iter().zip(partial_outputs) {
+        let partial = ctx.call_list_in(f, k, context, l);
+        let term = ctx.mul(partial, dai);
+        acc = ctx.add(acc, term);
+    }
+    acc
 }
 
 /// A sparse matrix of expressions: for each row, the `(column, entry)`
@@ -670,8 +732,16 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
     {
         let mut first: HashMap<CallSite, usize> = HashMap::default();
         for (k, &e) in nodes.iter().enumerate() {
-            if let Node::Call(o, l) = *ctx.node(e) {
-                first.entry(CallSite::of(ctx, o, l)).or_insert(k);
+            match *ctx.node(e) {
+                Node::Call(o, l) => {
+                    first.entry(CallSite::of(ctx, o, l)).or_insert(k);
+                }
+                Node::Scatter(s, t) => {
+                    for r in ctx.scatter_of(s).reads(t) {
+                        first.entry(CallSite::read(&r)).or_insert(k);
+                    }
+                }
+                _ => {}
             }
         }
         for (site, k) in first {
@@ -725,6 +795,14 @@ impl CallSite {
             args,
         }
     }
+
+    fn read(r: &crate::graph::Read) -> Self {
+        CallSite {
+            func: r.func,
+            context: r.ctx,
+            args: r.list,
+        }
+    }
 }
 
 fn carry<K: Field>(
@@ -740,11 +818,22 @@ fn carry<K: Field>(
         context,
         args: l,
     } = site;
-    let o0 = calls[0].output;
+    calls.sort_by_key(|c| c.out);
+    let mut merged: Vec<CarriedAdjoint> = Vec::with_capacity(calls.len());
+    for c in calls {
+        match merged.last_mut() {
+            Some(last) if last.out == c.out => {
+                last.adjoint = ctx.add(last.adjoint, c.adjoint);
+                last.gated |= c.gated;
+            }
+            _ => merged.push(c),
+        }
+    }
+    let calls = merged;
     let mut moving: Vec<u32> = Vec::new();
     for c in &calls {
         for &i in ctx.output_support(func, c.out).iter() {
-            if act(ctx.call_operand(c.output, l, i)) {
+            if act(ctx.site_operand(func, context, l, i)) {
                 moving.push(i);
             }
         }
@@ -760,14 +849,13 @@ fn carry<K: Field>(
     // https://github.com/milanofthe/rsdag/issues/242
     let any_adjoint_gated = calls.iter().any(|c| c.gated);
     if symbolic && !any_adjoint_gated && moving.len() >= REVERSE_MIN_TOUCHED {
-        calls.sort_unstable_by_key(|c| c.out);
         let outs: Vec<u32> = calls.iter().map(|c| c.out).collect();
         let g = ctx.vjp_function(func, &outs, &moving);
-        let mut args = ctx.full_args(o0, l).into_owned();
+        let mut args = ctx.site_args(context, l).into_owned();
         args.extend(calls.iter().map(|c| c.adjoint));
         let partials = ctx.calls(g, &(0..moving.len() as u32).collect::<Vec<_>>(), &args);
         for (&i, d) in moving.iter().zip(partials) {
-            let arg = ctx.call_operand(o0, l, i);
+            let arg = ctx.site_operand(func, context, l, i);
             adj.push(at(arg), d, false);
         }
         return;
@@ -775,14 +863,13 @@ fn carry<K: Field>(
     for CarriedAdjoint {
         out,
         adjoint: a_bar,
-        output: o,
         gated,
     } in calls
     {
         let moving: Vec<(u32, ExprId)> = ctx
             .output_support(func, out)
             .iter()
-            .map(|&i| (i, ctx.call_operand(o, l, i)))
+            .map(|&i| (i, ctx.site_operand(func, context, l, i)))
             .filter(|&(_, a)| act(a))
             .collect();
         let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
@@ -817,7 +904,6 @@ impl Adjoints {
 struct CarriedAdjoint {
     out: u32,
     adjoint: ExprId,
-    output: OutputId,
     gated: bool,
 }
 
@@ -1031,9 +1117,18 @@ fn sweep_node<K: Field>(
                     .push(CarriedAdjoint {
                         out,
                         adjoint: a_bar,
-                        output: o,
                         gated,
                     });
+            }
+            Node::Scatter(s, t) => {
+                for r in ctx.scatter_of(s).reads(t) {
+                    let carried = CarriedAdjoint {
+                        out: r.out,
+                        adjoint: a_bar,
+                        gated,
+                    };
+                    pending.entry(CallSite::read(&r)).or_default().push(carried);
+                }
             }
         }
     }

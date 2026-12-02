@@ -41,10 +41,11 @@ pub use extern_fn::{
 };
 pub use field::{Field, F64};
 pub use func::{FuncId, Function, Output, OutputId};
-pub use graph::{Arg, Bound, Graph};
-pub use module::{IdMap, Module, ModuleError, MODULE_VERSION};
+pub use graph::{Arg, Bound, Graph, Placement, NO_ENTRY};
+pub use module::{IdMap, Module, ModuleError, ScatterData, ScatterPart, MODULE_VERSION};
 pub use node::{
-    ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, SymbolId, UnaryOp,
+    ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, ScatterId,
+    SymbolId, UnaryOp,
 };
 pub use nonlinearity::{nonlinearity_of, Degree, Nonlinearity, UnarySet};
 /// The exact constant field (feature `exact`).

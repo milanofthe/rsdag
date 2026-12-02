@@ -7,7 +7,7 @@
 //! node like any other and the functions live in the same arena.
 
 use super::*;
-use crate::transform::{Call, Contexts, Rule};
+use crate::transform::{Call, Contexts, Resite, Resited, Rule};
 
 impl<K: Field> Graph<K> {
     pub(crate) fn push_function(&mut self, func: Function) -> FuncId {
@@ -89,7 +89,7 @@ impl<K: Field> Graph<K> {
             bodies: &mut HashMap::default(),
             contexts: Contexts::default(),
         };
-        let out = crate::transform::rewrite(&mut rule, roots);
+        let out = crate::transform::rewrite_sites(&mut rule, roots);
         rsprobe::add!("nodes", self.len() - nodes);
         out
     }
@@ -353,7 +353,7 @@ impl<K: Field> Graph<K> {
         self.bind(f, &pairs).ctx
     }
 
-    fn bound_arity(&self, b: Bound) -> usize {
+    pub(crate) fn bound_arity(&self, b: Bound) -> usize {
         let n = self.funcs[b.func.0 as usize].params().len();
         match b.ctx {
             NO_CONTEXT => n,
@@ -372,8 +372,7 @@ impl<K: Field> Graph<K> {
     }
 
     pub(crate) fn full_args(&self, o: OutputId, l: ArgList) -> std::borrow::Cow<'_, [ExprId]> {
-        let bound = self.context(o).map_or(&[][..], |(_, b)| b);
-        self.in_param_order(self.context_of(o), self.args(l), bound)
+        self.site_args(self.context_of(o), l)
     }
 
     pub(crate) fn in_param_order<'a, T: Copy>(
@@ -441,12 +440,7 @@ impl<K: Field> Graph<K> {
             _ => {}
         }
         let o = self.output_in(f, out, ctx);
-        if ctx != NO_CONTEXT && !self.list_shape.contains_key(&(ctx, l)) {
-            let shape_in_param_order = self.full_args(o, l).iter().fold(0, |h, &a| {
-                crate::node::shape::mix(h, self.shape[a.0 as usize])
-            });
-            self.list_shape.insert((ctx, l), shape_in_param_order);
-        }
+        self.note_list_shape(ctx, l);
         self.intern(Node::Call(o, l))
     }
 
@@ -635,18 +629,24 @@ impl<K: Field> Graph<K> {
         deps
     }
 
-    /// Every `(function, output)` called anywhere in `exprs` (one pass over
-    /// the forest). A solver uses it to compile exactly the outputs a set of
-    /// roots reads.
-    pub fn free_calls_in(&self, exprs: &[ExprId]) -> std::collections::BTreeSet<OutputId> {
-        self.cone(exprs, false)
-            .nodes
-            .iter()
-            .filter_map(|&e| match *self.node(e) {
-                Node::Call(o, _) => Some(o),
-                _ => None,
-            })
-            .collect()
+    /// Every `(function, output)` called anywhere in `exprs`, by a call or
+    /// through an entry of a scatter (one pass over the forest). A solver
+    /// uses it to compile exactly the outputs a set of roots reads.
+    pub fn free_calls_in(&self, exprs: &[ExprId]) -> std::collections::BTreeSet<(FuncId, u32)> {
+        let mut called = std::collections::BTreeSet::new();
+        let mut scatters_seen = FxHashSet::default();
+        for &e in self.cone(exprs, false).nodes.iter() {
+            match *self.node(e) {
+                Node::Call(o, _) => {
+                    called.insert(self.output(o));
+                }
+                Node::Scatter(s, _) if scatters_seen.insert(s) => {
+                    called.extend(self.scatter_of(s).outputs_read());
+                }
+                _ => {}
+            }
+        }
+        called
     }
 
     /// The free symbols of `expr` (see
@@ -688,7 +688,7 @@ fn specialize_calls_in<K: Field>(
         kept_contexts: HashMap::default(),
         contexts: Contexts::default(),
     };
-    crate::transform::rewrite(&mut rule, roots)
+    crate::transform::rewrite_sites(&mut rule, roots)
 }
 
 struct Specialize<'a, K: Field> {
@@ -717,6 +717,25 @@ impl<K: Field> Rule<K> for Specialize<'_, K> {
                 }
             }
             None => g.calls_over(call.f, ctx, call, outs, vals),
+        }
+    }
+}
+
+impl<K: Field> Resite<K> for Specialize<'_, K> {
+    const IN_PLACE: bool = true;
+    fn target(&mut self) -> &mut Graph<K> {
+        self.g
+    }
+    fn resite(&mut self, call: &Call<ExprId>) -> Resited {
+        let g = &mut *self.g;
+        let ctx = self.contexts.of(g, call, call.f);
+        let full = call.params(g);
+        match specialize_instance(g, call.f, ctx, &full, self.made, &mut self.kept_contexts) {
+            Some((copy, ctx, rest)) => {
+                g.note_list_shape(ctx, rest);
+                Resited::SiteOver(copy, ctx, rest)
+            }
+            None => Resited::Site(call.f, ctx),
         }
     }
 }
@@ -836,7 +855,7 @@ impl<K: Field> Rule<K> for Inline<'_, K> {
     }
     fn calls(&mut self, call: &Call<ExprId>, outs: &[(ExprId, u32)], vals: &mut Vec<ExprId>) {
         let f = call.f;
-        if self.g.func(f).is_extern() || !(self.which)(self.g, f) {
+        if self.stays_a_call(f) {
             let ctx = self.contexts.of(self.g, call, f);
             return self.g.calls_over(f, ctx, call, outs, vals);
         }
@@ -848,7 +867,7 @@ impl<K: Field> Rule<K> for Inline<'_, K> {
                 bodies: &mut *self.bodies,
                 contexts: Contexts::default(),
             };
-            let inlined = crate::transform::rewrite(&mut inner, &exprs);
+            let inlined = crate::transform::rewrite_sites(&mut inner, &exprs);
             let zero = self.g.zero();
             let outputs = (self.g.func(f).outputs_over(inlined).into_iter())
                 .map(|o| match o {
@@ -867,6 +886,25 @@ impl<K: Field> Rule<K> for Inline<'_, K> {
             .map(|&(_, k)| self.bodies[&f][k as usize])
             .collect();
         vals.extend(crate::transform::substitute(g, &bodies, &bind));
+    }
+}
+
+impl<K: Field> Inline<'_, K> {
+    fn stays_a_call(&mut self, f: FuncId) -> bool {
+        self.g.func(f).is_extern() || !(self.which)(self.g, f)
+    }
+}
+
+impl<K: Field> Resite<K> for Inline<'_, K> {
+    const IN_PLACE: bool = true;
+    fn target(&mut self) -> &mut Graph<K> {
+        self.g
+    }
+    fn resite(&mut self, call: &Call<ExprId>) -> Resited {
+        match self.stays_a_call(call.f) {
+            true => Resited::Site(call.f, self.contexts.of(self.g, call, call.f)),
+            false => Resited::Values,
+        }
     }
 }
 

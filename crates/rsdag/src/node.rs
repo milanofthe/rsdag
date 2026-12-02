@@ -35,6 +35,12 @@ impl ArgList {
     }
 }
 
+/// Index of a scatter in a [`crate::Graph`] (see
+/// [`Graph::scatter`](crate::Graph::scatter)).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct ScatterId(pub u32);
+
 /// Index of a free symbol (component value, `gm`, the Laplace variable `s`, ...).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -538,6 +544,12 @@ pub enum Node {
     /// function and many calls; differentiation references the function's
     /// derivative outputs by the chain rule.
     Call(OutputId, ArgList),
+    /// Entry `t` of a scatter: the sum of the outputs of many call sites
+    /// that a map places at `t` (see
+    /// [`Graph::scatter`](crate::Graph::scatter)). The instances of one
+    /// function are sites of one scatter, and an output of one of them is a
+    /// position in its map, not a node.
+    Scatter(ScatterId, u32),
 }
 
 const _: () = assert!(std::mem::size_of::<Node>() == crate::constants::NODE_BYTES);
@@ -573,6 +585,7 @@ impl Node {
             Node::Reduce(_, l) | Node::Dot(l) | Node::Call(_, l) | Node::Solve(l, _) => {
                 Operands::Slice(&pool[l.start as usize..(l.start + l.len) as usize])
             }
+            Node::Scatter(..) => unreachable!("a scatter's operands are its graph's to resolve"),
         }
     }
 
@@ -591,6 +604,7 @@ impl Node {
             Node::Dot(_) => Node::Dot(list),
             Node::Solve(_, i) => Node::Solve(list, i),
             Node::Call(o, _) => Node::Call(o, list),
+            Node::Scatter(..) => self,
         }
     }
 
@@ -647,6 +661,7 @@ pub(crate) mod shape {
         Dot,
         Solve,
         Call,
+        Scatter,
     }
 
     // The finalizer of splitmix64, https://prng.di.unimi.it/splitmix64.c

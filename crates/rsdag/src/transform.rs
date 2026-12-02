@@ -6,9 +6,11 @@ use std::borrow::Cow;
 use crate::field::Field;
 use rustc_hash::FxHashMap as HashMap;
 
+use std::sync::Arc;
+
 use crate::func::FuncId;
-use crate::graph::{Graph, Pooled, NO_CONTEXT};
-use crate::node::{ArgList, ExprId, Node, SymbolId};
+use crate::graph::{Graph, Part, Placed, Pooled, Read, Scatter, NO_CONTEXT};
+use crate::node::{ArgList, ExprId, Node, ScatterId, SymbolId};
 
 pub(crate) trait Rule<K: Field> {
     /// What a node becomes: a node of a graph, a drawn node.
@@ -24,6 +26,52 @@ pub(crate) trait Rule<K: Field> {
     fn calls(&mut self, call: &Call<Self::V>, outs: &[(ExprId, u32)], vals: &mut Vec<Self::V>);
 }
 
+pub(crate) trait ScatterRule<K: Field>: Rule<K> {
+    fn scatter(
+        &mut self,
+        sites: &Sites<Self::V>,
+        entries: &[(ExprId, u32)],
+        vals: &mut Vec<Self::V>,
+    );
+}
+
+pub(crate) enum Resited {
+    Values,
+    Site(FuncId, u32),
+    SiteOver(FuncId, u32, ArgList),
+}
+
+pub(crate) trait Resite<K: Field> {
+    const IN_PLACE: bool;
+    fn target(&mut self) -> &mut Graph<K>;
+    fn resite(&mut self, call: &Call<ExprId>) -> Resited;
+}
+
+pub(crate) struct Sites<V> {
+    pub scatter: Arc<Scatter>,
+    values: Vec<V>,
+    args_of_site: HashMap<(u32, u32), (u32, u32)>,
+    bound_of_part: Vec<(u32, u32)>,
+}
+
+impl<V: Copy> Sites<V> {
+    pub(crate) fn call(&self, r: &Read) -> Call<'_, V> {
+        let slice = |(start, len): (u32, u32)| &self.values[start as usize..(start + len) as usize];
+        Call {
+            f: r.func,
+            ctx: r.ctx,
+            args: slice(self.args_of_site[&(r.part, r.site)]),
+            bound: slice(self.bound_of_part[r.part as usize]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Unit {
+    Site(FuncId, u32, ArgList),
+    Scatter(ScatterId),
+}
+
 pub(crate) struct Call<'a, V> {
     pub f: FuncId,
     pub ctx: u32,
@@ -37,8 +85,15 @@ impl<V: Copy> Call<'_, V> {
     }
 }
 
-pub(crate) fn rewrite<K: Field, R: Rule<K>>(r: &mut R, roots: &[ExprId]) -> Vec<R::V> {
+pub(crate) fn rewrite<K: Field, R: ScatterRule<K>>(r: &mut R, roots: &[ExprId]) -> Vec<R::V> {
+    type V<K, R> = <R as Rule<K>>::V;
     let cone = r.source().cone(roots, false);
+    let reads_a_scatter =
+        (cone.nodes.iter()).any(|&e| matches!(r.source().node(e), Node::Scatter(..)));
+    let cone = match reads_a_scatter {
+        true => cone.in_arena_order(),
+        false => cone,
+    };
     let mut scratch: Pooled<Scratch<R::V>> = Pooled::take_uncleared();
     let Scratch {
         index,
@@ -64,11 +119,18 @@ pub(crate) fn rewrite<K: Field, R: Rule<K>>(r: &mut R, roots: &[ExprId]) -> Vec<
     vals.clear();
     let g = r.source();
     for &e in cone.nodes.iter() {
-        place.push(match *g.node(e) {
+        let member = match *g.node(e) {
             Node::Call(o, l) => {
                 let (f, k) = g.output(o);
+                Some((Unit::Site(f, g.context_of(o), l), k))
+            }
+            Node::Scatter(s, t) => Some((Unit::Scatter(s), t)),
+            _ => None,
+        };
+        place.push(match member {
+            Some((unit, k)) => {
                 let fresh = index.len() as u32;
-                let s = *index.entry((f, g.context_of(o), l)).or_insert(fresh);
+                let s = *index.entry(unit).or_insert(fresh);
                 if s == fresh {
                     start.push(0);
                 }
@@ -76,7 +138,7 @@ pub(crate) fn rewrite<K: Field, R: Rule<K>>(r: &mut R, roots: &[ExprId]) -> Vec<
                 found.push((s, (e, k)));
                 (s, start[s as usize] - 1)
             }
-            _ => (u32::MAX, 0),
+            None => (u32::MAX, 0),
         });
     }
     let mut sum = 0;
@@ -122,6 +184,40 @@ pub(crate) fn rewrite<K: Field, R: Rule<K>>(r: &mut R, roots: &[ExprId]) -> Vec<
                 }
                 done[(at_done[s] + k) as usize]
             }
+            Node::Scatter(id, _) => {
+                let s = s as usize;
+                if at_done[s] == u32::MAX {
+                    let entries = &outs[start[s] as usize..start[s + 1] as usize];
+                    let scatter = g.scatter_of(id).clone();
+                    let mut sites = Sites {
+                        values: Vec::new(),
+                        args_of_site: HashMap::default(),
+                        bound_of_part: vec![(0, 0); scatter.parts.len()],
+                        scatter,
+                    };
+                    let gather = |values: &mut Vec<V<K, R>>, l: ArgList| {
+                        let at = values.len() as u32;
+                        values.extend(g.args(l).iter().map(|a| vals[cone.pos(*a)]));
+                        (at, l.len)
+                    };
+                    for &(_, t) in entries {
+                        for r in sites.scatter.reads(t) {
+                            if !sites.args_of_site.contains_key(&(r.part, r.site)) {
+                                let args = gather(&mut sites.values, r.list);
+                                sites.args_of_site.insert((r.part, r.site), args);
+                            }
+                            let bound = &mut sites.bound_of_part[r.part as usize];
+                            if r.ctx != NO_CONTEXT && bound.1 == 0 {
+                                *bound = gather(&mut sites.values, g.context_list(r.ctx));
+                            }
+                        }
+                    }
+                    at_done[s] = done.len() as u32;
+                    r.scatter(&sites, entries, done);
+                    debug_assert_eq!(done.len() as u32 - at_done[s], entries.len() as u32);
+                }
+                done[(at_done[s] + k) as usize]
+            }
             _ => {
                 ops.clear();
                 ops.extend(g.operands(e).iter().map(|&a| vals[cone.pos(a)]));
@@ -134,7 +230,7 @@ pub(crate) fn rewrite<K: Field, R: Rule<K>>(r: &mut R, roots: &[ExprId]) -> Vec<
 }
 
 struct Scratch<V> {
-    index: HashMap<(FuncId, u32, ArgList), u32>,
+    index: HashMap<Unit, u32>,
     place: Vec<(u32, u32)>,
     start: Vec<u32>,
     found: Vec<(u32, (ExprId, u32))>,
@@ -198,14 +294,144 @@ impl<K: Field> Rule<K> for Substitute<'_, K> {
         }
     }
     fn calls(&mut self, call: &Call<ExprId>, outs: &[(ExprId, u32)], vals: &mut Vec<ExprId>) {
+        let (f, ctx) = self.site(call);
+        self.g.calls_over(f, ctx, call, outs, vals)
+    }
+}
+
+impl<K: Field> Substitute<'_, K> {
+    fn site(&mut self, call: &Call<ExprId>) -> (FuncId, u32) {
         let (g, map) = (&mut *self.g, self.map);
         let f = *self
             .copies
             .entry(call.f)
             .or_insert_with(|| g.rebound(call.f, map));
         let f = f.unwrap_or(call.f);
-        let ctx = self.contexts.of(g, call, f);
-        g.calls_over(f, ctx, call, outs, vals)
+        (f, self.contexts.of(g, call, f))
+    }
+}
+
+impl<K: Field> Resite<K> for Substitute<'_, K> {
+    const IN_PLACE: bool = true;
+    fn target(&mut self) -> &mut Graph<K> {
+        self.g
+    }
+    fn resite(&mut self, call: &Call<ExprId>) -> Resited {
+        let (f, ctx) = self.site(call);
+        Resited::Site(f, ctx)
+    }
+}
+
+pub(crate) fn rewrite_sites<K: Field, R: Rule<K, V = ExprId> + Resite<K>>(
+    r: &mut R,
+    roots: &[ExprId],
+) -> Vec<ExprId> {
+    rewrite(&mut BySite(r), roots)
+}
+
+struct BySite<'r, R>(&'r mut R);
+
+impl<K: Field, R: Rule<K, V = ExprId> + Resite<K>> Rule<K> for BySite<'_, R> {
+    type V = ExprId;
+    fn source(&self) -> &Graph<K> {
+        self.0.source()
+    }
+    fn node(&mut self, e: ExprId, node: Node, ops: &[ExprId]) -> ExprId {
+        self.0.node(e, node, ops)
+    }
+    fn calls(&mut self, call: &Call<ExprId>, outs: &[(ExprId, u32)], vals: &mut Vec<ExprId>) {
+        self.0.calls(call, outs, vals)
+    }
+}
+
+impl<K: Field, R: Rule<K, V = ExprId> + Resite<K>> ScatterRule<K> for BySite<'_, R> {
+    fn scatter(
+        &mut self,
+        sites: &Sites<ExprId>,
+        entries: &[(ExprId, u32)],
+        vals: &mut Vec<ExprId>,
+    ) {
+        let mut read_sites: Vec<Read> = (entries.iter())
+            .flat_map(|&(_, t)| sites.scatter.reads(t))
+            .collect();
+        read_sites.sort_unstable_by_key(|r| (r.part, r.site));
+        read_sites.dedup_by_key(|r| (r.part, r.site));
+        let mut part_of: HashMap<(u32, FuncId, u32), u32> = HashMap::default();
+        let mut lists: Vec<Vec<ArgList>> = Vec::new();
+        let mut keys: Vec<(FuncId, u32)> = Vec::new();
+        let mut site_of: HashMap<(u32, u32), Option<(u32, u32)>> = HashMap::default();
+        let mut unchanged = R::IN_PLACE;
+        for read in &read_sites {
+            let call = sites.call(read);
+            let at = match self.0.resite(&call) {
+                Resited::Values => None,
+                Resited::Site(f, ctx) => Some((f, ctx, self.0.target().site(ctx, call.args))),
+                Resited::SiteOver(f, ctx, l) => Some((f, ctx, l)),
+            };
+            let at = at.map(|(f, ctx, l)| {
+                unchanged &= (f, ctx, l) == (read.func, read.ctx, read.list);
+                let part = *part_of.entry((read.part, f, ctx)).or_insert_with(|| {
+                    lists.push(Vec::new());
+                    keys.push((f, ctx));
+                    lists.len() as u32 - 1
+                });
+                lists[part as usize].push(l);
+                (part, lists[part as usize].len() as u32 - 1)
+            });
+            unchanged &= at.is_some();
+            site_of.insert((read.part, read.site), at);
+        }
+        if unchanged {
+            return vals.extend(entries.iter().map(|&(e, _)| e));
+        }
+        let mut placed: Vec<Placed> = Vec::new();
+        for (entry, &(_, t)) in entries.iter().enumerate() {
+            for read in sites.scatter.reads(t) {
+                let Some((part, site)) = site_of[&(read.part, read.site)] else {
+                    continue;
+                };
+                let (f, _) = keys[part as usize];
+                let zero = matches!(
+                    self.0.target().func(f).outputs()[read.out as usize],
+                    crate::func::Output::Zero
+                );
+                if !zero {
+                    placed.push(Placed {
+                        entry: entry as u32,
+                        part,
+                        site,
+                        out: read.out,
+                    });
+                }
+            }
+        }
+        let parts: Vec<Part> = (keys.into_iter().zip(lists))
+            .map(|((func, ctx), sites)| Part {
+                func,
+                ctx,
+                sites: sites.into(),
+            })
+            .collect();
+        let mut sums: Vec<Option<ExprId>> = vec![None; entries.len()];
+        for (entry, e) in self.0.target().scatter_placed(parts, placed) {
+            sums[entry as usize] = Some(e);
+        }
+        let mut one = Vec::with_capacity(1);
+        for (&(e, t), mut sum) in entries.iter().zip(sums) {
+            for read in sites.scatter.reads(t) {
+                if site_of[&(read.part, read.site)].is_some() {
+                    continue;
+                }
+                one.clear();
+                self.0.calls(&sites.call(&read), &[(e, read.out)], &mut one);
+                sum = Some(match sum {
+                    Some(acc) => self.0.target().add(acc, one[0]),
+                    None => one[0],
+                });
+            }
+            let zero = self.0.target().zero();
+            vals.push(sum.unwrap_or(zero));
+        }
     }
 }
 
@@ -256,5 +482,5 @@ pub fn substitute<K: Field>(
         copies: HashMap::default(),
         contexts: Contexts::default(),
     };
-    rewrite(&mut rule, roots)
+    rewrite_sites(&mut rule, roots)
 }

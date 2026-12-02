@@ -9,6 +9,12 @@ use rsdag::parallel::{self, Lent};
 use rsdag::Program;
 use rsdag::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
 
+pub fn outputs(tape: &Tape, inputs: &[f64]) -> Vec<f64> {
+    let (mut work, mut out) = (Vec::new(), Vec::new());
+    tape.eval(inputs, &mut work, &mut out);
+    out
+}
+
 pub fn sym(g: &mut Graph<F64>, name: &str) -> (ExprId, SymbolId) {
     let s = g.symbol_id(name);
     (g.symbol_expr(s), s)

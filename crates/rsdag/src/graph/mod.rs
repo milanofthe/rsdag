@@ -8,7 +8,8 @@ use crate::constants::POWF_AS_POWI_MAX;
 use crate::extern_fn::ExternBundle;
 use crate::func::{FuncId, Function, Output, OutputId};
 use crate::node::{
-    ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, SymbolId, UnaryOp,
+    ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, ScatterId,
+    SymbolId, UnaryOp,
 };
 use crate::role::{OutputRole, ParamRole};
 use crate::semantics::{binary_f64, unary_f64};
@@ -51,6 +52,8 @@ pub struct Graph<K: Field = F64> {
     rebound: HashMap<(FuncId, Vec<(SymbolId, ExprId)>), FuncId>,
     vjps: HashMap<(FuncId, Box<[u32]>, Box<[u32]>), FuncId>,
     defined: HashMap<FuncKey, FuncId>,
+    scatters: Vec<Arc<scatter::Scatter>>,
+    scatter_dedup: HashMap<u64, Vec<ScatterId>>,
     pub(crate) templates: std::sync::Mutex<TemplateCache>,
 }
 
@@ -246,9 +249,12 @@ impl<T: Default + 'static> Drop for Pooled<T> {
 mod calls;
 mod compose;
 mod flow;
+mod scatter;
 
 pub(crate) use calls::Deps;
 pub(crate) use flow::{non_diff_prefix, Join, Set, Through};
+pub(crate) use scatter::{Part, Placed, Read, Scatter};
+pub use scatter::{Placement, NO_ENTRY};
 
 impl<K: Field> Default for Graph<K> {
     fn default() -> Self {
@@ -281,6 +287,8 @@ impl<K: Field> Graph<K> {
             rebound: HashMap::default(),
             vjps: HashMap::default(),
             defined: HashMap::default(),
+            scatters: Vec::new(),
+            scatter_dedup: HashMap::default(),
             templates: Default::default(),
         };
         ctx.zero = ctx.konst(K::zero());
@@ -327,13 +335,20 @@ impl<K: Field> Graph<K> {
 
     /// The operands a node reads (leaves have none); of a call, in its
     /// function's parameter order: an argument, or where the call's
-    /// context binds the parameter, the bound expression.
+    /// context binds the parameter, the bound expression. Of an entry of a
+    /// scatter, the operands of the sites of its terms, one site after the
+    /// other.
     #[inline]
     pub fn operands(&self, id: ExprId) -> Operands<'_> {
         match *self.node(id) {
             Node::Call(o, l) if self.output_ctx[o.0 as usize] != NO_CONTEXT => {
                 Operands::Owned(self.full_args(o, l).into_owned())
             }
+            Node::Scatter(s, t) => Operands::Owned(
+                (self.scatter_of(s).reads(t))
+                    .flat_map(|r| self.site_args(r.ctx, r.list).into_owned())
+                    .collect(),
+            ),
             ref node => node.operands(&self.arg_pool),
         }
     }
@@ -342,6 +357,9 @@ impl<K: Field> Graph<K> {
     fn intern(&mut self, node: Node) -> ExprId {
         if let Some(&id) = self.dedup.get(&node) {
             return id;
+        }
+        if let Node::Scatter(s, t) = node {
+            return self.scatters[s.0 as usize].entry(t);
         }
         let id = ExprId(self.nodes.len() as u32);
         let shape = self.shape_of(&node);
@@ -391,6 +409,7 @@ impl<K: Field> Graph<K> {
                 let operands = self.list_shape[&(self.output_ctx[o.0 as usize], l)];
                 mix(mix(Tag::Call as u64, mix(callee, k as u64)), operands)
             }
+            Node::Scatter(..) => unreachable!("an entry has its shape from its scatter"),
         }
     }
 
@@ -938,6 +957,12 @@ impl<K: Field> Graph<K> {
     pub(crate) fn call_outputs_slice(&self) -> &[(FuncId, u32)] {
         &self.outputs
     }
+    pub(crate) fn scatters_slice(&self) -> &[Arc<Scatter>] {
+        &self.scatters
+    }
+    pub(crate) fn context_at(&self, c: u32) -> &[u32] {
+        &self.contexts[c as usize].at
+    }
 
     pub(crate) fn build(&mut self, node: Node, ops: &[ExprId]) -> ExprId {
         match node {
@@ -970,6 +995,7 @@ impl<K: Field> Graph<K> {
             }
             Node::Solve(_, i) => self.solve_component(ops, i),
             Node::Call(..) => unreachable!("a call is rebuilt over its instance"),
+            Node::Scatter(..) => unreachable!("an entry is rebuilt over its sites"),
         }
     }
 

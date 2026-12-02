@@ -3,7 +3,7 @@
 //! the instances' states, and calls without state.
 
 mod common;
-use common::{bits, pool, sym};
+use common::{bits, outputs as eval, pool, sym};
 
 use rsdag::Program;
 
@@ -62,12 +62,6 @@ fn inputs() -> Vec<f64> {
     (0..3 * N)
         .map(|k| 0.3 + 0.01 * k as f64 - (k % 7) as f64 * 0.05)
         .collect()
-}
-
-fn eval(tape: &Tape, x: &[f64]) -> Vec<f64> {
-    let (mut w, mut out) = (Vec::new(), Vec::new());
-    tape.eval(x, &mut w, &mut out);
-    out
 }
 
 #[test]

@@ -28,6 +28,9 @@
 //!   folds row by row.
 //! - **No contraction.** [`Op::MulAdd`] is a fused *dispatch*, not
 //!   a fused rounding: it rounds the product and the sum separately.
+//! - **The sums of a scatter.** [`Op::Sums`] adds the terms of an entry
+//!   from the left, one after the other ([`sums`]), as the `Add` nodes of
+//!   the entry's expansion do.
 
 use std::sync::Arc;
 
@@ -144,6 +147,15 @@ pub enum Op {
         n: u32,
         k: u32,
         count: u32,
+    },
+    /// The entries of a scatter: `n` sums to `dst .. dst+n`, entry `j` its
+    /// operands `arg_pool[start + c[j] .. start + c[j+1]]` added from the
+    /// left, where `c` is `arg_pool[counts .. counts+n+1]`; an entry
+    /// without operands is zero (see [`sums`]).
+    Sums {
+        start: u32,
+        counts: u32,
+        n: u32,
     },
 }
 
@@ -845,6 +857,13 @@ impl Tape {
                         n * k
                     )
                 }
+                Op::Sums { start, counts, n } => {
+                    let c = self.pool(counts, n + 1);
+                    let entries: Vec<String> = (c.windows(2))
+                        .map(|w| format!("[{}]", list(start + w[0], w[1] - w[0])))
+                        .collect();
+                    format!("Sums({}) -> {n}", entries.join(", "))
+                }
             };
             out.push_str(&format!("{i:5}: s{} <- {text}\n", self.dst[i]));
         }
@@ -1074,6 +1093,13 @@ impl Tape {
                     let reads = [Some((ra, la)), Some((rb, lb)), None];
                     let out = unsafe { out_block(base, work.len(), d, lb, &reads) };
                     solve_batch_into(av, bv, n, k, count, out, solve_scratch);
+                }
+                Op::Sums { start, counts, n } => {
+                    let counts = self.pool(counts, n + 1);
+                    let terms = self.pool(start, counts[n as usize]);
+                    // SAFETY: the entries are fresh slots, apart from every
+                    // slot a term reads.
+                    unsafe { sums(terms, counts, d, Shared::new(work), inputs) };
                 }
                 _ => unreachable!("not a kernel"),
             }
@@ -1603,6 +1629,9 @@ impl Tape {
                 dense(a, count * n * n, f);
                 dense(b, count * n * k, f);
             }
+            Op::Sums { start, counts, n } => {
+                dense(Src::Pool(start), self.arg_pool[(counts + n) as usize], f)
+            }
         }
     }
 
@@ -1618,6 +1647,7 @@ impl Tape {
             Op::Gemv { m, .. } => m,
             Op::Gemm { m, n, .. } => m * n,
             Op::Solve { n, k, count, .. } => count * n * k,
+            Op::Sums { n, .. } => n,
             _ => 1,
         }
     }
@@ -1671,6 +1701,37 @@ pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f
         block(unsafe { dst.slice_mut(lo, hi - lo) }, &outputs[lo..hi])
     };
     crate::parallel::run_rated(pieces, n as f64, &OUTPUT_GATHER_RATE, &piece);
+}
+
+/// The sums of an [`Op::Sums`] into the slots from `dst` on: entry `j` adds
+/// the operands `terms[counts[j] .. counts[j+1]]` from the left, one after
+/// the other, and is zero where it has none. In blocks of entries on the
+/// installed pool ([`crate::parallel`]) when there are enough of them; an
+/// entry is the same sum either way. Every backend computes the entries so.
+///
+/// # Safety
+/// `slots` holds the program's slots, and nothing else writes the entries
+/// or what the terms read while this runs.
+pub unsafe fn sums(terms: &[u32], counts: &[u32], dst: usize, slots: Shared, inputs: &[f64]) {
+    let n = counts.len().saturating_sub(1);
+    let value = |k: u32| match input_index(k) {
+        Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
+        None => unsafe { slots.get(k as usize) },
+    };
+    let block = |entries: std::ops::Range<usize>| {
+        for j in entries {
+            let mut ks = terms[counts[j] as usize..counts[j + 1] as usize].iter();
+            let first = ks.next().map_or(0.0, |&k| value(k));
+            let sum = ks.fold(first, |sum, &k| sum + value(k));
+            unsafe { slots.set(dst + j, sum) };
+        }
+    };
+    let pieces = n.div_ceil(OUTPUT_BLOCK);
+    if pieces <= 1 {
+        return block(0..n);
+    }
+    let piece = |p: usize| block(p * OUTPUT_BLOCK..((p + 1) * OUTPUT_BLOCK).min(n));
+    crate::parallel::run_rated(pieces, terms.len() as f64, &OUTPUT_GATHER_RATE, &piece);
 }
 
 /// The value of an operand: a slot, or an input when tagged (a missing

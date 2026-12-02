@@ -69,7 +69,7 @@ pub struct NativeTape {
     _code_the_chunks_point_into: Mapping,
     chunks: Vec<ChunkFn>,
     prolog_chunks: usize,
-    _descs_the_code_points_to: Vec<(Vec<Call<'static>>, Vec<host::KernelDesc>)>,
+    _descs_the_code_points_to: Vec<Descs>,
     bundles: Bundles,
     _tables_the_code_points_to: Vec<Box<[u32]>>,
     outputs: Vec<u32>,
@@ -535,8 +535,15 @@ struct Emitted {
     bytes: Vec<u8>,
     calls: Vec<Call<'static>>,
     kernels: Vec<host::KernelDesc>,
+    sums: Vec<host::SumsDesc>,
     tables: Vec<Box<[u32]>>,
 }
+
+type Descs = (
+    Vec<Call<'static>>,
+    Vec<host::KernelDesc>,
+    Vec<host::SumsDesc>,
+);
 
 // SAFETY: the mapping is immutable after `Mapping::new`, so calling the
 // code from any thread is sound.
@@ -590,8 +597,10 @@ impl NativeTape {
         let ops = tape.ops();
         let lanes = A::LANES;
         let kernel = |op: &Op| {
-            matches!(op, Op::Gemv { .. } | Op::Gemm { .. } | Op::Solve { .. })
-                && !inline_product(op)
+            matches!(
+                op,
+                Op::Gemv { .. } | Op::Gemm { .. } | Op::Solve { .. } | Op::Sums { .. }
+            ) && !inline_product(op)
         };
         if lanes > 1
             && ops
@@ -718,7 +727,7 @@ impl NativeTape {
             bytes.resize(bytes.len().next_multiple_of(CODE_ALIGN_BYTES), 0);
             offsets.push(bytes.len());
             bytes.extend_from_slice(&e.bytes);
-            descs.push((e.calls, e.kernels));
+            descs.push((e.calls, e.kernels, e.sums));
             tables.extend(e.tables);
         }
         rsprobe::add!("ops", n);
@@ -897,6 +906,7 @@ struct Emitter<'a, I: Isa> {
     reads_left_in_op: FxHashMap<u32, u32>,
     calls: Vec<Call<'static>>,
     kernels: Vec<host::KernelDesc>,
+    sums: Vec<host::SumsDesc>,
     tables: Vec<Box<[u32]>>,
 }
 
@@ -929,6 +939,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
             reads_left_in_op: FxHashMap::default(),
             calls: Vec::new(),
             kernels: Vec::new(),
+            sums: Vec::new(),
             tables: Vec::new(),
         }
     }
@@ -1342,6 +1353,31 @@ impl<'a, I: Isa> Emitter<'a, I> {
                     None,
                 )
             }
+            Op::Sums { start, counts, n } => {
+                let counts = t.pool(counts, n + 1);
+                let terms = t.pool(start, counts[n as usize]);
+                self.publish(terms);
+                let desc = host::SumsDesc {
+                    terms: self.keep(terms),
+                    counts: self.keep(counts),
+                    dst: dst as u64,
+                };
+                let d = self.sums.len();
+                assert!(
+                    d < self.sums.capacity(),
+                    "sums descriptors counted before emission"
+                );
+                self.sums.push(desc);
+                let ptr = &self.sums[d] as *const host::SumsDesc as u64;
+                let args = [
+                    Arg::I(IArg::Layout),
+                    Arg::I(IArg::Imm(ptr)),
+                    Arg::I(IArg::WorkAddr(0)),
+                    Arg::I(IArg::InputAddr(0)),
+                ];
+                self.call(host::h_sums as *const (), &args);
+                self.invalidate(dst, n);
+            }
         }
     }
 
@@ -1747,6 +1783,7 @@ fn emit_chunk<A: Isa>(
     e.kernels = Vec::with_capacity(count(|op| {
         matches!(op, Op::Gemv { .. } | Op::Gemm { .. } | Op::Solve { .. }) && !inline_product(op)
     }));
+    e.sums = Vec::with_capacity(count(|op| matches!(op, Op::Sums { .. })));
     e.isa.prologue();
     for (k, i) in range.clone().enumerate() {
         e.pos = i as u32;
@@ -1760,6 +1797,7 @@ fn emit_chunk<A: Isa>(
     Ok(Emitted {
         calls: std::mem::take(&mut e.calls),
         kernels: std::mem::take(&mut e.kernels),
+        sums: std::mem::take(&mut e.sums),
         tables: std::mem::take(&mut e.tables),
         bytes: e.isa.finish()?,
     })

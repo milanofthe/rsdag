@@ -172,11 +172,8 @@ fn composite_functions_inline_and_leaves_stay_calls() {
     }
     let rows = g.calls(top, &outs, &args);
     let flat = g.inline_composite(&rows);
-    let leaves: std::collections::BTreeSet<FuncId> = g
-        .free_calls_in(&flat)
-        .iter()
-        .map(|&o| g.output(o).0)
-        .collect();
+    let leaves: std::collections::BTreeSet<FuncId> =
+        g.free_calls_in(&flat).iter().map(|&(f, _)| f).collect();
     assert_eq!(leaves.len(), 1, "only the leaf is called");
     assert!(!leaves.contains(&f) && !leaves.contains(&top));
     let all = g.inline_all(&rows);
