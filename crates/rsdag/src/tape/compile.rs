@@ -979,9 +979,11 @@ impl Program {
             if let Some(body) = between.get(&i) {
                 let narrowed = body.narrowed(&used);
                 let (whole_args, prolog) = self.whole_args(i);
+                let unread = self.unread(&whole_args);
                 let args: Vec<Ref> = (whole_args.chunks(n_args.max(1) as usize))
                     .take(n_groups as usize)
                     .flat_map(|list| narrowed.inputs.iter().map(|&k| list[k as usize]))
+                    .map(|r| r.unwrap_or(unread))
                     .collect();
                 a_body_between_reads_less |= narrowed.inputs.len() < n_args as usize;
                 if let Some(p) = prolog {
@@ -1016,6 +1018,8 @@ impl Program {
                 continue;
             }
             let (whole_args, prolog) = self.whole_args(i);
+            let unread = self.unread(&whole_args);
+            let whole_args: Vec<Ref> = (whole_args.iter()).map(|r| r.unwrap_or(unread)).collect();
             if let Some(p) = prolog {
                 dead[p as usize] = true;
             }
@@ -1079,6 +1083,14 @@ impl Program {
         }
     }
 
+    fn unread(&mut self, args: &[Option<Ref>]) -> Ref {
+        let (first, some_unread) = (args.iter().flatten().next(), args.contains(&None));
+        match (first, some_unread) {
+            (Some(&any), false) => any,
+            _ => Ref::Value(self.push(Kind::Const(f64::NAN), Vec::new(), 1, true), 0),
+        }
+    }
+
     fn is_pure(&self, r: Ref, pure_inputs: Option<&[bool]>) -> bool {
         match r {
             Ref::Value(j, _) => self.insts[j as usize].pure,
@@ -1086,7 +1098,7 @@ impl Program {
         }
     }
 
-    fn whole_args(&self, i: u32) -> (Vec<Ref>, Option<u32>) {
+    fn whole_args(&self, i: u32) -> (Vec<Option<Ref>>, Option<u32>) {
         let Kind::Call {
             bundle,
             n_groups,
@@ -1107,8 +1119,12 @@ impl Program {
         });
         let n_in = own.len() / (n_groups as usize).max(1);
         let n_pure = mask.iter().filter(|&&p| p).count();
-        let mut from_list_or_prolog: Vec<Result<usize, usize>> =
-            Vec::with_capacity(n_args as usize);
+        enum From {
+            List(usize),
+            Prolog(usize),
+            NoPhaseReadsIt,
+        }
+        let mut from: Vec<From> = Vec::with_capacity(n_args as usize);
         let mut rank = 0;
         let mut at_read: Vec<Option<usize>> = vec![None; n_args as usize];
         if let Some(r) = reads {
@@ -1117,21 +1133,24 @@ impl Program {
             }
         }
         for p in 0..n_args as usize {
-            from_list_or_prolog.push(match (reads, at_read[p]) {
-                (None, _) => Ok(p),
-                (Some(_), Some(k)) => Ok(k),
-                (Some(_), None) => Err(rank),
+            let pure = mask.get(p) == Some(&true);
+            from.push(match (reads, at_read[p]) {
+                (None, _) => From::List(p),
+                (Some(_), Some(k)) => From::List(k),
+                (Some(_), None) if pure => From::Prolog(rank),
+                (Some(_), None) => From::NoPhaseReadsIt,
             });
-            rank += usize::from(mask.get(p) == Some(&true));
+            rank += usize::from(pure);
         }
         let pro_ins: &[Ref] = prolog.map_or(&[], |p| self.ins(p as usize));
-        let mut whole_args: Vec<Ref> = Vec::with_capacity(n_groups as usize * n_args as usize);
+        let mut whole_args = Vec::with_capacity(n_groups as usize * n_args as usize);
         for g in 0..n_groups as usize {
             let list = &own[g * n_in..(g + 1) * n_in];
-            for f in &from_list_or_prolog {
+            for f in &from {
                 whole_args.push(match *f {
-                    Ok(k) => list[k],
-                    Err(k) => pro_ins[g * n_pure + k],
+                    From::List(k) => Some(list[k]),
+                    From::Prolog(k) => Some(pro_ins[g * n_pure + k]),
+                    From::NoPhaseReadsIt => None,
                 });
             }
         }
@@ -2588,7 +2607,8 @@ impl Plan {
         between: &std::sync::Mutex<HashMap<usize, Arc<Between>>>,
     ) -> Plan {
         let m = t.insts.len();
-        let mut consts = Vec::new();
+        let mut consts = vec![f64::NAN];
+        let unread = PlanRef::Const(0);
         let role: Vec<Role> = (t.insts.iter())
             .map(|inst| match inst.kind {
                 Kind::Const(v) => {
@@ -2750,7 +2770,8 @@ impl Plan {
                     }
                     Kind::Sums { ref starts } => {
                         let starts = starts.clone();
-                        (StageKind::Sums { starts }, t.ins(i).to_vec())
+                        let terms = t.ins(i).iter().copied().map(Some).collect();
+                        (StageKind::Sums { starts }, terms)
                     }
                     _ => unreachable!("a stage is a call or a sum"),
                 };
@@ -2758,7 +2779,7 @@ impl Plan {
                 stages.push(Stage {
                     kind,
                     ins: (ins.into_iter())
-                        .map(|r| plan_ref(r, &stage_of, &slot_of))
+                        .map(|r| r.map_or(unread, |r| plan_ref(r, &stage_of, &slot_of)))
                         .collect(),
                     width: inst.n_out,
                     pure: inst.pure,

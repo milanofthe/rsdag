@@ -10,7 +10,7 @@ use common::{cells, identical, outputs};
 use std::collections::HashMap;
 
 use rsdag::tape::{Op, NO_STATE};
-use rsdag::{sparse_jacobian, ExprId, SymbolId, Tape};
+use rsdag::{sparse_jacobian, ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
 
 const ENTRIES: usize = 5;
 
@@ -80,4 +80,48 @@ fn the_jacobian_over_composite_sites_is_the_one_of_their_expansion() {
         a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= bound),
         "the same partials summed in another order: a rounding per term"
     );
+}
+
+#[test]
+fn an_argument_no_phase_of_a_leaf_reads_does_not_stand_for_another() {
+    let mut g: Graph<F64> = Graph::new();
+    let mut s = Scope::new(&mut g, "leaf");
+    let v = s.param("leaf.v", ParamRole::State { id: 0 });
+    let p = s.param("leaf.p", ParamRole::Param);
+    let u = s.param("leaf.u", ParamRole::State { id: 1 });
+    let ep = s.exp(p);
+    let sv = s.sin(v);
+    let reads_no_u = s.mul(sv, ep);
+    let reads_u = s.mul(u, v);
+    let leaf = s.close([
+        (reads_no_u, OutputRole::Plain),
+        (reads_u, OutputRole::Plain),
+    ]);
+    let mut s = Scope::new(&mut g, "around");
+    let a = s.param("around.a", ParamRole::State { id: 0 });
+    let w = s.param("around.w", ParamRole::Param);
+    let c = s.param("around.c", ParamRole::State { id: 1 });
+    let one = s.one();
+    let w1 = s.add(w, one);
+    let called = s.call(leaf, 0, &[a, w1, c]);
+    let out = s.add(called, a);
+    let around = s.close([(out, OutputRole::Plain)]);
+    let (mut syms, mut pure, mut roots) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..4 {
+        let mut input = |g: &mut Graph<F64>, name: String, is_param: bool| {
+            let (e, s) = common::sym(g, &name);
+            syms.push(s);
+            pure.push(is_param);
+            e
+        };
+        let a = input(&mut g, format!("a{i}"), false);
+        let w = input(&mut g, format!("w{i}"), true);
+        let c = input(&mut g, format!("c{i}"), false);
+        roots.push(g.call(around, 0, &[a, w, c]));
+    }
+    let at = inputs(syms.len());
+    let env: HashMap<SymbolId, f64> = syms.iter().copied().zip(at.iter().copied()).collect();
+    let expected = rsdag::eval(&g, &roots, &env);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    assert!(identical(&outputs(&tape, &at), &expected));
 }
