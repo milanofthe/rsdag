@@ -16,9 +16,10 @@
 //! caches instead of one per instance. The results are those of every
 //! instance on its own row: a prolog is a function of the pure arguments.
 //! Where every instance reads one operand (a model card bound to all of
-//! them) the values are the same by construction: the rows are found on
-//! the other arguments alone, and only an instance that computes its row
-//! gathers its arguments.
+//! them) the values are the same by construction: a call names such an
+//! operand once ([`Operands`]), the rows are found on the other arguments
+//! alone, and only an instance that computes its row gathers its
+//! arguments.
 
 use std::hash::Hasher;
 
@@ -47,6 +48,81 @@ pub fn state_block(n_groups: u32, state_len: u32) -> u32 {
     n_groups * (state_len + 1)
 }
 
+/// The operands of the instances of a call, `n_in` each, in columns: a
+/// column in `own` (ascending) has an operand per instance, instance-major
+/// in `rows`, and every other column has one operand that all instances
+/// read, in `shared` in column order.
+#[derive(Clone, Copy, Debug)]
+pub struct Operands<'a, T = u32> {
+    pub own: &'a [u32],
+    pub shared: &'a [T],
+    pub rows: &'a [T],
+}
+
+impl<'a, T: Copy + PartialEq> Operands<'a, T> {
+    /// Operands per instance.
+    pub fn n_in(&self) -> usize {
+        self.own.len() + self.shared.len()
+    }
+
+    /// The operand of instance `g` at column `j`.
+    pub fn at(&self, g: usize, j: usize) -> T {
+        match self.own.binary_search(&(j as u32)) {
+            Ok(k) => self.rows[g * self.own.len() + k],
+            Err(own_before) => self.shared[j - own_before],
+        }
+    }
+
+    /// The operands of instance `g` at the columns in `own`.
+    pub fn own_row(&self, g: usize) -> &'a [T] {
+        let n = self.own.len();
+        &self.rows[g * n..(g + 1) * n]
+    }
+
+    /// The operands of instance `g` in column order.
+    pub fn row(self, g: usize) -> impl Iterator<Item = T> + 'a
+    where
+        T: 'a,
+    {
+        (0..self.n_in()).map(move |j| self.at(g, j))
+    }
+
+    /// The columns that are not in `own`, ascending, each with its operand.
+    pub fn shared_columns(&self) -> impl Iterator<Item = (u32, T)> + 'a {
+        let mut own = self.own.iter().copied().peekable();
+        let columns = (0..self.n_in() as u32).filter(move |&j| own.next_if_eq(&j).is_none());
+        columns.zip(self.shared.iter().copied())
+    }
+
+    /// The columns of `n_groups` instances of `n_in` operands, instance
+    /// `g` reading `at(g, j)` at column `j`: the columns in which an
+    /// instance differs from the first, then the operands as `shared`
+    /// followed by `rows`.
+    pub fn split(
+        n_groups: usize,
+        n_in: usize,
+        at: impl Fn(usize, usize) -> T,
+    ) -> (Vec<u32>, Vec<T>) {
+        assert!(n_groups > 0, "a call has an instance");
+        let differs = |j: &usize| (1..n_groups).any(|g| at(g, *j) != at(0, *j));
+        let own: Vec<u32> = (0..n_in).filter(differs).map(|j| j as u32).collect();
+        let mut operands = Vec::with_capacity(n_in - own.len() + n_groups * own.len());
+        let mut next_own = own.iter().copied().peekable();
+        let shared = (0..n_in as u32).filter(|j| next_own.next_if_eq(j).is_none());
+        operands.extend(shared.map(|j| at(0, j as usize)));
+        for g in 0..n_groups {
+            operands.extend(own.iter().map(|&j| at(g, j as usize)));
+        }
+        (own, operands)
+    }
+
+    /// `operands` as [`split`](Self::split) gave them with `own`.
+    pub fn of(own: &'a [u32], operands: &'a [T], n_groups: usize) -> Self {
+        let (shared, rows) = operands.split_at(operands.len() - n_groups * own.len());
+        Operands { own, shared, rows }
+    }
+}
+
 /// A call over `n_groups` instances of `bundle`.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
@@ -57,16 +133,15 @@ pub struct Call<'a> {
     pub n_args: usize,
     /// Outputs per instance: the bundle's, or a prolog's state block.
     pub n_out: usize,
-    /// The operands, `n_groups` times `n_in` (a slot, or a tagged input);
-    /// `None` when the arguments were gathered already.
-    pub operands: Option<&'a [u32]>,
+    /// The operands (a slot, or a tagged input). The instances of a
+    /// prolog can differ in the arguments at its own columns only.
+    pub operands: Operands<'a>,
+    /// Whether the arguments were gathered already.
+    pub gathered: bool,
     /// The argument each of an instance's `n_in` operands is, when an
     /// instance gathers only some (see [`Op::Call`](super::Op::Call));
     /// `None` for all, in order.
     pub places: Option<&'a [u32]>,
-    /// A prolog's arguments in which its instances can differ, ascending
-    /// (see [`Op::CallProlog`](super::Op::CallProlog)); `None` for a call.
-    pub own: Option<&'a [u32]>,
     /// Where the arguments are in the gather area, the outputs and (a main
     /// phase) the states among the slots.
     pub args: usize,
@@ -160,19 +235,22 @@ pub unsafe fn run_call(
 ///
 /// # Safety
 /// As [`run_call`]; the pure arguments are the operands, or gathered
-/// already where the call has none.
+/// already where the call says so.
 pub unsafe fn share_rows(c: &Call, slots: Shared, gather: Shared, inputs: &[f64]) {
     let (n, na) = (c.n_groups, c.n_args);
     let at = c.out + n * c.n_out;
-    let own = c
-        .own
-        .expect("a prolog names the arguments its instances own");
-    let arg = |g: usize, j: usize| match c.operands {
-        Some(ops) => match input_index(ops[g * na + j]) {
-            Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
-            None => unsafe { slots.get(ops[g * na + j] as usize) },
-        },
-        None => unsafe { gather.get(c.args + g * na + j) },
+    let own = c.operands.own;
+    let n_own = own.len();
+    let value = |o: u32| match input_index(o) {
+        Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
+        None => unsafe { slots.get(o as usize) },
+    };
+    let bits = |g: usize, k: usize| {
+        let v = match c.gathered {
+            false => value(c.operands.rows[g * n_own + k]),
+            true => unsafe { gather.get(c.args + g * na + own[k] as usize) },
+        };
+        v.to_bits()
     };
     let set = |g: usize, row: usize| unsafe { slots.set(at + g, row as f64) };
     if own.is_empty() {
@@ -181,15 +259,10 @@ pub unsafe fn share_rows(c: &Call, slots: Shared, gather: Shared, inputs: &[f64]
     }
     let hash = |g: usize| {
         let mut h = FxHasher::default();
-        for &j in own {
-            h.write_u64(arg(g, j as usize).to_bits());
-        }
+        (0..n_own).for_each(|k| h.write_u64(bits(g, k)));
         Some(h.finish())
     };
-    let same = |a: usize, b: usize| {
-        own.iter()
-            .all(|&j| arg(a, j as usize).to_bits() == arg(b, j as usize).to_bits())
-    };
+    let same = |a: usize, b: usize| (0..n_own).all(|k| bits(a, k) == bits(b, k));
     find_rows(n, hash, same, set);
 }
 
@@ -234,26 +307,23 @@ unsafe fn run_part(
         _ => b.n_outputs(),
     };
     assert_eq!(shape, no, "bundle changed since compile");
-    if let Some(ops) = c.operands {
-        let ni = ops.len() / c.n_groups.max(1);
+    if !c.gathered {
+        let ops = c.operands;
         let value = |k: u32| match input_index(k) {
             Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
             None => unsafe { slots.get(k as usize) },
         };
+        let place = |j: u32| c.places.map_or(j, |p| p[j as usize]) as usize;
         let rows = c.out + c.n_groups * no;
         let gathers_own_arguments =
             |g: &usize| c.phase != Phase::Prolog || unsafe { slots.get(rows + g) } as usize == *g;
         for g in groups.clone().filter(gathers_own_arguments) {
-            let (from, to) = (&ops[g * ni..(g + 1) * ni], c.args + g * na);
-            match c.places {
-                None => from
-                    .iter()
-                    .enumerate()
-                    .for_each(|(j, &k)| unsafe { gather.set(to + j, value(k)) }),
-                Some(p) => from
-                    .iter()
-                    .zip(p)
-                    .for_each(|(&k, &j)| unsafe { gather.set(to + j as usize, value(k)) }),
+            let to = c.args + g * na;
+            for (&j, &k) in ops.own.iter().zip(ops.own_row(g)) {
+                unsafe { gather.set(to + place(j), value(k)) };
+            }
+            for (j, k) in ops.shared_columns() {
+                unsafe { gather.set(to + place(j), value(k)) };
             }
         }
     }
@@ -360,8 +430,25 @@ pub unsafe fn run_stage<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::find_rows;
+    use super::{find_rows, Operands};
     use std::hash::Hasher;
+
+    #[test]
+    fn split_operands_read_as_the_rows_they_were_split_from() {
+        let rows = [[7, 1, 9, 4], [7, 2, 9, 5], [7, 1, 9, 6]];
+        let (own, operands) = Operands::split(rows.len(), 4, |g, j| rows[g][j]);
+        assert_eq!(own, [1, 3]);
+        assert_eq!(operands, [7, 9, 1, 4, 2, 5, 1, 6]);
+        let o = Operands::of(&own, &operands, rows.len());
+        for (g, row) in rows.iter().enumerate() {
+            assert_eq!(o.row(g).collect::<Vec<u32>>(), row);
+            assert_eq!(o.own_row(g), [row[1], row[3]]);
+        }
+        assert_eq!(o.shared_columns().collect::<Vec<_>>(), [(0, 7), (2, 9)]);
+        let (none, of_one) = Operands::split(1, 4, |_, j| rows[0][j]);
+        assert!(none.is_empty());
+        assert_eq!(of_one, rows[0]);
+    }
 
     fn rows(keys: &[[f64; 3]], on: &[usize], hash: impl Fn(&[u64]) -> u64) -> Vec<usize> {
         let bits = |g: usize| {
