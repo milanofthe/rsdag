@@ -142,3 +142,66 @@ pub fn assert_matches_eval(
         assert_eq!(a.to_bits(), b.to_bits(), "output {k}: {a} vs {b}");
     }
 }
+
+/// `n` sites of a composite cell in a scatter of `entries` entries, and one
+/// call of a cell beside it. The cell computes a parameter of its device
+/// from its own (`w * k + 1`), calls the device twice, on the difference of
+/// its states and on one of them, and combines the results.
+pub fn cells(n: usize, entries: usize) -> Circuit {
+    use rsdag::Placement;
+    let mut g: Graph<F64> = Graph::new();
+    let dev = exp_ln_device(&mut g, 2);
+    let mut s = Scope::new(&mut g, "cell");
+    let a = s.param("cell.a", ParamRole::State { id: 0 });
+    let b = s.param("cell.b", ParamRole::State { id: 1 });
+    let w = s.param("cell.w", ParamRole::Param);
+    let k = s.param("cell.k", ParamRole::Param);
+    let wk = s.mul(w, k);
+    let one = s.one();
+    let p = s.add(wk, one);
+    let d = s.sub(a, b);
+    let through = s.call(dev, 0, &[d, p]);
+    let at_b = s.call(dev, 1, &[b, w]);
+    let two = s.konst_f64(2.0);
+    let a2 = s.mul(two, a);
+    let r0 = s.add(through, a2);
+    let r1 = s.mul(at_b, through);
+    let cell = s.close([
+        (r0, OutputRole::Plain),
+        (r1, OutputRole::Plain),
+        (p, OutputRole::Plain),
+    ]);
+    let (mut syms, mut pure) = (Vec::new(), Vec::new());
+    let mut input = |g: &mut Graph<F64>, name: String, is_param: bool| {
+        let (e, s) = sym(g, &name);
+        if !syms.contains(&s) {
+            syms.push(s);
+            pure.push(is_param);
+        }
+        e
+    };
+    let (mut args, mut at) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let a = input(&mut g, format!("x{}", i % (entries + 1)), false);
+        let b = input(&mut g, format!("x{}", (2 * i + 1) % (entries + 1)), false);
+        let w = input(&mut g, format!("w{}", i % 3), true);
+        let k = input(&mut g, format!("k{i}"), true);
+        args.extend([a, b, w, k]);
+        at.extend([i % entries, (3 * i + 1) % entries, (i + 2) % entries].map(|t| t as u32));
+    }
+    let bound = g.bind(cell, &[]);
+    let placement = Placement {
+        bound,
+        outs: &[0, 1, 2],
+        args: &args,
+        at: &at,
+    };
+    let mut roots = g.scatter(entries, &[placement]);
+    roots.push(g.call(cell, 1, &args[..4]));
+    Circuit {
+        g,
+        roots,
+        syms,
+        pure,
+    }
+}

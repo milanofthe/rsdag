@@ -281,3 +281,23 @@ fn the_sums_of_a_scatter_match_the_interpreter() {
         }
     }
 }
+
+#[test]
+fn the_plan_of_a_composite_function_matches_the_interpreter() {
+    for sites in [2usize, 30] {
+        let c = common::cells(sites, 5);
+        let inputs: Vec<f64> = (0..c.syms.len())
+            .map(|k| 0.2 + 0.03 * (k % 11) as f64)
+            .collect();
+        for tape in [
+            Tape::compile(&c.g, &c.roots, &c.syms),
+            Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure),
+        ] {
+            let native = NativeTape::compile(&tape).expect("compile");
+            let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            tape.eval(&inputs, &mut w1, &mut o1);
+            native.eval(&inputs, &mut w2, &mut o2);
+            assert!(identical(&o1, &o2), "sites {sites}");
+        }
+    }
+}

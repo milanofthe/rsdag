@@ -11,7 +11,13 @@
 //!    product, the components of one dense system one solve. A kernel is
 //!    an instruction with several outputs; the nodes it stands for are its
 //!    output values. Leaves are operands, never instructions: an input is
-//!    read where it is used, a constant is an instruction of its own.
+//!    read where it is used, a constant is an instruction of its own. The
+//!    sites of a composite function at one call depth run by its [`Plan`]:
+//!    its constants once, then its stages in order, each one instruction
+//!    over all the sites. A stage is a call or a sum of the function's
+//!    template, or the instructions between them at one call depth and
+//!    purity as a body of their own ([`Between`]), called once per site. A
+//!    single site of a composite function appends the template in place.
 //! 3. [`Program::fuse_accumulators`]: a product kernel's output whose one
 //!    consumer adds, subtracts or negates it is folded by the kernel.
 //! 4. [`Program::schedule`]: register-pressure list scheduling over the
@@ -23,7 +29,10 @@
 //! program is lowered once, and a tape of some of its roots is a view of
 //! it, the instructions those roots reach, its sums the entries read and
 //! its calls computing the outputs read ([`Program::retain_reachable`],
-//! [`Program::narrow_calls`]), then passes 3 to 5 alone.
+//! [`Program::narrow_calls`]), then passes 3 to 5 alone. A body between
+//! the calls of a plan is kept as the program it was built from, so a view
+//! that reads some of its outputs calls the body of those alone, which
+//! reads fewer of the calls before it in turn.
 //!
 //! A compiled tape can be lifted back into its program ([`Tape::lift`]),
 //! which is how a transform of a tape (a specialization) is compiled.
@@ -243,7 +252,9 @@ impl Lowered {
         {
             let _s = rsprobe::scope!("narrow");
             p.retain_reachable();
-            p.narrow_calls(ctx, pure);
+            while p.narrow_calls(ctx, pure) {
+                p.retain_reachable();
+            }
         }
         finish(p, pure, self.inputs.len())
     }
@@ -677,7 +688,7 @@ impl Program {
         }
         let mut dead = vec![false; m];
         let mut moved: HashMap<u32, (u32, Vec<u32>, u32)> = HashMap::default();
-        for members in groups.iter().filter(|g| g.len() >= 2) {
+        for members in groups.iter() {
             let first = &self.insts[members[0] as usize];
             let Kind::Call {
                 bundle,
@@ -726,6 +737,11 @@ impl Program {
             };
             let mut row = vec![0usize; inst.len()];
             super::calls::find_rows(inst.len(), hash, |a, b| key(a) == key(b), |k, r| row[k] = r);
+            let one_call_of_distinct_instances =
+                members.len() == 1 && row.iter().enumerate().all(|(k, &r)| r == k);
+            if one_call_of_distinct_instances {
+                continue;
+            }
             let (mut ins, mut pure_ins): (Vec<Ref>, Vec<Ref>) = (Vec::new(), Vec::new());
             let mut at = vec![0u32; inst.len()];
             let mut n_groups = 0u32;
@@ -885,18 +901,38 @@ impl Program {
         });
     }
 
-    pub(super) fn narrow_calls<K: Field>(&mut self, ctx: &Graph<K>, pure_inputs: Option<&[bool]>) {
+    pub(super) fn narrow_calls<K: Field>(
+        &mut self,
+        ctx: &Graph<K>,
+        pure_inputs: Option<&[bool]>,
+    ) -> bool {
         let mut group_outputs_read: HashMap<u32, Vec<bool>> = HashMap::default();
-        for (i, inst) in self.insts.iter().enumerate() {
-            if let Kind::Call { func, n_groups, .. } = inst.kind {
-                if func != NO_FUNC {
-                    group_outputs_read
-                        .insert(i as u32, vec![false; (inst.n_out / n_groups) as usize]);
+        let mut between: HashMap<u32, Arc<Between>> = HashMap::default();
+        {
+            let known = ctx.between.lock().unwrap();
+            for (i, inst) in self.insts.iter().enumerate() {
+                if let Kind::Call {
+                    bundle,
+                    func,
+                    n_groups,
+                    ..
+                } = inst.kind
+                {
+                    let called = &self.bundles[bundle as usize];
+                    let body = (known.get(&address(called)))
+                        .filter(|body| Arc::ptr_eq(&body.bundle, called));
+                    if let Some(body) = body.filter(|_| func == NO_FUNC) {
+                        between.insert(i as u32, body.clone());
+                    }
+                    if func != NO_FUNC || body.is_some() {
+                        group_outputs_read
+                            .insert(i as u32, vec![false; (inst.n_out / n_groups) as usize]);
+                    }
                 }
             }
         }
         if group_outputs_read.is_empty() {
-            return;
+            return false;
         }
         let m = self.insts.len();
         for i in 0..m {
@@ -921,6 +957,7 @@ impl Program {
         calls.sort_unstable_by_key(|c| c.0);
         let mut dead = vec![false; m];
         let mut moved: HashMap<u32, (u32, u32, Vec<u32>)> = HashMap::default();
+        let mut a_body_between_reads_less = false;
         for (i, used) in calls {
             if used.iter().all(|&u| u) {
                 continue;
@@ -935,6 +972,32 @@ impl Program {
             else {
                 unreachable!()
             };
+            if let Some(body) = between.get(&i) {
+                let narrowed = body.narrowed(&used);
+                let (whole_args, prolog) = self.whole_args(i);
+                let args: Vec<Ref> = (whole_args.chunks(n_args.max(1) as usize))
+                    .take(n_groups as usize)
+                    .flat_map(|list| narrowed.inputs.iter().map(|&k| list[k as usize]))
+                    .collect();
+                a_body_between_reads_less |= narrowed.inputs.len() < n_args as usize;
+                if let Some(p) = prolog {
+                    dead[p as usize] = true;
+                }
+                dead[i as usize] = true;
+                let pure = self.insts[i as usize].pure;
+                let at_bundle = self.bundle_index(&narrowed.bundle);
+                let n_kept = narrowed.inputs.len() as u32;
+                let at = self.call(
+                    (at_bundle, NO_FUNC),
+                    n_groups,
+                    n_kept,
+                    &args,
+                    pure,
+                    pure_inputs,
+                );
+                moved.insert(i, (at, used.len() as u32, narrowed.slots.clone()));
+                continue;
+            }
             let function = ctx.func(FuncId(func));
             let old = self.bundles[bundle as usize].clone();
             let Some(outs) = function.slot_outputs(&old) else {
@@ -954,14 +1017,7 @@ impl Program {
             }
             dead[i as usize] = true;
             let pure = self.insts[i as usize].pure;
-            let b = body.bundle.clone();
-            let at_bundle = match self.bundles.iter().position(|x| Arc::ptr_eq(x, &b)) {
-                Some(k) => k as u32,
-                None => {
-                    self.bundles.push(b.clone());
-                    self.bundles.len() as u32 - 1
-                }
-            };
+            let at_bundle = self.bundle_index(&body.bundle);
             let at = self.call(
                 (at_bundle, func),
                 n_groups,
@@ -982,7 +1038,7 @@ impl Program {
             moved.insert(i, (at, outs.len() as u32, slots));
         }
         if moved.is_empty() {
-            return;
+            return false;
         }
         dead.resize(self.insts.len(), false);
         let width = |at: u32| -> u32 {
@@ -1004,10 +1060,21 @@ impl Program {
             },
             r => r,
         });
+        a_body_between_reads_less
     }
 }
 
 impl Program {
+    fn bundle_index(&mut self, b: &Arc<dyn ExternBundle>) -> u32 {
+        match self.bundles.iter().position(|x| Arc::ptr_eq(x, b)) {
+            Some(k) => k as u32,
+            None => {
+                self.bundles.push(b.clone());
+                self.bundles.len() as u32 - 1
+            }
+        }
+    }
+
     fn is_pure(&self, r: Ref, pure_inputs: Option<&[bool]>) -> bool {
         match r {
             Ref::Value(j, _) => self.insts[j as usize].pure,
@@ -1457,6 +1524,7 @@ impl Forest {
             },
             value: vec![None; m],
             site: vec![SiteValue::Unset; calls.sites.len()],
+            batches: Vec::new(),
             template_consts_by_bits: HashMap::default(),
         };
         let mut bodies = Bodies::default();
@@ -1471,7 +1539,30 @@ impl Forest {
                 Unit::Group(g) => {
                     let (key, members) = &groups.groups[g];
                     let sites = &groups.sites[g];
-                    self.lower_group(ctx, &mut lw, &mut bodies, &calls, key, members, sites);
+                    match key {
+                        GroupKey::Composite {
+                            func,
+                            mask,
+                            output_set,
+                            ..
+                        } => {
+                            let of = (*func, *output_set);
+                            let plan =
+                                templates.plan(ctx, of.0, &calls.sets[of.1 as usize], mask.clone());
+                            self.lower_composites(
+                                ctx,
+                                &mut lw,
+                                &mut bodies,
+                                &calls,
+                                of,
+                                &plan,
+                                sites,
+                            )
+                        }
+                        _ => {
+                            self.lower_group(ctx, &mut lw, &mut bodies, &calls, key, members, sites)
+                        }
+                    }
                 }
                 Unit::Site(sid) => {
                     let (f, site) = calls.sites[sid as usize];
@@ -1587,7 +1678,7 @@ impl Forest {
         }
         lists.retain(|&f, g| {
             let width = |&s: &u32| self.call_ops(ctx, f, calls.sites[s as usize].1).len();
-            !composite.contains(&f) && g.len() >= 2 && g.iter().all(|a| width(a) == width(&g[0]))
+            g.len() >= 2 && g.iter().all(|a| width(a) == width(&g[0]))
         });
         let batched = |sid: u32| lists.contains_key(&calls.sites[sid as usize].0);
         let mut rows_of: HashMap<Vec<ExprId>, Vec<usize>> = HashMap::default();
@@ -1653,11 +1744,21 @@ impl Forest {
             };
         let batch_key = |sid: u32| {
             let (f, site) = calls.sites[sid as usize];
-            GroupKey::Call {
-                func: f,
-                depth: operand_depth(&operand_depth_of_site, sid) + 1,
-                pure: self.site_pure(ctx, f, site),
-                output_set: calls.set_of[sid as usize],
+            let depth = operand_depth(&operand_depth_of_site, sid) + 1;
+            let output_set = calls.set_of[sid as usize];
+            match composite.contains(&f) {
+                true => GroupKey::Composite {
+                    func: f,
+                    depth,
+                    mask: self.mask(self.call_ops(ctx, f, site)),
+                    output_set,
+                },
+                false => GroupKey::Call {
+                    func: f,
+                    depth,
+                    pure: self.site_pure(ctx, f, site),
+                    output_set,
+                },
             }
         };
         for (i, &id) in base.iter().enumerate() {
@@ -1710,7 +1811,7 @@ impl Forest {
         for (g, (key, members)) in groups.iter().enumerate() {
             let is_kernel = match key {
                 GroupKey::Gemv { .. } => members.len() >= GEMV_MIN_ROWS,
-                GroupKey::Call { .. } => sites[g].len() >= 2,
+                GroupKey::Call { .. } | GroupKey::Composite { .. } => sites[g].len() >= 2,
                 GroupKey::Gemm { .. }
                 | GroupKey::Solve(..)
                 | GroupKey::SolveMany { .. }
@@ -1954,7 +2055,7 @@ impl Forest {
                 Unit::Node(i) => of_node(i, &mut dep),
                 Unit::Site(sid) => of_site(sid, &mut dep),
                 Unit::Group(g) => match groups.groups[g].0 {
-                    GroupKey::Call { .. } => {
+                    GroupKey::Call { .. } | GroupKey::Composite { .. } => {
                         for &sid in &groups.sites[g] {
                             of_site(sid, &mut dep);
                         }
@@ -2030,6 +2131,7 @@ impl Forest {
             GroupKey::Scatter { id, .. } => {
                 self.lower_scatter(ctx, lw, bodies, calls, *id, members)
             }
+            GroupKey::Composite { .. } => unreachable!("composite sites lower by their plan"),
             GroupKey::Gemv { vector: x, .. } => {
                 let mut ins: Vec<Ref> = Vec::new();
                 for &mi in members {
@@ -2193,6 +2295,32 @@ impl Forest {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_composites<K: Field>(
+        &self,
+        ctx: &Graph<K>,
+        lw: &mut Lowering,
+        bodies: &mut Bodies,
+        calls: &CallSets,
+        (f, _): (u32, u32),
+        plan: &Arc<Plan>,
+        sites: &[u32],
+    ) {
+        let args: Vec<Ref> = (sites.iter())
+            .flat_map(|&sid| self.call_ops(ctx, f, calls.sites[sid as usize].1))
+            .map(|&a| self.val(lw, a))
+            .collect();
+        let split = self.pure_inputs.as_deref();
+        let batch = lw.expand_plan(bodies, plan, args, sites.len() as u32, split);
+        for (site, &sid) in sites.iter().enumerate() {
+            let site = site as u32;
+            lw.site[sid as usize] = SiteValue::Planned { batch, site };
+            for &(mi, at) in &calls.members[sid as usize] {
+                lw.value[mi] = Some(lw.planned_root(batch, site, at as usize));
+            }
+        }
+    }
+
     fn lower_scatter<K: Field>(
         &self,
         ctx: &Graph<K>,
@@ -2222,6 +2350,11 @@ impl Forest {
                     SiteValue::Outputs(values) => {
                         let outs = &calls.sets[calls.set_of[sid as usize] as usize];
                         Some(values[outs.partition_point(|&o| o < r.out)])
+                    }
+                    SiteValue::Planned { batch, site } => {
+                        let outs = &calls.sets[calls.set_of[sid as usize] as usize];
+                        let root = outs.partition_point(|&o| o < r.out);
+                        Some(lw.planned_root(*batch, *site, root))
                     }
                     SiteValue::Unset => unreachable!("a site precedes the entries reading it"),
                 };
@@ -2342,6 +2475,10 @@ enum SiteValue {
         set: u32,
     },
     Outputs(Vec<Ref>),
+    Planned {
+        batch: u32,
+        site: u32,
+    },
 }
 
 // https://github.com/milanofthe/rsdag/issues/241
@@ -2363,6 +2500,12 @@ enum GroupKey {
         vectors: Vec<Vec<ExprId>>,
     },
     Solve(ArgList, bool),
+    Composite {
+        func: u32,
+        depth: u32,
+        mask: Option<Vec<bool>>,
+        output_set: u32,
+    },
     Scatter {
         id: crate::node::ScatterId,
         depth: u32,
@@ -2388,7 +2531,339 @@ struct Lowering {
     p: Program,
     value: Vec<Option<Ref>>,
     site: Vec<SiteValue>,
+    batches: Vec<Batch>,
     template_consts_by_bits: HashMap<u64, Ref>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PlanRef {
+    Input(u32),
+    Const(u32),
+    Out(u32, u32),
+}
+
+enum StageKind {
+    Call {
+        bundle: Arc<dyn ExternBundle>,
+        func: u32,
+        groups: u32,
+        n_args: u32,
+    },
+    Sums {
+        starts: Arc<[u32]>,
+    },
+}
+
+struct Stage {
+    kind: StageKind,
+    ins: Vec<PlanRef>,
+    width: u32,
+    pure: bool,
+}
+
+pub(crate) struct Plan {
+    consts: Vec<f64>,
+    stages: Vec<Stage>,
+    roots: Vec<PlanRef>,
+    n_inputs: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Const(u32),
+    Prolog,
+    Stage,
+    Between,
+}
+
+impl Plan {
+    fn of(
+        t: &Program,
+        pure_inputs: Option<&[bool]>,
+        n_inputs: usize,
+        between: &std::sync::Mutex<HashMap<usize, Arc<Between>>>,
+    ) -> Plan {
+        let m = t.insts.len();
+        let mut consts = Vec::new();
+        let role: Vec<Role> = (t.insts.iter())
+            .map(|inst| match inst.kind {
+                Kind::Const(v) => {
+                    consts.push(v);
+                    Role::Const(consts.len() as u32 - 1)
+                }
+                Kind::CallProlog { .. } => Role::Prolog,
+                Kind::Call { .. } | Kind::Sums { .. } => Role::Stage,
+                _ => Role::Between,
+            })
+            .collect();
+        let mut depth = vec![0u32; m];
+        for i in 0..m {
+            let below = (t.ins(i).iter())
+                .filter_map(|r| match *r {
+                    Ref::Value(j, _) => {
+                        debug_assert!((j as usize) < i, "operands come before their reader");
+                        Some(depth[j as usize])
+                    }
+                    Ref::Input(_) => None,
+                })
+                .max()
+                .unwrap_or(0);
+            depth[i] = below + u32::from(role[i] == Role::Stage);
+        }
+        let body_of = |i: usize| (depth[i], !t.insts[i].pure);
+        let mut read_from_outside: HashSet<(u32, u32)> = HashSet::default();
+        for i in 0..m {
+            for r in t.ins(i) {
+                if let Ref::Value(j, o) = *r {
+                    let j = j as usize;
+                    let same_body = role[i] == Role::Between && body_of(i) == body_of(j);
+                    if role[j] == Role::Between && !same_body {
+                        read_from_outside.insert((j as u32, o));
+                    }
+                }
+            }
+        }
+        for r in &t.roots {
+            if let Ref::Value(j, o) = *r {
+                if role[j as usize] == Role::Between {
+                    read_from_outside.insert((j, o));
+                }
+            }
+        }
+        let mut stage_of = vec![u32::MAX; m];
+        let mut slot_of: HashMap<(u32, u32), u32> = HashMap::default();
+        let plan_ref = |r: Ref, stage_of: &[u32], slot_of: &HashMap<(u32, u32), u32>| match r {
+            Ref::Input(k) => PlanRef::Input(k),
+            Ref::Value(j, o) => match role[j as usize] {
+                Role::Const(c) => PlanRef::Const(c),
+                Role::Stage => PlanRef::Out(stage_of[j as usize], o),
+                Role::Between => PlanRef::Out(stage_of[j as usize], slot_of[&(j, o)]),
+                Role::Prolog => unreachable!("only its call reads a prolog"),
+            },
+        };
+        let mut stages: Vec<Stage> = Vec::new();
+        let deepest = depth.iter().copied().max().unwrap_or(0);
+        for d in 0..=deepest {
+            for impure in [false, true] {
+                let members: Vec<usize> = (0..m)
+                    .filter(|&i| role[i] == Role::Between && body_of(i) == (d, impure))
+                    .collect();
+                let mut body = Program {
+                    insts: Vec::new(),
+                    pool: Vec::new(),
+                    bundles: Vec::new(),
+                    roots: Vec::new(),
+                    placeholder: None,
+                    state: None,
+                };
+                let mut local: HashMap<u32, u32> = HashMap::default();
+                let mut input_of: HashMap<Ref, u32> = HashMap::default();
+                let (mut inputs, mut pure_in): (Vec<PlanRef>, Vec<bool>) = (Vec::new(), Vec::new());
+                for &i in &members {
+                    let mut ins = Vec::with_capacity(t.ins(i).len());
+                    for &r in t.ins(i) {
+                        ins.push(match r {
+                            Ref::Value(j, o) if local.contains_key(&j) => Ref::Value(local[&j], o),
+                            Ref::Value(j, _) if matches!(role[j as usize], Role::Const(_)) => {
+                                let copy = body.push(
+                                    t.insts[j as usize].kind.clone(),
+                                    Vec::new(),
+                                    1,
+                                    true,
+                                );
+                                local.insert(j, copy);
+                                Ref::Value(copy, 0)
+                            }
+                            r => {
+                                let k = *input_of.entry(r).or_insert_with(|| {
+                                    inputs.push(plan_ref(r, &stage_of, &slot_of));
+                                    pure_in.push(t.is_pure(r, pure_inputs));
+                                    inputs.len() as u32 - 1
+                                });
+                                Ref::Input(k)
+                            }
+                        });
+                    }
+                    let inst = &t.insts[i];
+                    let at = body.push(inst.kind.clone(), ins, inst.n_out, inst.pure);
+                    local.insert(i as u32, at);
+                }
+                let stage = stages.len() as u32;
+                for &i in &members {
+                    for o in 0..t.insts[i].n_out {
+                        if read_from_outside.contains(&(i as u32, o)) {
+                            slot_of.insert((i as u32, o), body.roots.len() as u32);
+                            body.roots.push(Ref::Value(local[&(i as u32)], o));
+                        }
+                    }
+                }
+                if body.roots.is_empty() {
+                    continue;
+                }
+                for &i in &members {
+                    stage_of[i] = stage;
+                }
+                let width = body.roots.len();
+                let split = pure_inputs.is_some();
+                let bundle = Between::bundle(body.clone(), &pure_in, split);
+                let whole = Arc::new(Between {
+                    body,
+                    pure_in,
+                    split,
+                    narrowed: Default::default(),
+                    bundle: bundle.clone(),
+                });
+                between.lock().unwrap().insert(address(&bundle), whole);
+                stages.push(Stage {
+                    kind: StageKind::Call {
+                        bundle,
+                        func: NO_FUNC,
+                        groups: 1,
+                        n_args: inputs.len() as u32,
+                    },
+                    ins: inputs,
+                    width: width as u32,
+                    pure: !impure,
+                });
+            }
+            for i in (0..m).filter(|&i| role[i] == Role::Stage && depth[i] == d + 1) {
+                let inst = &t.insts[i];
+                let (kind, ins) = match inst.kind {
+                    Kind::Call {
+                        bundle,
+                        func,
+                        n_groups,
+                        n_args,
+                        ..
+                    } => {
+                        let kind = StageKind::Call {
+                            bundle: t.bundles[bundle as usize].clone(),
+                            func,
+                            groups: n_groups,
+                            n_args,
+                        };
+                        (kind, t.whole_args(i as u32).0)
+                    }
+                    Kind::Sums { ref starts } => {
+                        let starts = starts.clone();
+                        (StageKind::Sums { starts }, t.ins(i).to_vec())
+                    }
+                    _ => unreachable!("a stage is a call or a sum"),
+                };
+                stage_of[i] = stages.len() as u32;
+                stages.push(Stage {
+                    kind,
+                    ins: (ins.into_iter())
+                        .map(|r| plan_ref(r, &stage_of, &slot_of))
+                        .collect(),
+                    width: inst.n_out,
+                    pure: inst.pure,
+                });
+            }
+        }
+        let mut roots: Vec<PlanRef> = (t.roots.iter())
+            .map(|&r| plan_ref(r, &stage_of, &slot_of))
+            .collect();
+        let mut read: Vec<Option<u32>> = vec![None; consts.len()];
+        let mut consts_read: Vec<f64> = Vec::new();
+        let values = stages.iter_mut().flat_map(|s| s.ins.iter_mut());
+        for r in values.chain(roots.iter_mut()) {
+            if let PlanRef::Const(c) = r {
+                *c = *read[*c as usize].get_or_insert_with(|| {
+                    consts_read.push(consts[*c as usize]);
+                    consts_read.len() as u32 - 1
+                });
+            }
+        }
+        Plan {
+            consts: consts_read,
+            roots,
+            stages,
+            n_inputs,
+        }
+    }
+}
+
+fn address(bundle: &Arc<dyn ExternBundle>) -> usize {
+    Arc::as_ptr(bundle) as *const () as usize
+}
+
+pub(crate) struct Between {
+    body: Program,
+    pure_in: Vec<bool>,
+    split: bool,
+    narrowed: std::sync::Mutex<HashMap<Vec<bool>, Arc<Narrowed>>>,
+    bundle: Arc<dyn ExternBundle>,
+}
+
+struct Narrowed {
+    bundle: Arc<dyn ExternBundle>,
+    inputs: Vec<u32>,
+    slots: Vec<u32>,
+}
+
+impl Between {
+    fn bundle(body: Program, pure_in: &[bool], split: bool) -> Arc<dyn ExternBundle> {
+        let (n_out, n_in) = (body.roots.len(), pure_in.len());
+        let split = split && pure_in.iter().any(|&p| p);
+        let tape = finish(body, split.then_some(pure_in), n_in);
+        let pure_args = match split {
+            true => pure_in.to_vec(),
+            false => Vec::new(),
+        };
+        crate::func::body_bundle(tape, n_out, pure_args)
+    }
+
+    fn narrowed(&self, read: &[bool]) -> Arc<Narrowed> {
+        if let Some(n) = self.narrowed.lock().unwrap().get(read) {
+            return n.clone();
+        }
+        let mut body = self.body.clone();
+        let mut slots = vec![u32::MAX; read.len()];
+        let mut kept = Vec::new();
+        for (o, &root) in self.body.roots.iter().enumerate() {
+            if read[o] {
+                slots[o] = kept.len() as u32;
+                kept.push(root);
+            }
+        }
+        body.roots = kept;
+        body.retain_reachable();
+        let mut input_read = vec![false; self.pure_in.len()];
+        for r in body.pool.iter().chain(&body.roots) {
+            if let Ref::Input(k) = *r {
+                input_read[k as usize] = true;
+            }
+        }
+        let inputs: Vec<u32> = (0..input_read.len() as u32)
+            .filter(|&k| input_read[k as usize])
+            .collect();
+        let mut now = vec![u32::MAX; input_read.len()];
+        for (rank, &k) in inputs.iter().enumerate() {
+            now[k as usize] = rank as u32;
+        }
+        for r in body.pool.iter_mut().chain(body.roots.iter_mut()) {
+            if let Ref::Input(k) = r {
+                *k = now[*k as usize];
+            }
+        }
+        let pure_in: Vec<bool> = inputs.iter().map(|&k| self.pure_in[k as usize]).collect();
+        let narrowed = Arc::new(Narrowed {
+            bundle: Between::bundle(body, &pure_in, self.split),
+            inputs,
+            slots,
+        });
+        let mut cache = self.narrowed.lock().unwrap();
+        cache.insert(read.to_vec(), narrowed.clone());
+        narrowed
+    }
+}
+
+struct Batch {
+    plan: Arc<Plan>,
+    insts: Vec<u32>,
+    consts: Vec<Ref>,
+    args: Vec<Ref>,
 }
 
 impl Lowering {
@@ -2414,6 +2889,90 @@ impl Lowering {
         Ref::Value(self.push(Kind::Const(v), [], 1, true), 0)
     }
 
+    fn shared_const(&mut self, v: f64) -> Ref {
+        *self
+            .template_consts_by_bits
+            .entry(v.to_bits())
+            .or_insert_with(|| {
+                let start = self.p.pool.len() as u32;
+                self.p.insts.push(Inst {
+                    kind: Kind::Const(v),
+                    ins: (start, 0),
+                    n_out: 1,
+                    pure: true,
+                });
+                Ref::Value(self.p.insts.len() as u32 - 1, 0)
+            })
+    }
+
+    fn planned(&self, batch: u32, site: u32, r: PlanRef) -> Ref {
+        let b = &self.batches[batch as usize];
+        match r {
+            PlanRef::Input(k) => b.args[site as usize * b.plan.n_inputs + k as usize],
+            PlanRef::Const(c) => b.consts[c as usize],
+            PlanRef::Out(s, o) => {
+                let width = b.plan.stages[s as usize].width;
+                Ref::Value(b.insts[s as usize], site * width + o)
+            }
+        }
+    }
+
+    fn planned_root(&self, batch: u32, site: u32, root: usize) -> Ref {
+        self.planned(batch, site, self.batches[batch as usize].plan.roots[root])
+    }
+
+    fn expand_plan(
+        &mut self,
+        bodies: &mut Bodies,
+        plan: &Arc<Plan>,
+        args: Vec<Ref>,
+        n_sites: u32,
+        pure_inputs: Option<&[bool]>,
+    ) -> u32 {
+        let consts = plan.consts.iter().map(|&v| self.shared_const(v)).collect();
+        let batch = self.batches.len() as u32;
+        self.batches.push(Batch {
+            plan: plan.clone(),
+            insts: Vec::with_capacity(plan.stages.len()),
+            consts,
+            args,
+        });
+        for stage in &plan.stages {
+            let ins: Vec<Ref> = (0..n_sites)
+                .flat_map(|site| stage.ins.iter().map(move |&r| (site, r)))
+                .map(|(site, r)| self.planned(batch, site, r))
+                .collect();
+            let inst = match &stage.kind {
+                StageKind::Sums { starts } => {
+                    let terms_of_a_site = starts[starts.len() - 1];
+                    let of_every_site: Vec<u32> = std::iter::once(0)
+                        .chain((0..n_sites).flat_map(|site| {
+                            starts[1..]
+                                .iter()
+                                .map(move |&end| site * terms_of_a_site + end)
+                        }))
+                        .collect();
+                    let kind = Kind::Sums {
+                        starts: of_every_site.into(),
+                    };
+                    self.push(kind, ins, n_sites * stage.width, stage.pure)
+                }
+                StageKind::Call {
+                    bundle,
+                    func,
+                    groups,
+                    n_args,
+                } => {
+                    let b = bodies.intern(&mut self.p.bundles, bundle);
+                    let n_groups = n_sites * groups;
+                    (self.p).call((b, *func), n_groups, *n_args, &ins, stage.pure, pure_inputs)
+                }
+            };
+            self.batches[batch as usize].insts.push(inst);
+        }
+        batch
+    }
+
     fn expand(&mut self, bodies: &mut Bodies, t: &Program, args: &[Ref]) -> Vec<Ref> {
         let bundles: Vec<u32> = t
             .bundles
@@ -2423,21 +2982,7 @@ impl Lowering {
         let mut shared_const: Vec<Option<Ref>> = vec![None; t.insts.len()];
         for (i, inst) in t.insts.iter().enumerate() {
             if let Kind::Const(v) = inst.kind {
-                shared_const[i] = Some(
-                    *self
-                        .template_consts_by_bits
-                        .entry(v.to_bits())
-                        .or_insert_with(|| {
-                            let start = self.p.pool.len() as u32;
-                            self.p.insts.push(Inst {
-                                kind: Kind::Const(v),
-                                ins: (start, 0),
-                                n_out: 1,
-                                pure: true,
-                            });
-                            Ref::Value(self.p.insts.len() as u32 - 1, 0)
-                        }),
-                );
+                shared_const[i] = Some(self.shared_const(v));
             }
         }
         let base = self.p.insts.len() as u32;
@@ -2508,6 +3053,7 @@ impl Templates {
             p,
             value: Vec::new(),
             site: Vec::new(),
+            batches: Vec::new(),
             template_consts_by_bits: HashMap::default(),
         };
         let all: Vec<Ref> = outs
@@ -2521,6 +3067,29 @@ impl Templates {
         let t = Arc::new(lw.p);
         ctx.templates.lock().unwrap().insert(key, t.clone());
         t
+    }
+}
+
+impl Templates {
+    fn plan<K: Field>(
+        &mut self,
+        ctx: &Graph<K>,
+        f: u32,
+        outs: &[u32],
+        mask: Option<Vec<bool>>,
+    ) -> Arc<Plan> {
+        let key = (f, outs.to_vec(), mask);
+        let cached = ctx.plans.lock().unwrap().get(&key).cloned();
+        if let Some(plan) = cached {
+            self.expanded_leaf_calls_apart = true;
+            return plan;
+        }
+        let t = self.get(ctx, f, outs, key.2.clone());
+        let func = ctx.func(FuncId(f));
+        let n_inputs = func.params().len() + func.globals_in(ctx).symbols.len();
+        let plan = Arc::new(Plan::of(&t, key.2.as_deref(), n_inputs, &ctx.between));
+        ctx.plans.lock().unwrap().insert(key, plan.clone());
+        plan
     }
 }
 

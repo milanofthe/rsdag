@@ -227,13 +227,18 @@ fn leaf_calls_with_the_same_operands_merge_into_one_instance() {
         .map(|&s| g.symbol_name(s).starts_with('p'))
         .collect();
     let tape = Tape::compile_split(&g, &roots, &syms, &pure);
-    let instances: u32 = (tape.ops().iter())
-        .map(|op| match *op {
-            rsdag::tape::Op::Call { n_groups, .. } => n_groups,
-            _ => 0,
+    let mut instances: Vec<u32> = (tape.ops().iter())
+        .filter_map(|op| match *op {
+            rsdag::tape::Op::Call { n_groups, .. } => Some(n_groups),
+            _ => None,
         })
-        .sum();
-    assert_eq!(instances, 3, "one instance per distinct operand list");
+        .collect();
+    instances.sort_unstable();
+    assert_eq!(
+        instances,
+        [3, pairs.len() as u32],
+        "the leaf once per distinct operand list, the sum around it once per site"
+    );
     let all = g.inline_all(&roots);
     let flat = Tape::compile(&g, &all, &syms);
     let x = [0.3, -0.7, 0.2, -0.4, 1.0, 2.0, 3.0, 4.0];
