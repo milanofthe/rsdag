@@ -48,6 +48,10 @@ pub enum ParamRole {
     /// system's small-signal response to it, weighted by its
     /// [`NoiseLevel`](OutputRole::NoiseLevel) outputs, is its noise.
     Noise { id: u32 },
+    /// The time derivative of the stored quantity of rate `id`, its
+    /// [`Rate`](OutputRole::Rate) output: the residuals read it times a factor
+    /// that may depend on the state.
+    Rate { id: u32 },
 }
 
 impl ParamRole {
@@ -61,7 +65,8 @@ impl ParamRole {
             ParamRole::Memory { slot, offset } => (5, slot, offset),
             ParamRole::History { id } => (6, id, 0),
             ParamRole::Noise { id } => (7, id, 0),
-            ParamRole::Free => (8, 0, 0),
+            ParamRole::Rate { id } => (8, id, 0),
+            ParamRole::Free => (9, 0, 0),
         }
     }
 }
@@ -210,6 +215,11 @@ pub enum OutputRole {
     /// the generator live is its [`Residual`](Self::Residual) output plus
     /// this output times the generator.
     NoiseGain { id: u32, row: u32 },
+    /// The stored quantity `r(x)` of rate `id`, whose time derivative the
+    /// residuals read through the [`Rate`](ParamRole::Rate) input of the same
+    /// `id`: a capacitance that depends on the state times the rate of a
+    /// voltage, which has no charge.
+    Rate { id: u32 },
     /// A quantity read off the system without entering it (an operating
     /// point variable).
     Observer { id: u32 },
