@@ -13,16 +13,51 @@ thread_local! {
 
 /// Run `f` on a `T` of this thread's.
 pub fn with<T: Default + 'static, R>(f: impl FnOnce(&mut T) -> R) -> R {
-    let mut buf: Box<T> = FREE
-        .with(|s| {
+    f(&mut Pooled::<T>::take_uncleared())
+}
+
+pub(crate) struct Pooled<T: Default + 'static>(std::mem::ManuallyDrop<Box<T>>);
+
+impl<T: Default + 'static> Pooled<T> {
+    pub(crate) fn take_uncleared() -> Self {
+        let found = FREE.with(|s| {
             let mut s = s.borrow_mut();
             let at = s.iter().rposition(|b| b.is::<T>())?;
-            s.swap_remove(at).downcast().ok()
-        })
-        .unwrap_or_default();
-    let r = f(&mut buf);
-    FREE.with(|s| s.borrow_mut().push(buf));
-    r
+            s.swap_remove(at).downcast::<T>().ok()
+        });
+        Pooled(std::mem::ManuallyDrop::new(found.unwrap_or_default()))
+    }
+
+    pub(crate) fn into_inner(self) -> T {
+        let mut held = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `held` is never dropped, so its box is taken once.
+        *unsafe { std::mem::ManuallyDrop::take(&mut held.0) }
+    }
+
+    pub(crate) fn give(t: T) {
+        drop(Pooled(std::mem::ManuallyDrop::new(Box::new(t))));
+    }
+}
+
+impl<T: Default + 'static> std::ops::Deref for Pooled<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Default + 'static> std::ops::DerefMut for Pooled<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Default + 'static> Drop for Pooled<T> {
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once and `self.0` is not used after it.
+        let b = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        FREE.with(|s| s.borrow_mut().push(b));
+    }
 }
 
 /// Drop every buffer this thread keeps between calls: the ones of [`with`],
@@ -32,8 +67,6 @@ pub fn with<T: Default + 'static, R>(f: impl FnOnce(&mut T) -> R) -> R {
 /// allocates its buffers again, once.
 pub fn release() {
     FREE.with(|s| *s.borrow_mut() = Vec::new());
-    crate::graph::release_pool();
-    crate::tape::compile::release_scratch();
 }
 
 /// Run `f` on `len` values of this thread's, `zero` where newly grown.
