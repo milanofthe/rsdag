@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use rspool::Instant;
+use rsprobe::Instant;
 
 use crate::choices::{ChoicePolicy, Specializer};
 use crate::{Program, SpecializedTape, Tape};

@@ -288,7 +288,9 @@ fn main() {
         .iter()
         .map(|&n| {
             let pool = (n > 1).then(|| {
-                rsdag::parallel::Lent::new(std::sync::Arc::new(rsdag::parallel::Workers::new(n)))
+                rsdag::parallel::Lent::new(std::sync::Arc::new(
+                    rsdag::parallel::Workers::new(n).expect("the workers start"),
+                ))
             });
             (n, pool)
         })

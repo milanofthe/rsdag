@@ -101,7 +101,7 @@ fn instances_of_the_same_parameters_share_a_state_with_the_same_results() {
     };
     run();
     let pool = rsdag::parallel::Lent {
-        pool: std::sync::Arc::new(rsdag::parallel::Workers::new(3)),
+        pool: std::sync::Arc::new(rsdag::parallel::Workers::new(3).expect("the workers start")),
         dispatch: rsdag::parallel::Dispatch::free(3),
     };
     rsdag::parallel::install_lent(pool, run);

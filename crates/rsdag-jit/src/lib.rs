@@ -63,7 +63,7 @@ pub struct Options {
     /// Lane code for the function bodies.
     pub lanes: Lanes,
     /// Whether a body's per-binding variants (see [`rsdag::variant`]) are
-    /// found, built and compiled on the [`background`] queue, an instance
+    /// found, built and compiled on rspool's background threads, an instance
     /// running the full body until its variant is ready. Off, a prolog
     /// does that work itself where it first needs it: it pays once, and
     /// what runs is a function of the calls made alone.
@@ -102,7 +102,6 @@ impl std::error::Error for JitError {}
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
-pub mod background;
 mod constants;
 mod host;
 mod isa;
@@ -114,7 +113,7 @@ mod x86_64;
 pub use native::NativeTape;
 
 /// The native backend as an [`rsdag::Compiler`]: [`NativeTape`] compiled on
-/// the [`background`] queue, for an [`rsdag::Adaptive`].
+/// rspool's background threads, for an [`rsdag::Adaptive`].
 pub struct Jit {
     pub options: Options,
 }
@@ -126,7 +125,7 @@ impl rsdag::Compiler for Jit {
             .map(|n| Box::new(n) as Box<dyn rsdag::Program>)
     }
     fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        background::submit(job);
+        submit(job);
     }
 }
 
@@ -139,4 +138,16 @@ pub fn compiler() -> std::sync::Arc<dyn rsdag::Compiler> {
         })
     })
     .clone()
+}
+
+pub(crate) fn submit(job: Box<dyn FnOnce() + Send>) {
+    type Slot = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+    let take = |slot: &Slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let slot = std::sync::Arc::new(Slot::new(Some(job)));
+    let queued = slot.clone();
+    let started = rspool::background::submit(move || take(&queued).into_iter().for_each(|j| j()));
+    if let Err(e) = started {
+        rsprobe::warn!("the background threads did not start ({e}); compiling here");
+        take(&slot).into_iter().for_each(|j| j());
+    }
 }

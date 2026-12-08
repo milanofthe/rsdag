@@ -107,7 +107,7 @@ pub fn circuit(
 
 pub fn pool(threads: usize) -> Lent {
     Lent {
-        pool: Arc::new(parallel::Workers::new(threads)),
+        pool: Arc::new(parallel::Workers::new(threads).expect("the workers start")),
         dispatch: parallel::Dispatch::free(threads),
     }
 }
