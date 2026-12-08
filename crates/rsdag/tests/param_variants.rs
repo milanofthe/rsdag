@@ -77,8 +77,8 @@ pub fn inputs(n: usize, t: f64, binding: u32) -> Vec<f64> {
 
 /// Whether `body` runs per-binding variants: only such a body has tapes
 /// of its own for a backend to make.
-pub fn runs_variants(body: &std::sync::Arc<dyn rsdag::ExternBundle>) -> bool {
-    body.with_backend(&BodyBackend::default()).is_some()
+pub fn runs_variants(body: &rsdag::Bundle) -> bool {
+    (body.body()).is_some_and(|b| b.with_backend(&BodyBackend::default()).is_some())
 }
 
 /// The variant an instance of `body` runs once its prolog ran on `pure`:
@@ -117,7 +117,7 @@ fn a_prolog_builds_its_variant_where_nothing_runs_in_the_background() {
     let c = circuit(1);
     let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
     let body = tape.bundles()[0].clone();
-    let off = body
+    let off = (body.body().expect("a tape body"))
         .with_backend(&BodyBackend {
             variants: Some(VariantPolicy {
                 enabled: false,
@@ -127,16 +127,8 @@ fn a_prolog_builds_its_variant_where_nothing_runs_in_the_background() {
         })
         .expect("a body with variants");
     for pure_p_and_q in [[0.4, 2.0], [-0.7, 0.5]] {
-        assert_ne!(
-            variant_of(body.as_ref(), &pure_p_and_q),
-            0.0,
-            "built at once"
-        );
-        assert_eq!(
-            variant_of(off.as_ref(), &pure_p_and_q),
-            0.0,
-            "off, the full body"
-        );
+        assert_ne!(variant_of(&*body, &pure_p_and_q), 0.0, "built at once");
+        assert_eq!(variant_of(&*off, &pure_p_and_q), 0.0, "off, the full body");
     }
 }
 
@@ -193,7 +185,7 @@ fn a_decided_prolog_select_stays_in_the_state() {
         vec![0],
         "the body reads the state v alone per evaluation, not p or q"
     );
-    let body = split.bundles()[0].body().expect("a tape body");
+    let body = split.bundles()[0].body().expect("a tape body").body();
     let ps = body
         .param_selects(&[false, true, true])
         .expect("a decided select");

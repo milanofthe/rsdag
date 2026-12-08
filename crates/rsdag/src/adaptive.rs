@@ -623,7 +623,11 @@ impl Session {
 }
 
 fn expected(tape: &Tape) -> (Duration, Duration) {
-    let body = |b: u32| tape.bundles()[b as usize].body();
+    let body = |b: u32| {
+        tape.bundles()[b as usize]
+            .body()
+            .map(crate::tape::TapeBody::body)
+    };
     let pass: usize = (tape.ops()[tape.prolog_len()..].iter())
         .map(|op| match *op {
             crate::tape::Op::Call {
@@ -635,7 +639,7 @@ fn expected(tape: &Tape) -> (Duration, Duration) {
     let bodies: usize = tape
         .bundles()
         .iter()
-        .filter_map(|b| b.body())
+        .filter_map(|b| b.body().map(crate::tape::TapeBody::body))
         .map(Tape::n_ops)
         .sum();
     let ns = |n: usize, per: f64| Duration::from_nanos((n as f64 * per) as u64);

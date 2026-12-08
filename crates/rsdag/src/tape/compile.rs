@@ -44,8 +44,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet, FxHasher};
 
 use super::calls::Operands;
 use super::topo::Topo;
+use super::Bundle;
 use super::{input_index, Accum, Fold, Op, Region, Src, Tape, INPUT};
-use crate::extern_fn::ExternBundle;
 use crate::field::Field;
 use crate::func::{Body, FuncId, Output};
 use crate::graph::Graph;
@@ -403,7 +403,7 @@ const NO_SITE: u32 = u32::MAX;
 pub(crate) struct Program {
     pub(super) insts: Vec<Inst>,
     pub(super) pool: Vec<Ref>,
-    pub(super) bundles: Vec<Arc<dyn ExternBundle>>,
+    pub(super) bundles: Vec<Bundle>,
     pub(super) roots: Vec<Ref>,
     pub(super) placeholder: Option<u32>,
     pub(super) state: Option<(Vec<u32>, u32)>,
@@ -981,8 +981,8 @@ impl Program {
                 } = inst.kind
                 {
                     let called = &self.bundles[bundle as usize];
-                    let body = (known.get(&address(called)))
-                        .filter(|body| Arc::ptr_eq(&body.bundle, called));
+                    let body = (known.get(&Bundle::address(called)))
+                        .filter(|body| body.bundle.same(called));
                     if let Some(body) = body.filter(|_| func == NO_FUNC) {
                         between.insert(i as u32, body.clone());
                     }
@@ -1059,7 +1059,7 @@ impl Program {
                 .map(|(_, &k)| k)
                 .collect();
             let body = function.body_exact(ctx, &needed);
-            if Arc::ptr_eq(&body.bundle, &old) {
+            if body.bundle.same(&old) {
                 continue;
             }
             let (whole_args, prolog) = self.whole_args(i);
@@ -1111,8 +1111,8 @@ impl Program {
 }
 
 impl Program {
-    fn bundle_index(&mut self, b: &Arc<dyn ExternBundle>) -> u32 {
-        match self.bundles.iter().position(|x| Arc::ptr_eq(x, b)) {
+    fn bundle_index(&mut self, b: &Bundle) -> u32 {
+        match self.bundles.iter().position(|x| x.same(b)) {
             Some(k) => k as u32,
             None => {
                 self.bundles.push(b.clone());
@@ -2597,7 +2597,7 @@ enum PlanRef {
 
 enum StageKind {
     Call {
-        bundle: Arc<dyn ExternBundle>,
+        bundle: Bundle,
         func: u32,
         groups: u32,
         n_args: u32,
@@ -2767,7 +2767,10 @@ impl Plan {
                     narrowed: Default::default(),
                     bundle: bundle.clone(),
                 });
-                between.lock().unwrap().insert(address(&bundle), whole);
+                between
+                    .lock()
+                    .unwrap()
+                    .insert(Bundle::address(&bundle), whole);
                 stages.push(Stage {
                     kind: StageKind::Call {
                         bundle,
@@ -2842,26 +2845,22 @@ impl Plan {
     }
 }
 
-fn address(bundle: &Arc<dyn ExternBundle>) -> usize {
-    Arc::as_ptr(bundle) as *const () as usize
-}
-
 pub(crate) struct Between {
     body: Program,
     pure_in: Vec<bool>,
     split: bool,
     narrowed: std::sync::Mutex<HashMap<Vec<bool>, Arc<Narrowed>>>,
-    bundle: Arc<dyn ExternBundle>,
+    bundle: Bundle,
 }
 
 struct Narrowed {
-    bundle: Arc<dyn ExternBundle>,
+    bundle: Bundle,
     inputs: Vec<u32>,
     slots: Vec<u32>,
 }
 
 impl Between {
-    fn bundle(body: Program, pure_in: &[bool], split: bool) -> Arc<dyn ExternBundle> {
+    fn bundle(body: Program, pure_in: &[bool], split: bool) -> Bundle {
         let (n_out, n_in) = (body.roots.len(), pure_in.len());
         let split = split && pure_in.iter().any(|&p| p);
         let tape = finish(body, split.then_some(pure_in), n_in);
@@ -3162,12 +3161,8 @@ struct Bodies {
 }
 
 impl Bodies {
-    fn intern(
-        &mut self,
-        bundles: &mut Vec<Arc<dyn ExternBundle>>,
-        bundle: &Arc<dyn ExternBundle>,
-    ) -> u32 {
-        let ptr = Arc::as_ptr(bundle) as *const () as usize;
+    fn intern(&mut self, bundles: &mut Vec<Bundle>, bundle: &Bundle) -> u32 {
+        let ptr = bundle.address();
         *self.bundle_idx.entry(ptr).or_insert_with(|| {
             bundles.push(bundle.clone());
             bundles.len() as u32 - 1
@@ -3177,7 +3172,7 @@ impl Bodies {
     fn get<K: Field>(
         &mut self,
         ctx: &Graph<K>,
-        bundles: &mut Vec<Arc<dyn ExternBundle>>,
+        bundles: &mut Vec<Bundle>,
         f: u32,
         set: u32,
         sets: &[Vec<u32>],
@@ -3185,7 +3180,7 @@ impl Bodies {
         let bundle_idx = &mut self.bundle_idx;
         let (b, body) = self.of.entry((f, set)).or_insert_with(|| {
             let body = ctx.func(FuncId(f)).body_for(ctx, &sets[set as usize]);
-            let ptr = Arc::as_ptr(&body.bundle) as *const () as usize;
+            let ptr = body.bundle.address();
             let b = *bundle_idx.entry(ptr).or_insert_with(|| {
                 bundles.push(body.bundle.clone());
                 bundles.len() as u32 - 1

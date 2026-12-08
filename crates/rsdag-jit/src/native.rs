@@ -34,7 +34,7 @@
 use rsdag::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
 use rsdag::tape::calls::{Call, Operands, Phase};
 use rsdag::tape::{input_index, read, Accum, Fold, Op, Operand, Src, INPUT};
-use rsdag::{ExternBundle, Instances, Program, Tape};
+use rsdag::{Bundle, ExternBundle, Instances, Program, Tape};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -637,21 +637,19 @@ impl NativeTape {
             tape.bundles()
                 .iter()
                 .map(|b| {
+                    let body = match b {
+                        Bundle::Extern(e) => return Ok(e.clone()),
+                        Bundle::Body(body) => body,
+                    };
                     let make = || -> Result<Arc<dyn ExternBundle>, JitError> {
-                        if let Some(v) = b.with_backend(&backend) {
-                            return Ok(v);
+                        if let Some(v) = body.with_backend(&backend) {
+                            return Ok(v as Arc<dyn ExternBundle>);
                         }
-                        match b.body() {
-                            Some(body) => native_body(body, b.pure_args(), b.n_outputs(), opts),
-                            None => Ok(b.clone()),
-                        }
+                        native_body(body.body(), body.pure_args(), body.n_outputs(), opts)
                     };
                     let key = options_key(opts)
                         ^ (u64::from(opts.background) << OPTIONS_KEY_BACKGROUND_BIT);
-                    match b.backend_cache() {
-                        Some(cache) => cache.get_or_try_insert(key, make),
-                        None => make(),
-                    }
+                    body.backend_cache().get_or_try_insert(key, make)
                 })
                 .collect()
         };

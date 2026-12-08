@@ -59,7 +59,7 @@ pub enum Output {
 
 #[derive(Clone)]
 pub(crate) struct Body {
-    pub(crate) bundle: Arc<dyn ExternBundle>,
+    pub(crate) bundle: crate::tape::Bundle,
     pub(crate) slot_of: Vec<Option<u32>>,
 }
 
@@ -96,7 +96,7 @@ pub(crate) struct InterpretedBody {
     pub(crate) tape: crate::tape::Tape,
     n_out: usize,
     pure: Vec<bool>,
-    pub(crate) backends: crate::extern_fn::BackendCache,
+    pub(crate) backends: crate::tape::BackendCache,
     rate: crate::parallel::Rate,
 }
 
@@ -150,11 +150,17 @@ impl ExternBundle for InterpretedBody {
     fn main_batch(&self, args: &[f64], states: &[f64], out: &mut [f64], at: &crate::Instances) {
         self.tape.main_batch(args, states, out, self.n_out, at);
     }
-    fn body(&self) -> Option<&crate::tape::Tape> {
-        Some(&self.tape)
+    fn main_reads(&self) -> Option<Vec<u32>> {
+        Some(self.tape.main_reads())
     }
-    fn backend_cache(&self) -> Option<&crate::extern_fn::BackendCache> {
-        Some(&self.backends)
+}
+
+impl crate::tape::TapeBody for InterpretedBody {
+    fn body(&self) -> &crate::tape::Tape {
+        &self.tape
+    }
+    fn backend_cache(&self) -> &crate::tape::BackendCache {
+        &self.backends
     }
 }
 
@@ -162,14 +168,14 @@ pub(crate) fn body_bundle(
     tape: crate::tape::Tape,
     n_out: usize,
     pure: Vec<bool>,
-) -> Arc<dyn ExternBundle> {
+) -> crate::tape::Bundle {
     let specializes =
         (!pure.is_empty() && tape.has_param_selects(&pure)) || tape.n_main_selects() > 0;
     let full = InterpretedBody::new(tape, n_out, pure);
-    match specializes {
+    crate::tape::Bundle::Body(match specializes {
         true => Arc::new(crate::variant::VariantBody::new(full)),
         false => Arc::new(full),
-    }
+    })
 }
 
 pub(crate) struct Globals {
@@ -355,7 +361,7 @@ impl Function {
     ) -> Body {
         if let Some(b) = &self.extern_body {
             return Body {
-                bundle: b.clone(),
+                bundle: crate::tape::Bundle::Extern(b.clone()),
                 slot_of: self
                     .outputs
                     .iter()
@@ -462,9 +468,9 @@ impl Function {
         self.build_body(ctx, needed)
     }
 
-    pub(crate) fn slot_outputs(&self, bundle: &Arc<dyn ExternBundle>) -> Option<Vec<u32>> {
+    pub(crate) fn slot_outputs(&self, bundle: &crate::tape::Bundle) -> Option<Vec<u32>> {
         let built = self.interpreted.lock().unwrap();
-        let body = built.iter().find(|c| Arc::ptr_eq(&c.bundle, bundle))?;
+        let body = built.iter().find(|c| c.bundle.same(bundle))?;
         let mut outs = vec![u32::MAX; body.bundle.n_outputs()];
         for (k, s) in body.slot_of.iter().enumerate() {
             if let Some(s) = s {

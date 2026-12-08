@@ -32,9 +32,7 @@
 //!   from the left, one after the other ([`sums`]), as the `Add` nodes of
 //!   the entry's expansion do.
 
-use std::sync::Arc;
-
-use crate::extern_fn::{ExternBundle, Instances};
+use crate::extern_fn::Instances;
 use crate::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
 
 /// The tag bit of an operand that names an input rather than a slot.
@@ -377,11 +375,13 @@ impl Lane<'_> {
     }
 }
 
+pub mod body;
 pub mod calls;
 pub(crate) mod compile;
 mod specialize;
 mod topo;
 
+pub use body::{BackendCache, BodyBackend, BodyCompiler, Bundle, Submit, TapeBody};
 use calls::Shared;
 pub use compile::Lowered;
 pub use specialize::{Guards, ParamSelects, SpecializedTape};
@@ -439,8 +439,8 @@ use crate::constants::OPAQUE_OPS;
 /// Ops one instance of `call` runs in its bundle's body: the prolog for a
 /// prolog, the main phase for a call over a state, all of it for a call
 /// without one. A bundle without a body counts 1000 ops.
-pub fn call_ops(bundle: &dyn ExternBundle, call: &Op) -> u64 {
-    let Some(t) = bundle.body() else {
+pub fn call_ops(bundle: &Bundle, call: &Op) -> u64 {
+    let Some(t) = bundle.body().map(TapeBody::body) else {
         return OPAQUE_OPS;
     };
     let (all, prolog) = (t.n_ops() as u64, t.prolog_len() as u64);
@@ -472,7 +472,7 @@ fn plan_stages(
     ops: &[Op],
     dst: &[u32],
     pool: &[u32],
-    bundles: &[Arc<dyn ExternBundle>],
+    bundles: &[Bundle],
     prolog_ops: usize,
 ) -> Vec<Stage> {
     let call = |i: usize| -> Option<CallFootprint> {
@@ -519,7 +519,7 @@ fn plan_stages(
             _ => return None,
         };
         reads.sort_unstable();
-        let per = call_ops(&*bundles[bundle as usize], &ops[i]);
+        let per = call_ops(&bundles[bundle as usize], &ops[i]);
         Some(CallFootprint {
             slot_ranges_read: reads,
             slot_range_written: (d, d + width),
@@ -589,7 +589,7 @@ pub struct Tape {
     n_work: usize,
     max_args: usize,
     lent: usize,
-    bundles: Vec<Arc<dyn ExternBundle>>,
+    bundles: Vec<Bundle>,
     prolog_ops: usize,
     state_len: usize,
     n_inputs: usize,
@@ -1435,9 +1435,9 @@ impl Tape {
             }
             _ => panic!("op {i} is not a call"),
         };
-        let b = &*self.bundles[bundle as usize];
+        let b = &self.bundles[bundle as usize];
         calls::Call {
-            bundle: b,
+            bundle: &**b,
             phase,
             n_groups: n_groups as usize,
             n_args: n_args as usize,
@@ -1527,27 +1527,26 @@ impl Tape {
     }
 
     /// The bundles the calls call, by index.
-    pub fn bundles(&self) -> &[Arc<dyn ExternBundle>] {
+    pub fn bundles(&self) -> &[Bundle] {
         &self.bundles
     }
 
-    /// The bundles' [`forms_epoch`](ExternBundle::forms_epoch) together:
+    /// The bodies' [`forms_epoch`](TapeBody::forms_epoch) together:
     /// when it moved since a prolog, running the prolog again may give a
     /// faster state (a function body's variant landed in the background).
     pub fn forms_epoch(&self) -> u64 {
-        self.bundles
-            .iter()
+        (self.bundles.iter().filter_map(Bundle::body))
             .fold(0, |e, b| e.wrapping_add(b.forms_epoch()))
     }
 
-    /// Run the tapes the bundles carry of their own as `backend` says (see
-    /// [`ExternBundle::with_backend`]). A program calls leaf bodies only
+    /// Run the tapes the bodies carry of their own as `backend` says (see
+    /// [`TapeBody::with_backend`]). A program calls leaf bodies only
     /// (a composite function is compiled into it as a template), so this
     /// reaches every body it runs.
-    pub fn with_backend(&mut self, backend: &crate::extern_fn::BodyBackend) {
+    pub fn with_backend(&mut self, backend: &BodyBackend) {
         for b in &mut self.bundles {
-            if let Some(nb) = b.with_backend(backend) {
-                *b = nb;
+            if let Some(nb) = b.body().and_then(|body| body.with_backend(backend)) {
+                *b = Bundle::Body(nb);
             }
         }
     }
