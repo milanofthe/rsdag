@@ -12,6 +12,7 @@ use crate::node::{
     SymbolId, UnaryOp,
 };
 use crate::role::{OutputRole, ParamRole};
+use crate::scratch::Pooled;
 use crate::semantics::{binary_f64, unary_f64};
 
 /// Owns the hash-consed symbolic DAG and the symbol table.
@@ -197,60 +198,6 @@ impl<T: Slot> Drop for NodeTable<T> {
             self.cur,
         );
         Pooled::give(store);
-    }
-}
-
-thread_local! {
-    static POOL: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn release_pool() {
-    POOL.with(|p| *p.borrow_mut() = Vec::new());
-}
-
-pub(crate) struct Pooled<T: Default + 'static>(std::mem::ManuallyDrop<T>);
-
-impl<T: Default + 'static> Pooled<T> {
-    pub(crate) fn take_uncleared() -> Self {
-        let found = POOL.with(|p| {
-            let mut p = p.borrow_mut();
-            let at = p.iter().rposition(|b| b.is::<T>())?;
-            p.swap_remove(at).downcast::<T>().ok()
-        });
-        Pooled(std::mem::ManuallyDrop::new(
-            found.map_or_else(T::default, |b| *b),
-        ))
-    }
-
-    pub(crate) fn into_inner(self) -> T {
-        let mut held = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `held` is never dropped, so its value is taken once.
-        unsafe { std::mem::ManuallyDrop::take(&mut held.0) }
-    }
-
-    pub(crate) fn give(t: T) {
-        drop(Pooled(std::mem::ManuallyDrop::new(t)));
-    }
-}
-
-impl<T: Default + 'static> std::ops::Deref for Pooled<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: Default + 'static> std::ops::DerefMut for Pooled<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
-
-impl<T: Default + 'static> Drop for Pooled<T> {
-    fn drop(&mut self) {
-        // SAFETY: `drop` runs once and `self.0` is not used after it.
-        let t = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
-        POOL.with(|p| p.borrow_mut().push(Box::new(t)));
     }
 }
 

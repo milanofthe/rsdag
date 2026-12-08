@@ -9,8 +9,9 @@ use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
 
 use crate::func::FuncId;
-use crate::graph::{Graph, Part, Placed, Pooled, Read, Scatter, NO_CONTEXT};
+use crate::graph::{Graph, Part, Placed, Read, Scatter, NO_CONTEXT};
 use crate::node::{ArgList, ExprId, Node, ScatterId, SymbolId};
+use crate::scratch::Pooled;
 
 pub(crate) trait Rule<K: Field> {
     /// What a node becomes: a node of a graph, a drawn node.

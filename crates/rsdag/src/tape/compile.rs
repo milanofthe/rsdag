@@ -271,17 +271,9 @@ struct Scratch {
     input: Vec<u32>,
 }
 
-std::thread_local! {
-    static SCRATCH: std::cell::Cell<Option<Scratch>> = const { std::cell::Cell::new(None) };
-}
-
-pub(crate) fn release_scratch() {
-    SCRATCH.with(|c| c.set(None));
-}
-
 impl Scratch {
     fn take(n_nodes: usize, n_symbols: usize) -> Scratch {
-        let mut t = SCRATCH.with(|c| c.take()).unwrap_or_default();
+        let mut t = crate::scratch::Pooled::<Scratch>::take_uncleared().into_inner();
         t.generation = t.generation.wrapping_add(1);
         let generation_wrapped = t.generation == 0;
         if generation_wrapped {
@@ -325,7 +317,7 @@ impl Scratch {
 impl Drop for Forest {
     fn drop(&mut self) {
         let t = std::mem::take(&mut self.tables);
-        SCRATCH.with(|c| c.set(Some(t)));
+        crate::scratch::Pooled::give(t);
     }
 }
 
