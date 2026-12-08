@@ -29,7 +29,9 @@
 //! specialized pass whose guards fail counts on the full form too).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rspool::Pending;
 use std::time::Duration;
 
 use rsprobe::Instant;
@@ -87,14 +89,13 @@ impl Default for Policy {
 }
 
 struct Jit {
-    compiled: OnceLock<Option<Native>>,
+    compiled: Pending<Option<Native>>,
     kicked: AtomicBool,
     evals: AtomicU32,
     slowest_interpreted_pass_ns: AtomicU64,
     pass_prior: Duration,
     compile_expected: Duration,
     kicked_at: OnceLock<Instant>,
-    landed: (Mutex<bool>, Condvar),
 }
 
 struct Spec {
@@ -179,14 +180,13 @@ impl Adaptive {
             compiler,
             spec,
             jit: Arc::new(Jit {
-                compiled: OnceLock::new(),
+                compiled: Pending::new(),
                 kicked: AtomicBool::new(false),
                 evals: AtomicU32::new(0),
                 slowest_interpreted_pass_ns: AtomicU64::new(0),
                 pass_prior,
                 compile_expected,
                 kicked_at: OnceLock::new(),
-                landed: (Mutex::new(false), Condvar::new()),
             }),
         }
     }
@@ -527,9 +527,7 @@ impl Adaptive {
         if !self.policy.wait || self.jit.compiled.get().is_some() || remaining >= pass {
             return;
         }
-        let (lock, cv) = &self.jit.landed;
-        let landed = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = cv.wait_timeout_while(landed, pass, |landed| !*landed);
+        let _ = self.jit.compiled.wait(pass);
     }
 
     fn maybe_kick(&self) {
@@ -554,9 +552,6 @@ impl Adaptive {
                 None => rsprobe::warn!("tape compile failed, staying interpreted"),
             }
             let _ = jit.compiled.set(compiled.map(Arc::from));
-            let (lock, cv) = &jit.landed;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cv.notify_all();
         }));
     }
 }
