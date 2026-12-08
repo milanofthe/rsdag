@@ -4,10 +4,11 @@
 
 #[path = "../../rsdag/tests/common/mod.rs"]
 mod common;
-use common::same;
+use common::allocs::after_a_warm_up;
+use common::{cells, pool, same};
 
 use rsdag::synth::{build, inputs, Spec, Vocabulary};
-use rsdag::{Graph, Program, Tape, F64};
+use rsdag::{parallel, Adaptive, Graph, Policy, Program, Tape, F64};
 use rsdag_jit::NativeTape;
 
 #[test]
@@ -56,4 +57,50 @@ fn both_backends_through_one_interface() {
             );
         }
     }
+}
+
+#[test]
+fn native_phases_and_the_adaptive_program_do_not_allocate_once_warm() {
+    let c = cells(64, 16);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let ins: Vec<f64> = (0..c.syms.len()).map(|k| 0.2 + 0.01 * k as f64).collect();
+    {
+        let native = NativeTape::compile(&tape).expect("native");
+        let mut work = vec![0.0; native.work_len()];
+        let mut out = vec![0.0; native.out_len()];
+        native.eval_into(&ins, &mut work, &mut out);
+        rspool::background::drain();
+        let mut phases = || {
+            let prolog = after_a_warm_up(5, || native.eval_prolog_into(&ins, &mut work));
+            let main = after_a_warm_up(5, || native.eval_main_into(&ins, &mut work, &mut out));
+            [prolog, main]
+        };
+        assert_eq!(phases(), [0; 2], "serial");
+        assert_eq!(
+            parallel::install_lent(pool(4), &mut phases),
+            [0; 2],
+            "on a pool"
+        );
+    }
+
+    let policy = Policy::default();
+    let settle = u64::from(policy.kick_after) + policy.choices.compile_after;
+    let program = Adaptive::new(tape, policy, Some(rsdag_jit::compiler()));
+    let (mut work, mut out) = (Vec::new(), Vec::new());
+    let mut episode = program.eval_prolog(&ins, &mut work);
+    for _ in 0..settle {
+        program.eval_main(&mut episode, &ins, &mut work, &mut out);
+    }
+    rspool::background::drain();
+    assert!(program.native().is_some(), "the native code landed");
+    assert_eq!(
+        after_a_warm_up(20, || program.eval_main(
+            &mut episode,
+            &ins,
+            &mut work,
+            &mut out
+        )),
+        0,
+        "the adaptive main phase on native code"
+    );
 }

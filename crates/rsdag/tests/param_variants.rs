@@ -222,3 +222,27 @@ fn a_decided_prolog_select_stays_in_the_state() {
         assert!(identical(&got, &want), "t = {t}: {got:?} vs {want:?}");
     }
 }
+
+/// The allocations of main phases of a binding on the program `backend`
+/// makes of the circuit's tape, once a prolog ran, `settle` ran what it
+/// sent to the background, and a second prolog took that up.
+pub fn main_phase_allocations(
+    backend: impl FnOnce(Tape) -> Box<dyn Program>,
+    settle: impl Fn(),
+) -> usize {
+    let n = 12;
+    let c = circuit(n);
+    let program = backend(Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure));
+    let ins = inputs(n, 0.5, 0b1010_0101);
+    let mut w = vec![0.0; program.work_len()];
+    let mut out = vec![0.0; program.out_len()];
+    program.eval_prolog_into(&ins, &mut w);
+    settle();
+    program.eval_prolog_into(&ins, &mut w);
+    common::allocs::after_a_warm_up(5, || program.eval_main_into(&ins, &mut w, &mut out))
+}
+
+#[test]
+fn the_main_phase_of_a_binding_does_not_allocate() {
+    assert_eq!(main_phase_allocations(|t| Box::new(t), || ()), 0);
+}

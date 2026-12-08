@@ -2,36 +2,10 @@
 //! thread between runs, as large as the largest graph they ran on.
 //! [`rsdag::scratch::release`] gives them back.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod common;
+use common::allocs::live_bytes;
 
 use rsdag::{Graph, SymbolId, Tape, F64};
-
-thread_local!(static LIVE: Cell<isize> = const { Cell::new(0) });
-
-fn moved(by: isize) {
-    let _ = LIVE.try_with(|c| c.set(c.get() + by));
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        moved(l.size() as isize);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        moved(-(l.size() as isize));
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        moved(new as isize - l.size() as isize);
-        unsafe { System.realloc(p, l, new) }
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
 
 #[test]
 fn a_thread_gives_back_the_tables_of_its_passes() {
@@ -53,9 +27,9 @@ fn a_thread_gives_back_the_tables_of_its_passes() {
         assert!(tape.n_ops() > TERMS);
         g.len()
     };
-    let kept = LIVE.with(Cell::get);
+    let kept = live_bytes();
     rsdag::scratch::release();
-    let released = kept - LIVE.with(Cell::get);
+    let released = kept - live_bytes();
     assert!(
         released >= (nodes * BYTES_OF_A_TABLE_PER_NODE) as isize,
         "a table of the passes holds two words per node of the graph: {released} bytes of {nodes} nodes"

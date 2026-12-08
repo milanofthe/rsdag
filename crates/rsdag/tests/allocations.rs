@@ -1,63 +1,19 @@
 //! A solver drives the evaluation paths from its inner loop, so they must not
-//! allocate once the caller's buffers exist. The count is the calling
-//! thread's: the idle workers of a thread pool tidy their queues on their own
-//! threads now and then, which a process-wide count would pick up.
+//! allocate once the caller's buffers exist.
 
-use rsdag::Program;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod common;
+use common::allocs::after_a_warm_up;
+use common::{cells, pool, symbol_of};
 
-use rsdag::{Graph, Node, OutputRole, ParamRole, Scope, Tape, F64};
-
-thread_local!(static ALLOCS: Cell<usize> = const { Cell::new(0) });
-
-fn count() {
-    let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-}
-
-fn counted() -> usize {
-    ALLOCS.with(Cell::get)
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        count();
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        count();
-        unsafe { System.realloc(p, l, new) }
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
-
-fn allocs_after_a_warm_up(runs: usize, mut f: impl FnMut()) -> usize {
-    f();
-    let before = counted();
-    for _ in 0..runs {
-        f();
-    }
-    counted() - before
-}
+use rsdag::parallel;
+use rsdag::synth::{build, inputs, Spec};
+use rsdag::{Adaptive, Graph, OutputRole, ParamRole, Policy, Program, Scope, Session, Tape, F64};
 
 #[test]
 fn the_evaluation_paths_do_not_allocate() {
     let mut g: Graph<F64> = Graph::new();
     let xs: Vec<_> = (0..4).map(|i| g.sym(&format!("x{i}"))).collect();
-    let syms: Vec<_> = xs
-        .iter()
-        .map(|&x| match g.node(x) {
-            Node::Symbol(s) => *s,
-            _ => unreachable!(),
-        })
-        .collect();
+    let syms: Vec<_> = xs.iter().map(|&x| symbol_of(&g, x)).collect();
     let roots: Vec<_> = (0..4)
         .map(|i| {
             let a = g.mul(xs[i], xs[(i + 1) % 4]);
@@ -71,7 +27,7 @@ fn the_evaluation_paths_do_not_allocate() {
     let mut work = vec![0.0; tape.work_len()];
     let mut out = vec![0.0; tape.out_len()];
     assert_eq!(
-        allocs_after_a_warm_up(50, || tape.eval_into(&inputs, &mut work, &mut out)),
+        after_a_warm_up(50, || tape.eval_into(&inputs, &mut work, &mut out)),
         0,
         "eval_into allocated"
     );
@@ -86,7 +42,7 @@ fn the_evaluation_paths_do_not_allocate() {
     let mut work = vec![0.0; tape.work_len()];
     let mut out = vec![0.0; tape.out_len()];
     assert_eq!(
-        allocs_after_a_warm_up(50, || tape.eval_into(&inputs, &mut work, &mut out)),
+        after_a_warm_up(50, || tape.eval_into(&inputs, &mut work, &mut out)),
         0,
         "a call of a body allocated"
     );
@@ -97,13 +53,7 @@ fn the_evaluation_paths_do_not_allocate() {
     for n in orders {
         let mut g: Graph<F64> = Graph::new();
         let xs: Vec<_> = (0..n).map(|i| g.sym(&format!("x{i}"))).collect();
-        let syms: Vec<_> = xs
-            .iter()
-            .map(|&x| match g.node(x) {
-                Node::Symbol(s) => *s,
-                _ => unreachable!(),
-            })
-            .collect();
+        let syms: Vec<_> = xs.iter().map(|&x| symbol_of(&g, x)).collect();
         let one = g.one();
         let a: Vec<_> = (0..n * n)
             .map(|k| {
@@ -120,9 +70,72 @@ fn the_evaluation_paths_do_not_allocate() {
         let mut work = vec![0.0; tape.work_len()];
         let mut out = vec![0.0; tape.out_len()];
         assert_eq!(
-            allocs_after_a_warm_up(5, || tape.eval_into(&vals, &mut work, &mut out)),
+            after_a_warm_up(5, || tape.eval_into(&vals, &mut work, &mut out)),
             0,
             "solve of {n} allocated"
         );
     }
+}
+
+#[test]
+fn the_phases_of_a_split_program_of_scatters_do_not_allocate_on_a_pool_or_without() {
+    let c = cells(64, 16);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    assert!(!tape.stages().is_empty(), "the sites form stages");
+    let n = c.syms.len();
+    let ins: Vec<f64> = (0..n).map(|k| 0.2 + 0.01 * k as f64).collect();
+    let many: Vec<f64> = (0..3).flat_map(|_| ins.iter().copied()).collect();
+    let mut work = vec![0.0; tape.work_len()];
+    let mut out = vec![0.0; tape.out_len()];
+    let mut outs = vec![0.0; 3 * tape.out_len()];
+    let mut phases = || {
+        let prolog = after_a_warm_up(5, || tape.eval_prolog_into(&ins, &mut work));
+        let main = after_a_warm_up(5, || tape.eval_main_into(&ins, &mut work, &mut out));
+        let whole = after_a_warm_up(5, || tape.eval_into(&ins, &mut work, &mut out));
+        let many = after_a_warm_up(5, || tape.eval_many_into(&many, n, &mut work, &mut outs));
+        [prolog, main, whole, many]
+    };
+    assert_eq!(phases(), [0; 4], "serial: prolog, main, whole, many");
+    assert_eq!(
+        parallel::install_lent(pool(4), &mut phases),
+        [0; 4],
+        "on a pool: prolog, main, whole, many"
+    );
+}
+
+#[test]
+fn an_adaptive_program_and_its_session_do_not_allocate_once_warm() {
+    let mut g: Graph<F64> = Graph::new();
+    let mut spec = Spec::new(3)
+        .steps(400)
+        .params(6)
+        .outputs(3)
+        .width(10)
+        .selects(2);
+    let (roots, syms) = build(&mut g, &mut spec);
+    let pure: Vec<bool> = (0..syms.len()).map(|k| k % 2 == 0).collect();
+    let ins = inputs(&mut spec.rng(), syms.len());
+    let policy = Policy::default();
+    let settle =
+        u64::from(policy.kick_after) + policy.choices.flip_cooldown + policy.choices.compile_after;
+    let program = Adaptive::new(Tape::compile_split(&g, &roots, &syms, &pure), policy, None);
+    let (mut work, mut out) = (Vec::new(), Vec::new());
+    let mut episode = program.eval_prolog(&ins, &mut work);
+    let warm = |f: &mut dyn FnMut()| {
+        for _ in 0..settle {
+            f();
+        }
+        after_a_warm_up(20, f)
+    };
+    assert_eq!(
+        warm(&mut || program.eval_main(&mut episode, &ins, &mut work, &mut out)),
+        0,
+        "the main phase allocated"
+    );
+    let mut session = Session::new(&program, ins.clone());
+    assert_eq!(
+        warm(&mut || session.eval(&program, &mut out)),
+        0,
+        "the session allocated"
+    );
 }
