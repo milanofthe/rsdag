@@ -49,9 +49,11 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::extern_fn::{BackendCache, BodyBackend, BodyCompiler, ExternBundle, Instances};
+use crate::extern_fn::{ExternBundle, Instances};
 use crate::func::InterpretedBody;
-use crate::tape::{Guards, ParamSelects, Program as _, Tape};
+use crate::tape::{
+    BackendCache, BodyBackend, BodyCompiler, Guards, ParamSelects, Program as _, Tape, TapeBody,
+};
 
 use crate::constants::{PERCENT, TRACED};
 
@@ -770,16 +772,19 @@ impl ExternBundle for VariantBody {
             });
         });
     }
-    fn body(&self) -> Option<&Tape> {
-        self.full.body()
-    }
     fn main_reads(&self) -> Option<Vec<u32>> {
         Some(self.reads.to_vec())
     }
-    fn backend_cache(&self) -> Option<&BackendCache> {
-        Some(&self.backends)
+}
+
+impl TapeBody for VariantBody {
+    fn body(&self) -> &Tape {
+        &self.full.tape
     }
-    fn with_backend(&self, backend: &BodyBackend) -> Option<Arc<dyn ExternBundle>> {
+    fn backend_cache(&self) -> &BackendCache {
+        &self.backends
+    }
+    fn with_backend(&self, backend: &BodyBackend) -> Option<Arc<dyn TapeBody>> {
         let policy = backend.variants.unwrap_or(self.policy);
         let v = VariantBody::over(self.shared.clone(), backend.clone(), policy);
         Some(Arc::new(v))

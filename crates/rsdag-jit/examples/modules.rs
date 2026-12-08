@@ -113,7 +113,7 @@ fn on_pool<R: Send>(pool: &Option<rsdag::parallel::Lent>, f: impl FnOnce() -> R 
 fn print_stats(tape: &Tape) {
     use rsdag::tape::Op;
     for (b, bundle) in tape.bundles().iter().enumerate() {
-        let Some(body) = bundle.body() else {
+        let Some(body) = bundle.body().map(rsdag::TapeBody::body) else {
             continue;
         };
         let instances: u32 = (tape.ops().iter())

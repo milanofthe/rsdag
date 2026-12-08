@@ -3,9 +3,9 @@
 //! An extern function (see [`Graph::define_extern_func`](crate::graph::Graph::define_extern_func))
 //! has no expressions for its outputs: each output is a slot of an
 //! [`ExternBundle`], and a [`Node::Call`](crate::node::Node::Call) to it is
-//! evaluated by calling the bundle. Both evaluation paths (the arena sweep
-//! and the compiled [`Tape`](crate::tape::Tape)) do that, so a device
-//! template body or an externally compiled model plugs in here.
+//! evaluated by calling the bundle. The compiled [`Tape`](crate::tape::Tape)
+//! does that, so a device template body or an externally compiled model
+//! plugs in here.
 //!
 //! The trait is object-safe and shared as `Arc<dyn ExternBundle>`, so a
 //! compiled body survives `Graph` mutation and crosses thread boundaries with
@@ -21,70 +21,6 @@ pub fn spread_pure(mask: &[bool], pure: &[f64], args: &mut [f64]) {
     for (a, &v) in slots.zip(pure) {
         *a = v;
     }
-}
-
-/// The forms a backend compiled of a bundle, kept with the bundle so every
-/// program that calls it shares them (a native body is emitted once, not
-/// once per calling program). Keyed by the backend's options.
-#[derive(Default)]
-pub struct BackendCache(std::sync::Mutex<Vec<(u64, std::sync::Arc<dyn ExternBundle>)>>);
-
-impl BackendCache {
-    /// The form compiled under `key`, if any.
-    pub fn get(&self, key: u64) -> Option<std::sync::Arc<dyn ExternBundle>> {
-        let v = self.0.lock().unwrap();
-        v.iter().find(|(k, _)| *k == key).map(|(_, b)| b.clone())
-    }
-
-    // https://github.com/milanofthe/rsdag/issues/242
-    /// The form compiled under `key`, compiled by `make` on its first use.
-    pub fn get_or_try_insert<E>(
-        &self,
-        key: u64,
-        make: impl FnOnce() -> Result<std::sync::Arc<dyn ExternBundle>, E>,
-    ) -> Result<std::sync::Arc<dyn ExternBundle>, E> {
-        if let Some(b) = self.get(key) {
-            return Ok(b);
-        }
-        let made_before_locking = make()?;
-        let mut v = self.0.lock().unwrap();
-        if let Some((_, first)) = v.iter().find(|(k, _)| *k == key) {
-            return Ok(first.clone());
-        }
-        v.push((key, made_before_locking.clone()));
-        Ok(made_before_locking)
-    }
-}
-
-/// What a backend makes of a tape: a bundle evaluating it, given the
-/// tape's pure-argument flags and its number of outputs; `None` where it
-/// cannot.
-pub type BodyCompiler = dyn Fn(&crate::tape::Tape, &[bool], usize) -> Option<std::sync::Arc<dyn ExternBundle>>
-    + Send
-    + Sync;
-
-/// Where work runs that its caller does not wait for: a function taking a
-/// job, which it runs later.
-pub type Submit = std::sync::Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
-
-/// How a program runs the tapes its bundles carry of their own (see
-/// [`ExternBundle::with_backend`]): what compiles them, where work runs
-/// that nothing waits for, and how bodies specialize per binding.
-#[derive(Clone, Default)]
-pub struct BodyBackend {
-    /// What a tape becomes; `None` interprets it.
-    pub compile: Option<std::sync::Arc<BodyCompiler>>,
-    /// Identifies what `compile` makes (its options), so the form it made
-    /// of a tape is kept with the tape's bundle and shared by every program
-    /// (see [`BackendCache`]).
-    pub key: u64,
-    /// Where compiles and other work go that an evaluation need not wait
-    /// for; `None` does it in the evaluation that asks, so what runs is a
-    /// function of the calls made alone.
-    pub submit: Option<Submit>,
-    /// How bodies specialize per binding; `None` keeps what the bundle has
-    /// (a backend compiling a program its owner configured).
-    pub variants: Option<crate::variant::VariantPolicy>,
 }
 
 /// Instances of a bundle a batch runs, in group-major arrays: instance `g`
@@ -286,38 +222,8 @@ pub trait ExternBundle: Send + Sync {
     }
     /// The arguments [`main_into`](Self::main_into) reads, ascending, when
     /// it reads only some: the others need not be passed per evaluation
-    /// once the prolog ran. `None` for all. The default is what the
-    /// [`body`](Self::body)'s main phase reads ([`crate::Tape::main_reads`]).
+    /// once the prolog ran. `None` for all.
     fn main_reads(&self) -> Option<Vec<u32>> {
-        self.body().map(|t| t.main_reads())
-    }
-    /// The tape this bundle evaluates, when its body is one: a native
-    /// backend compiles it and substitutes its own bundle, so a function
-    /// body is emitted once and called per instance instead of being
-    /// unrolled into every call site. `None` for an opaque body.
-    fn body(&self) -> Option<&crate::tape::Tape> {
         None
-    }
-    /// Where a backend keeps what it compiled of this bundle's
-    /// [`body`](Self::body); `None` compiles it per program.
-    fn backend_cache(&self) -> Option<&BackendCache> {
-        None
-    }
-    /// For a bundle that runs tapes of its own besides its
-    /// [`body`](Self::body) (a body's per-binding variants, see
-    /// [`crate::variant`]): the same bundle with each of them run as
-    /// `backend` says. A program's owner and a backend that compiles tapes
-    /// ask this before anything else of the bundle; `None` for a bundle
-    /// without such tapes.
-    fn with_backend(&self, _backend: &BodyBackend) -> Option<std::sync::Arc<dyn ExternBundle>> {
-        None
-    }
-    /// A count that moves whenever background work lands that a prolog
-    /// would now run on (a body's variant found, built or compiled, see
-    /// [`crate::variant`]): states laid out before it moved stay correct,
-    /// a prolog run again may lay out faster ones. `0` for a bundle without
-    /// such work.
-    fn forms_epoch(&self) -> u64 {
-        0
     }
 }

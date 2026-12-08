@@ -142,7 +142,7 @@ fn programs_over_one_graph_share_a_body() {
     let b = Tape::compile(&g, &[c2], &[ys]);
     assert_eq!(a.bundles().len(), 1);
     assert!(
-        std::sync::Arc::ptr_eq(&a.bundles()[0], &b.bundles()[0]),
+        a.bundles()[0].same(&b.bundles()[0]),
         "one body for both tapes"
     );
 }

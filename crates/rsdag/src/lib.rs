@@ -34,9 +34,7 @@ pub use choices::ChoicePolicy;
 pub use coo::{transpose_rows, Coo};
 pub use display::to_string;
 pub use eval::eval;
-pub use extern_fn::{
-    BackendCache, BodyBackend, BodyCompiler, ExternBundle, Instances, Rows, Submit,
-};
+pub use extern_fn::{ExternBundle, Instances, Rows};
 pub use field::{Field, F64};
 pub use func::{FuncId, Function, Output, OutputId};
 pub use graph::{Arg, Bound, Graph, Placement, NO_ENTRY};
@@ -52,7 +50,8 @@ pub use num_rational::BigRational;
 pub use role::{Crossing, OutputRole, ParamRole, Signature};
 pub use scope::Scope;
 pub use tape::{
-    Guards, Lowered, NoTrace, ParamSelects, Program, Region, SpecializedTape, Tape, TraceSink,
+    BackendCache, BodyBackend, BodyCompiler, Bundle, Guards, Lowered, NoTrace, ParamSelects,
+    Program, Region, SpecializedTape, Submit, Tape, TapeBody, TraceSink,
 };
 
 pub use transform::{pin, substitute, substitute_with};
