@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod allocs;
 pub mod constants;
 
 use std::collections::HashMap;

@@ -2,7 +2,8 @@
 //! allocates on its first round only. One stack per thread of values of
 //! any type: a call takes the newest of its type (or a new one) and puts it
 //! back, so a body that calls a body, or runs a stage of its own, takes one
-//! of its own.
+//! of its own. Taking keeps the order of the others, so each nesting depth
+//! takes the buffer it grew on the first round.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -23,7 +24,7 @@ impl<T: Default + 'static> Pooled<T> {
         let found = FREE.with(|s| {
             let mut s = s.borrow_mut();
             let at = s.iter().rposition(|b| b.is::<T>())?;
-            s.swap_remove(at).downcast::<T>().ok()
+            s.remove(at).downcast::<T>().ok()
         });
         Pooled(std::mem::ManuallyDrop::new(found.unwrap_or_default()))
     }

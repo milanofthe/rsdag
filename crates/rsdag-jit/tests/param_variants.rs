@@ -11,7 +11,7 @@ mod variants;
 use rsdag::{Adaptive, Policy, Tape};
 use rsdag_jit::{NativeTape, Options};
 use variants::common::identical;
-use variants::{circuit, inputs, variant_of};
+use variants::{circuit, inputs, main_phase_allocations, variant_of};
 
 #[test]
 fn variants_run_natively() {
@@ -132,4 +132,11 @@ fn a_prolog_of_one_backend_serves_the_main_phase_of_the_other() {
         tape.eval_main_into(&ins, &mut iw2, &mut o);
         assert!(identical(&o, &want), "native prolog, interpreter main");
     }
+}
+
+#[test]
+fn the_native_main_phase_of_a_binding_does_not_allocate() {
+    let native =
+        |t: Tape| -> Box<dyn Program> { Box::new(NativeTape::compile(&t).expect("native")) };
+    assert_eq!(main_phase_allocations(native, rspool::background::drain), 0);
 }
