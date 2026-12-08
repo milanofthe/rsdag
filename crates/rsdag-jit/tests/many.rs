@@ -6,9 +6,9 @@
 mod common;
 use common::{pool, same};
 
-use rsdag::synth::{cases, Spec, Vocabulary};
 use rsdag::Program;
 use rsdag_jit::NativeTape;
+use rsdag_synth::{cases, Spec, Vocabulary};
 
 #[test]
 fn eval_many_is_eval_per_instance() {

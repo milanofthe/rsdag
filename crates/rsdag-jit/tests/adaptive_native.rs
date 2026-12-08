@@ -6,10 +6,10 @@
 mod common;
 use common::same;
 
-use rsdag::synth::{build, inputs, Rng, Spec, Vocabulary};
 use rsdag::Program;
 use rsdag::{Adaptive, OutputRole, ParamRole, Policy, Scope};
 use rsdag::{Graph, Tape, F64};
+use rsdag_synth::{build, inputs, Rng, Spec, Vocabulary};
 
 fn program(seed: u64) -> (Tape, Vec<f64>, Vec<bool>) {
     let mut g: Graph<F64> = Graph::new();

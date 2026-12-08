@@ -2,12 +2,12 @@
 //! about its values: does hierarchy survive, what does an incremental change
 //! cost, and does the interface order matter.
 
-use rsdag::synth::{build, Spec};
 use rsdag::Program;
 use rsdag::{
     substitute, ExprId, FuncId, Graph, Node, Output, OutputRole, ParamRole, Scope, SymbolId, Tape,
     F64,
 };
+use rsdag_synth::{build, Spec};
 
 fn expr_of(g: &Graph<F64>, f: FuncId, out: usize) -> ExprId {
     match g.func(f).outputs()[out] {

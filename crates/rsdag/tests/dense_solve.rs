@@ -8,8 +8,8 @@ use common::symbol_of;
 use rsdag::Program;
 use std::collections::HashMap;
 
-use rsdag::synth::Spec;
 use rsdag::{ExprId, Graph, SymbolId, Tape, F64};
+use rsdag_synth::Spec;
 
 fn diagonally_dominant_system(
     g: &mut Graph<F64>,

@@ -1,6 +1,6 @@
-use rsdag::synth::{build, cases, inputs, Spec, Vocabulary};
 use rsdag::*;
 use rsdag::{Tape, F64};
+use rsdag_synth::{build, cases, inputs, Spec, Vocabulary};
 
 #[test]
 fn a_seed_reproduces_the_same_program_and_values() {

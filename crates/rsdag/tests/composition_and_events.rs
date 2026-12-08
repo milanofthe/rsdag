@@ -10,10 +10,10 @@
 use rsdag::Program;
 use rustc_hash::FxHashMap as HashMap;
 
-use rsdag::synth::{build, inputs, Spec};
 use rsdag::{
     differentiate, substitute, ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64,
 };
+use rsdag_synth::{build, inputs, Spec};
 
 fn first_order_lag(name: &str) -> (Graph<F64>, rsdag::Module<F64>) {
     let mut g: Graph<F64> = Graph::new();

@@ -3,7 +3,7 @@
 //! it froze, and a symbolic derivative
 //! like a finite difference.
 //!
-//! The programs come from `rsdag::synth`, so every backend's parity suite
+//! The programs come from `rsdag_synth`, so every backend's parity suite
 //! draws from the same population and a new op is covered here the moment it
 //! is drawable there.
 
@@ -18,9 +18,9 @@ use std::collections::HashMap;
 
 use rsdag::dot::reachable;
 use rsdag::node::Node;
-use rsdag::synth::{build_over, Rng, Spec, Vocabulary};
 use rsdag::BigRational;
 use rsdag::{differentiate, eval, ExprId, Graph, ReduceOp, SymbolId, Tape};
+use rsdag_synth::{build_over, Rng, Spec, Vocabulary};
 
 fn sym_id(ctx: &Graph<BigRational>, e: ExprId) -> SymbolId {
     match *ctx.node(e) {

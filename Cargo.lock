@@ -226,6 +226,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "rsdag",
+ "rsdag-synth",
  "rspool",
  "rsprobe",
  "rustc-hash",
@@ -239,6 +240,7 @@ version = "5.0.0"
 dependencies = [
  "libc",
  "rsdag",
+ "rsdag-synth",
  "rspool",
  "rsprobe",
  "rustc-hash",
@@ -252,6 +254,13 @@ dependencies = [
  "pyo3",
  "rsdag",
  "rsdag-jit",
+]
+
+[[package]]
+name = "rsdag-synth"
+version = "5.0.0"
+dependencies = [
+ "rsdag",
 ]
 
 [[package]]

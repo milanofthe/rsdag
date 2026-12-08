@@ -10,7 +10,8 @@
 //! that the benchmark measures the same population the parity suite checks.
 //!
 //! ```
-//! use rsdag::{synth::{Spec, build, inputs}, Graph, Program, Tape, F64};
+//! use rsdag::{Graph, Program, Tape, F64};
+//! use rsdag_synth::{Spec, build, inputs};
 //! let mut g: Graph<F64> = Graph::new();
 //! let mut spec = Spec::new(7);          // seed
 //! spec.steps = 200;
@@ -20,9 +21,9 @@
 //! tape.eval(&inputs(&mut spec.rng(), syms.len()), &mut w, &mut out);
 //! ```
 
-use crate::field::Field;
-use crate::graph::Graph;
-use crate::node::{BinOp, CmpOp, ExprId, ReduceOp, SymbolId, UnaryOp};
+use rsdag::field::Field;
+use rsdag::graph::Graph;
+use rsdag::node::{BinOp, CmpOp, ExprId, ReduceOp, SymbolId, UnaryOp};
 
 /// Deterministic xorshift64*, so a seed reproduces a program exactly on
 /// every platform (a test that fails names a seed, and the seed is the
@@ -222,13 +223,13 @@ fn forms(vocab: Vocabulary, smooth: bool) -> Vec<Form> {
         ),
         Vocabulary::Full => {
             forms.extend(
-                crate::node::UNARY_OPS
+                rsdag::node::UNARY_OPS
                     .iter()
                     .filter(|s| keep(s.op))
                     .map(|s| Form::Unary(s.op)),
             );
             forms.extend(
-                crate::node::BINARY_OPS
+                rsdag::node::BINARY_OPS
                     .iter()
                     .filter(|s| !smooth || s.smooth)
                     .map(|s| Form::Binary(s.op)),
@@ -426,12 +427,12 @@ fn binary_form<K: Field>(g: &mut Graph<K>, op: BinOp, a: ExprId, b: ExprId) -> E
 pub struct Case {
     pub seed: u64,
     pub spec: Spec,
-    pub graph: Graph<crate::F64>,
+    pub graph: Graph<rsdag::F64>,
     pub roots: Vec<ExprId>,
     pub syms: Vec<SymbolId>,
     /// Input rows to evaluate over.
     pub rows: Vec<Vec<f64>>,
-    pub tape: crate::Tape,
+    pub tape: rsdag::Tape,
 }
 
 impl Case {
@@ -442,7 +443,7 @@ impl Case {
             .map(|row| {
                 let env: std::collections::HashMap<SymbolId, f64> =
                     self.syms.iter().copied().zip(row.iter().copied()).collect();
-                crate::eval(&self.graph, &self.roots, &env)
+                rsdag::eval(&self.graph, &self.roots, &env)
             })
             .collect()
     }
@@ -494,9 +495,9 @@ pub fn cases(
 ) -> impl Iterator<Item = Case> {
     seeds.map(move |seed| {
         let mut spec = spec_for(seed);
-        let mut graph: Graph<crate::F64> = Graph::new();
+        let mut graph: Graph<rsdag::F64> = Graph::new();
         let (roots, syms) = build(&mut graph, &mut spec);
-        let tape = crate::Tape::compile(&graph, &roots, &syms);
+        let tape = rsdag::Tape::compile(&graph, &roots, &syms);
         let mut rng = spec.rng();
         let rows = (0..4).map(|_| inputs(&mut rng, syms.len())).collect();
         Case {

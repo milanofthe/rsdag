@@ -6,8 +6,8 @@ use common::allocs::after_a_warm_up;
 use common::{cells, pool, symbol_of};
 
 use rsdag::parallel;
-use rsdag::synth::{build, inputs, Spec};
 use rsdag::{Adaptive, Graph, OutputRole, ParamRole, Policy, Program, Scope, Session, Tape, F64};
+use rsdag_synth::{build, inputs, Spec};
 
 #[test]
 fn the_evaluation_paths_do_not_allocate() {

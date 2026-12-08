@@ -13,10 +13,10 @@ use rsdag::semantics::{
     dot_slice, gemm, gemv, reduce_slice, solve, solve_batch_into, solve_many, solve_many_into,
     solve_scratch_len,
 };
-use rsdag::synth::Spec;
 use rsdag::ReduceOp;
+use rsdag_synth::Spec;
 
-fn values(rng: &mut rsdag::synth::Rng, len: usize) -> Vec<f64> {
+fn values(rng: &mut rsdag_synth::Rng, len: usize) -> Vec<f64> {
     (0..len)
         .map(|_| {
             let v = rng.val() - 0.5;

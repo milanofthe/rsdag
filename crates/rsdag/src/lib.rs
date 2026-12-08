@@ -24,8 +24,6 @@ pub mod scope;
 pub mod scratch;
 pub mod semantics;
 mod simd;
-#[cfg(any(test, feature = "synth"))]
-pub mod synth;
 pub mod tape;
 pub(crate) mod transform;
 pub mod variant;

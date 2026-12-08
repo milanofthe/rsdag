@@ -5,12 +5,12 @@
 //! boundaries constantly, so the write-back to the work array is exercised
 //! hard rather than incidentally.
 
-use rsdag::synth::{cases, Spec, Vocabulary};
 use rsdag::Program;
 use rsdag::{Graph, OutputRole, ParamRole, Scope, Tape};
 use rsdag_jit::{NativeTape, Options};
+use rsdag_synth::{cases, Spec, Vocabulary};
 
-fn corpus(seeds: std::ops::Range<u64>) -> impl Iterator<Item = rsdag::synth::Case> {
+fn corpus(seeds: std::ops::Range<u64>) -> impl Iterator<Item = rsdag_synth::Case> {
     cases(seeds, |seed| {
         let spec = Spec::new(seed)
             .steps(6 + (seed as usize % 30))

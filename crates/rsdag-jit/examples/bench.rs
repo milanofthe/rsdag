@@ -1,14 +1,14 @@
 //! Interpreter against native code on a few programs: nanoseconds per op,
 //! and the compile time per op that the native backend costs.
 //!
-//!     cargo run --release -p rsdag-jit --example bench --features rsdag/synth
+//!     cargo run --release -p rsdag-jit --example bench
 
 use rsdag::Program;
 mod common;
 use common::per_call;
-use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::{ExprId, Graph, SymbolId, Tape, F64};
 use rsdag_jit::NativeTape;
+use rsdag_synth::{build, inputs, Spec, Vocabulary};
 use std::time::Instant;
 
 fn lorenz(g: &mut Graph<F64>) -> (Vec<ExprId>, Vec<SymbolId>) {
