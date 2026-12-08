@@ -28,7 +28,7 @@ fn both_backends_through_one_interface() {
             .smooth();
         let (roots, syms) = build(&mut g, &mut spec);
         let pure: Vec<bool> = (0..syms.len()).map(|k| k % 3 == 0).collect();
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
         let native = NativeTape::compile(&tape).expect("native");
         let backends: [&dyn Program; 2] = [&tape, &native];
         let ins = inputs(&mut spec.rng(), syms.len());
@@ -62,7 +62,7 @@ fn both_backends_through_one_interface() {
 #[test]
 fn native_phases_and_the_adaptive_program_do_not_allocate_once_warm() {
     let c = cells(64, 16);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     let ins: Vec<f64> = (0..c.syms.len()).map(|k| 0.2 + 0.01 * k as f64).collect();
     let batched = Options {
         batch: Batch::Always,

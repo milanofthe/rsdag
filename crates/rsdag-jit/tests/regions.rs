@@ -70,7 +70,7 @@ fn inputs(shift: f64) -> Vec<f64> {
 #[test]
 fn the_pieces_of_a_region_share_no_slot_one_of_them_writes() {
     let (g, roots, syms) = assembly();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert!(!tape.regions().is_empty(), "the assembly is a region");
     for r in tape.regions() {
         assert!(r.starts.len() >= 2);
@@ -121,7 +121,7 @@ fn the_pieces_of_a_region_share_no_slot_one_of_them_writes() {
 #[test]
 fn a_region_on_a_pool_is_the_serial_one() {
     let (g, roots, syms) = assembly();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let native = NativeTape::compile(&tape).expect("native code");
     for shift in [0.0, 0.37, -1.2] {
         let x = inputs(shift);

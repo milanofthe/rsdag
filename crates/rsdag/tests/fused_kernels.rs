@@ -36,7 +36,7 @@ fn a_gemv_folds_the_subtractions_of_its_rows() {
             g.sub(es[m * n + n + i], d)
         })
         .collect();
-    let tape = Tape::compile(&g, &roots, &ss);
+    let tape = Tape::compile(&g, &roots, &ss, &rsdag::Cache::new());
     let d = tape.dump();
     assert!(d.contains(" acc "), "{d}");
     assert!(!d.contains("Sub("), "{d}");
@@ -73,7 +73,7 @@ fn a_negated_gemv_keeps_the_sign_of_zero() {
             g.neg(d)
         })
         .collect();
-    let tape = Tape::compile(&g, &roots, &ss);
+    let tape = Tape::compile(&g, &roots, &ss, &rsdag::Cache::new());
     let d = tape.dump();
     assert!(d.contains("neg"), "{d}");
     assert!(!d.contains("Neg("), "{d}");
@@ -111,7 +111,7 @@ fn a_complex_product_kernel_folds_its_own_outputs() {
         roots.push(g.sub(rr, ii));
         roots.push(g.add(ri, ir));
     }
-    let tape = Tape::compile(&g, &roots, &ss);
+    let tape = Tape::compile(&g, &roots, &ss, &rsdag::Cache::new());
     let d = tape.dump();
     assert!(d.contains("-#") && d.contains("+#"), "{d}");
     assert!(!d.contains("Sub(") && !d.contains("Add("), "{d}");

@@ -35,7 +35,7 @@ fn a_state_space_block_is_two_kernels_over_inputs_in_place() {
     let (n, m) = (16, 3);
     let mut g: Graph<F64> = Graph::new();
     let (roots, syms) = statespace(&mut g, n, m);
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert_eq!(gemvs_in(&tape), 2, "{}", tape.dump());
     assert!(
         tape.n_ops() <= 2 + 2 * n + n,
@@ -66,12 +66,12 @@ fn computed_entries_are_gathered_and_short_inputs_read_as_nan() {
     let roots: Vec<ExprId> = (0..n)
         .map(|i| g.dot(a[i * n..(i + 1) * n].to_vec(), x_reversed_not_a_run.clone()))
         .collect();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert_eq!(gemvs_in(&tape), 1, "{}", tape.dump());
     let inputs: Vec<f64> = (0..n).map(|k| 0.1 + 0.07 * k as f64).collect();
     assert_matches_eval(&g, &roots, &syms, &tape, &inputs);
     let (roots2, syms2) = statespace(&mut g, 8, 1);
-    let tape2 = Tape::compile(&g, &roots2, &syms2);
+    let tape2 = Tape::compile(&g, &roots2, &syms2, &rsdag::Cache::new());
     let short: Vec<f64> = vec![0.5; 20];
     assert!(short.len() < syms2.len());
     let (mut w, mut o) = (Vec::new(), Vec::new());
@@ -93,7 +93,7 @@ fn a_kernel_survives_specialization() {
             g.select(c, r, nr)
         })
         .collect();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let inputs: Vec<f64> = (0..syms.len())
         .map(|k| 0.02 * (k % 11) as f64 - 0.09)
         .collect();

@@ -60,6 +60,7 @@ fn bundle_scatters_and_runs_once() {
         &ctx,
         &[o_sum, o_prod, o_diff, root_reading_every_output],
         &[xs, ys],
+        &rsdag::Cache::new(),
     );
     let mut work = Vec::new();
     let mut out = Vec::new();

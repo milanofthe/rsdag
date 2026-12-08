@@ -14,8 +14,8 @@ fn a_reused_buffer_gives_the_fresh_result() {
     let mut g: Graph<F64> = Graph::new();
     let (big, syms) = sine_series(&mut g, 300);
     let (small, _) = sine_series(&mut g, 7);
-    let big_tape = Tape::compile_split(&g, &[big], &syms, &[true, false]);
-    let small_tape = Tape::compile_split(&g, &[small], &syms, &[true, false]);
+    let big_tape = Tape::compile_split(&g, &[big], &syms, &[true, false], &rsdag::Cache::new());
+    let small_tape = Tape::compile_split(&g, &[small], &syms, &[true, false], &rsdag::Cache::new());
     let big_native = NativeTape::compile(&big_tape).expect("compile");
     let small_native = NativeTape::compile(&small_tape).expect("compile");
     let inputs: [f64; 2] = [0.3, 0.7];

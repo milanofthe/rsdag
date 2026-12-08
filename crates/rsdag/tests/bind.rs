@@ -167,9 +167,9 @@ fn a_bound_call_compiles_and_inlines_as_the_full_one() {
         let mut out = Vec::new();
         for split in [false, true] {
             let tape = if split {
-                Tape::compile_split(&b.g, &roots, &syms, &pure)
+                Tape::compile_split(&b.g, &roots, &syms, &pure, &rsdag::Cache::new())
             } else {
-                Tape::compile(&b.g, &roots, &syms)
+                Tape::compile(&b.g, &roots, &syms, &rsdag::Cache::new())
             };
             let (mut w, mut o) = (Vec::new(), Vec::new());
             tape.eval_prolog(&x, &mut w);
@@ -192,7 +192,7 @@ fn a_main_phase_gathers_what_it_reads() {
     let b = ring_over_two_alternating_cards(9, true);
     let syms: Vec<SymbolId> = b.states.iter().chain(&b.params).copied().collect();
     let pure: Vec<bool> = (0..syms.len()).map(|k| k >= b.states.len()).collect();
-    let tape = Tape::compile_split(&b.g, &b.roots, &syms, &pure);
+    let tape = Tape::compile_split(&b.g, &b.roots, &syms, &pure, &rsdag::Cache::new());
     let calls: Vec<(u32, u32)> = tape
         .ops()
         .iter()

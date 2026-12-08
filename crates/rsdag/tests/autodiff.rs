@@ -297,8 +297,8 @@ fn sparse_jacobian_modes_agree_with_forward_derivatives() {
         }
         let ins = inputs(&mut spec.rng(), syms.len());
         let (mut w, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
-        Tape::compile(&g, &fast, &syms).eval(&ins, &mut w, &mut a);
-        Tape::compile(&g, &slow, &syms).eval(&ins, &mut w, &mut b);
+        Tape::compile(&g, &fast, &syms, &rsdag::Cache::new()).eval(&ins, &mut w, &mut a);
+        Tape::compile(&g, &slow, &syms, &rsdag::Cache::new()).eval(&ins, &mut w, &mut b);
         for (k, (x, y)) in a.iter().zip(&b).enumerate() {
             let tol = 1e-12 * (1.0 + x.abs().max(y.abs()));
             let same = (x.is_nan() && y.is_nan()) || x == y || (x - y).abs() <= tol;
@@ -595,8 +595,8 @@ fn a_jacobian_through_wide_calls_makes_only_its_entries() {
         .map(|k| 0.1 + 0.37 * ((k * 7) % 11) as f64 / 11.0)
         .collect();
     let (mut work, mut va, mut vb) = (Vec::new(), Vec::new(), Vec::new());
-    Tape::compile(&g, &a, &wrt).eval(&ins, &mut work, &mut va);
-    Tape::compile(&g, &b, &wrt).eval(&ins, &mut work, &mut vb);
+    Tape::compile(&g, &a, &wrt, &rsdag::Cache::new()).eval(&ins, &mut work, &mut va);
+    Tape::compile(&g, &b, &wrt, &rsdag::Cache::new()).eval(&ins, &mut work, &mut vb);
     for (k, (p, q)) in va.iter().zip(&vb).enumerate() {
         assert!(
             (p - q).abs() <= REORDERED * (1.0 + q.abs()),
@@ -768,8 +768,8 @@ fn a_jacobian_through_calls_by_some_operands_is_the_inlined_ones() {
         let a: Vec<ExprId> = jac.iter().flatten().map(|&(_, e)| e).collect();
         let b: Vec<ExprId> = flat_jac.iter().flatten().map(|&(_, e)| e).collect();
         let (mut work, mut va, mut vb) = (Vec::new(), Vec::new(), Vec::new());
-        Tape::compile(&g, &a, &all).eval(&ins, &mut work, &mut va);
-        Tape::compile(&g, &b, &all).eval(&ins, &mut work, &mut vb);
+        Tape::compile(&g, &a, &all, &rsdag::Cache::new()).eval(&ins, &mut work, &mut va);
+        Tape::compile(&g, &b, &all, &rsdag::Cache::new()).eval(&ins, &mut work, &mut vb);
         for (k, (p, q)) in va.iter().zip(&vb).enumerate() {
             assert!(
                 (p - q).abs() <= REORDERED * (1.0 + q.abs()),

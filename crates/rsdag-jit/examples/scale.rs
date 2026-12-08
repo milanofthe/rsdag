@@ -246,8 +246,8 @@ fn run(gates: usize, card: usize, once: bool, bind: bool, inline_first: bool) {
         .collect();
     let pure: Vec<bool> = (0..syms.len()).map(|k| k >= states.len()).collect();
     let t = Instant::now();
-    let tape_f = Tape::compile_split(&g, res, &syms, &pure);
-    let tape_j = Tape::compile_split(&g, jac, &syms, &pure);
+    let tape_f = Tape::compile_split(&g, res, &syms, &pure, &rsdag::Cache::new());
+    let tape_j = Tape::compile_split(&g, jac, &syms, &pure, &rsdag::Cache::new());
     let tapes = ms(t);
     let t = Instant::now();
     let nat_f = NativeTape::compile(&tape_f).expect("native code");

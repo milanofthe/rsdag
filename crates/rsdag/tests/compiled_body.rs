@@ -9,6 +9,7 @@ use rsdag::{ExprId, Graph, Node, OutputRole, ParamRole, Scope, Tape, F64};
 
 #[test]
 fn an_interpreted_body_computes_only_the_outputs_called() {
+    let cache = rsdag::Cache::new();
     let mut g: Graph<F64> = Graph::new();
     let x = g.sym("x");
     let outs: Vec<ExprId> = (1..=5)
@@ -32,7 +33,7 @@ fn an_interpreted_body_computes_only_the_outputs_called() {
         Node::Symbol(s) => s,
         _ => unreachable!(),
     };
-    let tape = Tape::compile(&g, &[r], &[ys]);
+    let tape = Tape::compile(&g, &[r], &[ys], &cache);
     let body = tape.bundles()[0].clone();
     assert_eq!(body.n_outputs(), 2);
     let (mut w, mut o) = (Vec::new(), Vec::new());
@@ -43,6 +44,7 @@ fn an_interpreted_body_computes_only_the_outputs_called() {
 
 #[test]
 fn calls_with_constant_arguments_run_a_specialized_copy() {
+    let cache = rsdag::Cache::new();
     let mut g: Graph<F64> = Graph::new();
     let sym = |g: &mut Graph<F64>, n: &str| {
         let e = g.sym(n);
@@ -76,7 +78,7 @@ fn calls_with_constant_arguments_run_a_specialized_copy() {
     }
     let vars = [ys, zs];
     let eval = |g: &Graph<F64>, e: ExprId| -> f64 {
-        let tape = Tape::compile(g, &[e], &vars);
+        let tape = Tape::compile(g, &[e], &vars, &cache);
         let (mut w, mut o) = (Vec::new(), Vec::new());
         tape.eval(&[0.3, -0.7], &mut w, &mut o);
         o[0]
@@ -125,6 +127,7 @@ fn constant_parameters_stay_arguments() {
 
 #[test]
 fn programs_over_one_graph_share_a_body() {
+    let cache = rsdag::Cache::new();
     let mut g: Graph<F64> = Graph::new();
     let mut s = rsdag::Scope::new(&mut g, "f");
     let x = s.param("x", ParamRole::Free);
@@ -138,8 +141,8 @@ fn programs_over_one_graph_share_a_body() {
     let c = g.call(f, 0, &[y]);
     let two = g.konst_f64(2.0);
     let c2 = g.mul(two, c);
-    let a = Tape::compile(&g, &[c], &[ys]);
-    let b = Tape::compile(&g, &[c2], &[ys]);
+    let a = Tape::compile(&g, &[c], &[ys], &cache);
+    let b = Tape::compile(&g, &[c2], &[ys], &cache);
     assert_eq!(a.bundles().len(), 1);
     assert!(
         a.bundles()[0].same(&b.bundles()[0]),

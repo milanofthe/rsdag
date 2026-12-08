@@ -94,8 +94,8 @@ pub fn variant_of(body: &dyn rsdag::ExternBundle, pure: &[f64]) -> f64 {
 fn a_parameter_branching_body_runs_its_variants() {
     for n in [1usize, 12] {
         let c = circuit(n);
-        let split = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
-        let whole = Tape::compile(&c.g, &c.roots, &c.syms);
+        let split = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
+        let whole = Tape::compile(&c.g, &c.roots, &c.syms, &rsdag::Cache::new());
         assert!(runs_variants(&split.bundles()[0]), "the body runs variants");
         let mut w = vec![0.0; split.work_len()];
         let mut got = vec![0.0; split.out_len()];
@@ -115,7 +115,7 @@ fn a_parameter_branching_body_runs_its_variants() {
 #[test]
 fn a_prolog_builds_its_variant_where_nothing_runs_in_the_background() {
     let c = circuit(1);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     let body = tape.bundles()[0].clone();
     let off = (body.body().expect("a tape body"))
         .with_backend(&BodyBackend {
@@ -138,8 +138,8 @@ fn derivatives_through_the_variants_are_the_full_bodys() {
     let mut c = circuit(n);
     let jac = rsdag::sparse_jacobian(&mut c.g, &c.roots, &c.syms);
     let entries: Vec<ExprId> = jac.iter().flat_map(|r| r.iter().map(|&(_, e)| e)).collect();
-    let split = Tape::compile_split(&c.g, &entries, &c.syms, &c.pure);
-    let whole = Tape::compile(&c.g, &entries, &c.syms);
+    let split = Tape::compile_split(&c.g, &entries, &c.syms, &c.pure, &rsdag::Cache::new());
+    let whole = Tape::compile(&c.g, &entries, &c.syms, &rsdag::Cache::new());
     let mut w = vec![0.0; split.work_len()];
     let mut got = vec![0.0; split.out_len()];
     let (mut ww, mut want) = (Vec::new(), Vec::new());
@@ -177,8 +177,8 @@ fn a_decided_prolog_select_stays_in_the_state() {
         pure.extend([false, true, true]);
         roots.push(g.call(f, 0, &[x, pp, qq]));
     }
-    let split = Tape::compile_split(&g, &roots, &syms, &pure);
-    let whole = Tape::compile(&g, &roots, &syms);
+    let split = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+    let whole = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let reads = split.bundles()[0].main_reads().expect("reads some");
     assert_eq!(
         reads,
@@ -224,7 +224,13 @@ pub fn main_phase_allocations(
 ) -> usize {
     let n = 12;
     let c = circuit(n);
-    let program = backend(Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure));
+    let program = backend(Tape::compile_split(
+        &c.g,
+        &c.roots,
+        &c.syms,
+        &c.pure,
+        &rsdag::Cache::new(),
+    ));
     let ins = inputs(n, 0.5, 0b1010_0101);
     let mut w = vec![0.0; program.work_len()];
     let mut out = vec![0.0; program.out_len()];

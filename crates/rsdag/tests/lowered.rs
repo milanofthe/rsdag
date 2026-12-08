@@ -134,6 +134,7 @@ fn a_view_computes_what_its_own_compilation_does() {
 }
 
 fn check_views(s: System) {
+    let cache = rsdag::Cache::new();
     let values: Vec<f64> = (0..s.inputs.len()).map(|j| 0.1 + 0.07 * j as f64).collect();
     let all: Vec<ExprId> = (s.currents.iter())
         .chain(&s.charges)
@@ -150,12 +151,12 @@ fn check_views(s: System) {
     ];
     for split in [false, true] {
         let pure = split.then_some(s.pure.as_slice());
-        let lowered = Lowered::new(&s.g, &all, &s.inputs, pure);
+        let lowered = Lowered::new(&s.g, &all, &s.inputs, pure, &cache);
         for roots in &views {
-            let view = lowered.tape(&s.g, roots);
+            let view = lowered.tape(&s.g, roots, &cache);
             let own = match pure {
-                Some(p) => Tape::compile_split(&s.g, roots, &s.inputs, p),
-                None => Tape::compile(&s.g, roots, &s.inputs),
+                Some(p) => Tape::compile_split(&s.g, roots, &s.inputs, p, &cache),
+                None => Tape::compile(&s.g, roots, &s.inputs, &cache),
             };
             assert_eq!(bits(&view, &values), bits(&own, &values), "split {split}");
             assert_eq!(call_widths(&view), call_widths(&own), "split {split}");
@@ -165,16 +166,18 @@ fn check_views(s: System) {
 
 #[test]
 fn a_view_of_every_root_is_the_compilation() {
+    let cache = rsdag::Cache::new();
     let s = ring(5, true);
     let all: Vec<ExprId> = s.currents.iter().chain(&s.jac_i).copied().collect();
-    let lowered = Lowered::new(&s.g, &all, &s.inputs, Some(&s.pure));
-    let view = lowered.tape(&s.g, &all);
-    let own = Tape::compile_split(&s.g, &all, &s.inputs, &s.pure);
+    let lowered = Lowered::new(&s.g, &all, &s.inputs, Some(&s.pure), &cache);
+    let view = lowered.tape(&s.g, &all, &cache);
+    let own = Tape::compile_split(&s.g, &all, &s.inputs, &s.pure, &cache);
     assert_eq!(view.dump(), own.dump());
 }
 
 #[test]
 fn a_view_narrows_onto_a_body_built_before_its_function_grew() {
+    let cache = rsdag::Cache::new();
     let mut g: Graph<F64> = Graph::new();
     let d = device(&mut g, true);
     let v: Vec<(ExprId, SymbolId)> = (0..3).map(|j| sym(&mut g, &format!("v{j}"))).collect();
@@ -186,14 +189,14 @@ fn a_view_narrows_onto_a_body_built_before_its_function_grew() {
     let states: Vec<SymbolId> = v.iter().map(|&(_, s)| s).collect();
     let inputs: Vec<SymbolId> = states.iter().copied().chain([sk, sw]).collect();
     let pure = [false, false, false, true, true];
-    let first = Tape::compile_split(&g, &currents, &inputs, &pure);
+    let first = Tape::compile_split(&g, &currents, &inputs, &pure, &cache);
     let jac: Vec<ExprId> = (sparse_jacobian(&mut g, &currents, &states).into_iter())
         .flatten()
         .map(|(_, e)| e)
         .collect();
     let all: Vec<ExprId> = currents.iter().chain(&jac).copied().collect();
-    let lowered = Lowered::new(&g, &all, &inputs, Some(&pure));
-    let view = lowered.tape(&g, &currents);
+    let lowered = Lowered::new(&g, &all, &inputs, Some(&pure), &cache);
+    let view = lowered.tape(&g, &currents, &cache);
     let values = [0.3, 0.5, 0.7, 1.1, 1.3];
     assert_eq!(bits(&view, &values), bits(&first, &values));
     assert_eq!(

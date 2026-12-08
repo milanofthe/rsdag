@@ -37,6 +37,7 @@ use rsdag::{
 
 struct Traced {
     graph: RefCell<Graph<F64>>,
+    cache: rsdag::Cache,
     func_by_program_id: RefCell<HashMap<u64, FuncId>>,
 }
 
@@ -349,6 +350,7 @@ impl Scope {
         Scope {
             g: Rc::new(Traced {
                 graph: RefCell::new(Graph::new()),
+                cache: rsdag::Cache::new(),
                 func_by_program_id: RefCell::default(),
             }),
             inputs: Vec::new(),
@@ -451,7 +453,7 @@ impl Scope {
         let f = s.close(roots.iter().map(|&e| (e, OutputRole::Plain)));
         let mut graph_for_composition = Graph::new();
         let func = graph_for_composition.import(&g, f, &mut Default::default());
-        let tape = Tape::compile(&g, roots, &self.inputs);
+        let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
         let mut p = Program::new(tape, self.inputs.len(), roots.len());
         p.symbolic = Some(Arc::new(Symbolic {
             graph: graph_for_composition,

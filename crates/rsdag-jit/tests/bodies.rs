@@ -37,7 +37,7 @@ fn batched_instances_of_a_body_match_the_interpreter() {
         let roots: Vec<ExprId> = (0..n)
             .map(|i| g.call(f, 0, &[xs[(i + n - 1) % n], xs[i], xs[(i + 1) % n]]))
             .collect();
-        let tape = Tape::compile(&g, &roots, &syms);
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
         let native = NativeTape::compile(&tape).expect("compile");
         let row: Vec<f64> = (0..n).map(|i| 0.1 + (i % 9) as f64 * 0.07).collect();
         let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -57,7 +57,7 @@ fn a_parallel_batch_is_the_serial_loop() {
         let roots: Vec<ExprId> = (0..n)
             .map(|i| g.call(f, 0, &[xs[(i + n - 1) % n], xs[i], xs[(i + 1) % n]]))
             .collect();
-        let tape = Tape::compile(&g, &roots, &syms);
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
         let opts = Options {
             batch: Batch::Always,
             ..Options::default()
@@ -91,7 +91,7 @@ fn a_body_called_on_expressions_and_a_body_calling_a_body() {
     let o1 = g.call(outer, 0, &[xy, z]);
     let o2 = g.call(f, 0, &[o1, x, xy]);
     let s = g.sin(o2);
-    let tape = Tape::compile(&g, &[o1, o2, s], &syms);
+    let tape = Tape::compile(&g, &[o1, o2, s], &syms, &rsdag::Cache::new());
     let native = NativeTape::compile(&tape).expect("compile");
     let (mut w1, mut o1v, mut w2, mut o2v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for row in [[0.3, 0.2, 0.5], [1.0, -0.4, 0.1], [0.0, 0.0, 0.0]] {

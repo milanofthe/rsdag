@@ -20,7 +20,7 @@ fn stateful_calls_run_natively_and_share_the_state_layout() {
             syms,
             pure,
         } = circuit(n, |g| exp_ln_device(g, 30), &["q"]);
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
         let native = NativeTape::compile(&tape).expect("native");
         let ins = |t: f64| -> Vec<f64> {
             (0..syms.len())

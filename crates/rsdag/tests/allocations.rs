@@ -21,7 +21,7 @@ fn the_evaluation_paths_do_not_allocate() {
             g.add(a, b)
         })
         .collect();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let inputs = [0.3, 0.7, 1.1, 1.9];
 
     let mut work = vec![0.0; tape.work_len()];
@@ -38,7 +38,7 @@ fn the_evaluation_paths_do_not_allocate() {
     }
     let f = s.close(roots.into_iter().map(|e| (e, OutputRole::Plain)));
     let calls = g.calls(f, &[0, 1, 2, 3], &xs);
-    let tape = Tape::compile(&g, &calls, &syms);
+    let tape = Tape::compile(&g, &calls, &syms, &rsdag::Cache::new());
     let mut work = vec![0.0; tape.work_len()];
     let mut out = vec![0.0; tape.out_len()];
     assert_eq!(
@@ -65,7 +65,7 @@ fn the_evaluation_paths_do_not_allocate() {
             })
             .collect();
         let x = g.solve_dense(a, xs.clone());
-        let tape = Tape::compile(&g, &x, &syms);
+        let tape = Tape::compile(&g, &x, &syms, &rsdag::Cache::new());
         let vals: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 * 0.01).collect();
         let mut work = vec![0.0; tape.work_len()];
         let mut out = vec![0.0; tape.out_len()];
@@ -80,7 +80,7 @@ fn the_evaluation_paths_do_not_allocate() {
 #[test]
 fn the_phases_of_a_split_program_of_scatters_do_not_allocate_on_a_pool_or_without() {
     let c = cells(64, 16);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     assert!(!tape.stages().is_empty(), "the sites form stages");
     let n = c.syms.len();
     let ins: Vec<f64> = (0..n).map(|k| 0.2 + 0.01 * k as f64).collect();
@@ -118,7 +118,11 @@ fn an_adaptive_program_and_its_session_do_not_allocate_once_warm() {
     let policy = Policy::default();
     let settle =
         u64::from(policy.kick_after) + policy.choices.flip_cooldown + policy.choices.compile_after;
-    let program = Adaptive::new(Tape::compile_split(&g, &roots, &syms, &pure), policy, None);
+    let program = Adaptive::new(
+        Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new()),
+        policy,
+        None,
+    );
     let (mut work, mut out) = (Vec::new(), Vec::new());
     let mut episode = program.eval_prolog(&ins, &mut work);
     let warm = |f: &mut dyn FnMut()| {

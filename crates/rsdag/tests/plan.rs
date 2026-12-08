@@ -21,7 +21,9 @@ fn inputs(n: usize) -> Vec<f64> {
 #[test]
 fn the_program_of_many_sites_is_the_program_of_a_few() {
     let (few, many) = (cells(6, ENTRIES), cells(60, ENTRIES));
-    let tape = |c: &common::Circuit| Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = |c: &common::Circuit| {
+        Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new())
+    };
     let (t_few, t_many) = (tape(&few), tape(&many));
     assert_eq!(
         t_many.n_ops(),
@@ -33,7 +35,7 @@ fn the_program_of_many_sites_is_the_program_of_a_few() {
         let env: HashMap<SymbolId, f64> = c.syms.iter().copied().zip(at.iter().copied()).collect();
         let expected = rsdag::eval(&c.g, &c.roots, &env);
         assert!(identical(&outputs(&tape(c), &at), &expected));
-        let whole = Tape::compile(&c.g, &c.roots, &c.syms);
+        let whole = Tape::compile(&c.g, &c.roots, &c.syms, &rsdag::Cache::new());
         assert!(identical(&outputs(&whole, &at), &expected));
     }
 }
@@ -41,7 +43,7 @@ fn the_program_of_many_sites_is_the_program_of_a_few() {
 #[test]
 fn a_leaf_under_a_plan_keeps_the_state_of_its_pure_arguments() {
     let c = cells(12, ENTRIES);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     let stateful = (tape.ops().iter())
         .filter(|op| matches!(op, Op::Call { state, .. } if *state != NO_STATE))
         .count();
@@ -69,7 +71,10 @@ fn the_jacobian_over_composite_sites_is_the_one_of_their_expansion() {
     let at = inputs(c.syms.len());
     let values = |rows: &rsdag::SparseRows| -> Vec<f64> {
         let exprs: Vec<ExprId> = rows.iter().flatten().map(|&(_, e)| e).collect();
-        outputs(&Tape::compile(&c.g, &exprs, &c.syms), &at)
+        outputs(
+            &Tape::compile(&c.g, &exprs, &c.syms, &rsdag::Cache::new()),
+            &at,
+        )
     };
     let (a, b) = (values(&of_entries), values(&of_expansion));
     assert_eq!(a.len(), b.len());
@@ -122,6 +127,6 @@ fn an_argument_no_phase_of_a_leaf_reads_does_not_stand_for_another() {
     let at = inputs(syms.len());
     let env: HashMap<SymbolId, f64> = syms.iter().copied().zip(at.iter().copied()).collect();
     let expected = rsdag::eval(&g, &roots, &env);
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     assert!(identical(&outputs(&tape, &at), &expected));
 }

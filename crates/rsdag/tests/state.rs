@@ -26,7 +26,7 @@ fn the_state_prefix_carries_the_prolog() {
             .smooth();
         let (roots, syms) = build(&mut g, &mut spec);
         let pure: Vec<bool> = (0..syms.len()).map(|k| k % 2 == 0).collect();
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
         let ins = inputs(&mut spec.rng(), syms.len());
         let (mut w, mut want) = (Vec::new(), Vec::new());
         tape.eval(&ins, &mut w, &mut want);

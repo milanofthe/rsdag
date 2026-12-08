@@ -36,7 +36,7 @@ fn terms_whose_sum_rounds_by_order(
 
 fn value(g: &Graph<F64>, root: ExprId, ss: &[SymbolId], ins: &[f64]) -> u64 {
     let (mut w, mut o) = (Vec::new(), Vec::new());
-    Tape::compile(g, &[root], ss).eval(ins, &mut w, &mut o);
+    Tape::compile(g, &[root], ss, &rsdag::Cache::new()).eval(ins, &mut w, &mut o);
     o[0].to_bits()
 }
 
@@ -99,8 +99,8 @@ fn jacobian_bits_do_not_depend_on_how_it_was_taken() {
         }
         let ins = inputs(&mut spec().rng(), ss.len());
         let (mut w, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
-        Tape::compile(&g, &fast, &ss).eval(&ins, &mut w, &mut a);
-        Tape::compile(&h, &slow, &ss_h).eval(&ins, &mut w, &mut b);
+        Tape::compile(&g, &fast, &ss, &rsdag::Cache::new()).eval(&ins, &mut w, &mut a);
+        Tape::compile(&h, &slow, &ss_h, &rsdag::Cache::new()).eval(&ins, &mut w, &mut b);
         for (k, (x, y)) in a.iter().zip(&b).enumerate() {
             assert!(
                 x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),

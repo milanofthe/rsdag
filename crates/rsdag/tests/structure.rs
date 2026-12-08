@@ -65,14 +65,14 @@ fn subsystems_nest_and_instances_keep_their_parameters() {
     );
 
     let params = g.func(sys).params().to_vec();
-    let tape = Tape::compile(&g, &[expr_of(&g, sys, 0)], &params);
+    let tape = Tape::compile(&g, &[expr_of(&g, sys, 0)], &params, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[5.0f64], &mut w, &mut o);
     assert_eq!(o[0], 30.0, "2 * 3 * 5 through two levels of calls");
 
     let flat = g.inline_all(&[expr_of(&g, sys, 0)])[0];
     assert!(!contains_call(&g, flat), "inline_all left a call");
-    let tape = Tape::compile(&g, &[flat], &params);
+    let tape = Tape::compile(&g, &[flat], &params, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[5.0f64], &mut w, &mut o);
     assert_eq!(o[0], 30.0);
@@ -110,13 +110,13 @@ fn permuting_the_interface_is_free() {
     let (roots, syms) = build(&mut g, &mut spec);
     let row: Vec<f64> = (0..syms.len()).map(|k| 0.1 + 0.3 * k as f64).collect();
 
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&row, &mut w, &mut o);
 
     let perm: Vec<SymbolId> = syms.iter().rev().copied().collect();
     let prow: Vec<f64> = row.iter().rev().copied().collect();
-    let ptape = Tape::compile(&g, &roots, &perm);
+    let ptape = Tape::compile(&g, &roots, &perm, &rsdag::Cache::new());
     let (mut pw, mut po) = (Vec::new(), Vec::new());
     ptape.eval(&prow, &mut pw, &mut po);
     assert!(
@@ -125,7 +125,7 @@ fn permuting_the_interface_is_free() {
     );
 
     let rev_roots: Vec<ExprId> = roots.iter().rev().copied().collect();
-    let rtape = Tape::compile(&g, &rev_roots, &syms);
+    let rtape = Tape::compile(&g, &rev_roots, &syms, &rsdag::Cache::new());
     let (mut rw, mut ro) = (Vec::new(), Vec::new());
     rtape.eval(&row, &mut rw, &mut ro);
     assert!(

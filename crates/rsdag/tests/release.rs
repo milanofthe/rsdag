@@ -23,7 +23,7 @@ fn a_thread_gives_back_the_tables_of_its_passes() {
         }
         let s = SymbolId(0);
         let d = rsdag::differentiate(&mut g, sum, s);
-        let tape = Tape::compile(&g, &[sum, d], &[s]);
+        let tape = Tape::compile(&g, &[sum, d], &[s], &rsdag::Cache::new());
         assert!(tape.n_ops() > TERMS);
         g.len()
     };

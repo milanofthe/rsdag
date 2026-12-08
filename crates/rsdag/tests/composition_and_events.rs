@@ -87,7 +87,7 @@ fn separate_blocks_compose_into_one_graph() {
     );
 
     let order: Vec<SymbolId> = free.iter().copied().collect();
-    let tape = Tape::compile(&sys, &[dx], &order);
+    let tape = Tape::compile(&sys, &[dx], &order, &rsdag::Cache::new());
     let row: Vec<f64> = order
         .iter()
         .map(|&s| match sys.symbol_name(s) {
@@ -103,7 +103,7 @@ fn separate_blocks_compose_into_one_graph() {
 
     let x_sym = *free.iter().find(|&&s| sys.symbol_name(s) == "x").unwrap();
     let ddx = differentiate(&mut sys, dx, x_sym);
-    let tape = Tape::compile(&sys, &[ddx], &order);
+    let tape = Tape::compile(&sys, &[ddx], &order, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&row, &mut w, &mut o);
     assert_eq!(o[0], -1.0 / TAU, "d(dx/dt)/dx");
@@ -157,7 +157,12 @@ fn an_event_is_a_guard_output_and_a_state_write() {
         rsdag::Output::Expr(x) => x,
         _ => unreachable!(),
     };
-    let tape = Tape::compile(&g, &[guard, dgdt, gravity, v_new_expr], &[h_sym, v_sym]);
+    let tape = Tape::compile(
+        &g,
+        &[guard, dgdt, gravity, v_new_expr],
+        &[h_sym, v_sym],
+        &rsdag::Cache::new(),
+    );
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[0.25f64, -3.0], &mut w, &mut o);
     assert_eq!(o[0], 0.25, "guard value");
@@ -175,7 +180,7 @@ fn a_region_flip_is_reported_by_the_specialization() {
         _ => unreachable!(),
     };
     let params = g.func(f).params().to_vec();
-    let tape = Tape::compile(&g, &[y], &params);
+    let tape = Tape::compile(&g, &[y], &params, &rsdag::Cache::new());
 
     let traced_in_the_linear_region = [0.05f64, 10.0];
     let still_in_the_linear_region = [0.06f64, 10.0];
@@ -222,9 +227,9 @@ fn loading_a_block_twice_shares_its_structure() {
     let order: Vec<SymbolId> = syms.iter().map(|s| first.symbols[s.0 as usize]).collect();
     let mapped: Vec<ExprId> = roots.iter().map(|r| first.exprs[r.0 as usize]).collect();
     let (mut w1, mut o1) = (Vec::new(), Vec::new());
-    Tape::compile(&src, &roots, &syms).eval(&row, &mut w1, &mut o1);
+    Tape::compile(&src, &roots, &syms, &rsdag::Cache::new()).eval(&row, &mut w1, &mut o1);
     let (mut w2, mut o2) = (Vec::new(), Vec::new());
-    Tape::compile(&sys, &mapped, &order).eval(&row, &mut w2, &mut o2);
+    Tape::compile(&sys, &mapped, &order, &rsdag::Cache::new()).eval(&row, &mut w2, &mut o2);
     assert!(
         o1.iter().zip(&o2).all(|(a, b)| a.to_bits() == b.to_bits()),
         "the shared instance evaluates differently from the original"

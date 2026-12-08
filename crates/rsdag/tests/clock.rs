@@ -23,7 +23,7 @@ fn compile_and_eval() {
     let Node::Symbol(s) = *g.node(x) else {
         unreachable!()
     };
-    let tape = Tape::compile(&g, &[e], &[s]);
+    let tape = Tape::compile(&g, &[e], &[s], &rsdag::Cache::new());
     let (mut work, mut out) = (Vec::new(), Vec::new());
     tape.eval(&[3.0], &mut work, &mut out);
     assert_eq!(out, vec![9.0]);

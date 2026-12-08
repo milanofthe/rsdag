@@ -166,7 +166,8 @@ fn measure(
     vals: &[f64],
     check: &[f64],
 ) -> ([f64; 4], Vec<f64>, Vec<f64>) {
-    let (mut tape, s_tape) = timed(|| Tape::compile_split(g, roots, syms, pure));
+    let (mut tape, s_tape) =
+        timed(|| Tape::compile_split(g, roots, syms, pure, &rsdag::Cache::new()));
     if STATS.get().copied().unwrap_or(false) {
         print_stats(&tape);
     }

@@ -152,12 +152,12 @@ fn calls_with_globals_evaluate_as_inlined() {
     close(&eval(&c.g, &composed, &env), &want);
     let syms: Vec<SymbolId> = c.states.iter().chain(&c.card).copied().collect();
     let x: Vec<f64> = syms.iter().map(|s| env[s]).collect();
-    let tape = Tape::compile(&c.g, &roots, &syms);
+    let tape = Tape::compile(&c.g, &roots, &syms, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&x, &mut w, &mut o);
     close(&o, &want);
     let pure: Vec<bool> = (0..syms.len()).map(|k| k >= c.states.len()).collect();
-    let split = Tape::compile_split(&c.g, &roots, &syms, &pure);
+    let split = Tape::compile_split(&c.g, &roots, &syms, &pure, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     split.eval_prolog(&x, &mut w);
     split.eval_main(&x, &mut w, &mut o);

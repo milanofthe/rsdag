@@ -89,7 +89,7 @@ fn main() {
 
         let t = Instant::now();
         let inputs: Vec<SymbolId> = syms.iter().flatten().copied().collect();
-        let tape = Tape::compile(&g, &spec, &inputs);
+        let tape = Tape::compile(&g, &spec, &inputs, &rsdag::Cache::new());
         let tape_t = t.elapsed();
         std::hint::black_box(&tape);
 

@@ -72,7 +72,7 @@ fn main() {
         for kind in ["gemv", "gemm", "solve"] {
             for n in [2usize, 3, 4, 6, 8, 12, 16, 24, 32] {
                 let (g, roots, syms, vals) = build(kind, n, count);
-                let tape = Tape::compile(&g, &roots, &syms);
+                let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
                 let native = NativeTape::compile(&tape).expect("native code");
                 let (mut w, mut o) = (vec![0.0; tape.work_len()], vec![0.0; tape.out_len()]);
                 tape.eval_into(&vals, &mut w, &mut o);

@@ -44,7 +44,7 @@ fn f64_field_builds_folds_and_evaluates() {
         "0.5 * 0.25 does not fold in f64"
     );
     let e = g.add(x, c);
-    let tape = Tape::compile(&g, &[e], &[SymbolId(0)]);
+    let tape = Tape::compile(&g, &[e], &[SymbolId(0)], &rsdag::Cache::new());
     let (mut work, mut out) = (Vec::new(), Vec::new());
     tape.eval(&[2.0f64], &mut work, &mut out);
     assert_eq!(out[0], 2.125);
@@ -313,7 +313,7 @@ fn reads_are_the_inputs_the_operands_name() {
     let y = input(&mut g, "y", false);
     let t = g.sin(y);
     roots.push(g.add(roots[0], t));
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let n = tape.n_ops();
     for range in [0..tape.prolog_len(), tape.prolog_len()..n, 0..n] {
         let mut want: Vec<u32> = Vec::new();
