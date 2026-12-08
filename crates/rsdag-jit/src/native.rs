@@ -453,7 +453,7 @@ impl ExternBundle for NativeBody {
             });
             return;
         }
-        rspool::chunks_mut::<rspool::rayon::Rayon, _>(out, self.n_out, work, |g0, dst| {
+        rspool::chunks_mut::<rspool::Here, _>(out, self.n_out, work, |g0, dst| {
             let g1 = g0 + dst.len() / self.n_out;
             let ins = &args[g0 * n_args..g1 * n_args];
             rsdag::scratch::with::<Vec<f64>, _>(|work| {
@@ -870,9 +870,8 @@ impl NativeTape {
     /// vectors of `stride` values back to back (NaN-padded when shorter
     /// than the program's), `out` receives the `n` output vectors back to
     /// back. Instances share nothing, so ranges of them run on as many
-    /// threads as their ops are worth, of the lent pool or else the current
-    /// rayon pool (the caller's `install`, else the global one), each over
-    /// a work buffer of its thread's; this is what a batch of identical
+    /// threads of the lent pool as their ops are worth, serially where
+    /// none is lent, each over a work buffer of its thread's; this is what a batch of identical
     /// devices, a parameter sweep or an ensemble amounts to. The serial
     /// form is [`Program::eval_many_into`](rsdag::Program::eval_many_into).
     pub fn eval_many(&self, inputs: &[f64], stride: usize, out: &mut Vec<f64>) {
@@ -885,7 +884,7 @@ impl NativeTape {
         }
         let n_in = self.layout.n_inputs.max(stride);
         let work = rspool::Work::of((n * self.n_ops) as f64, &NATIVE_REGION_OP_RATE);
-        rspool::chunks_mut::<rspool::rayon::Rayon, _>(out, n_out, work, |i, dst| {
+        rspool::chunks_mut::<rspool::Here, _>(out, n_out, work, |i, dst| {
             let ins = &inputs[i * stride..(i + dst.len() / n_out) * stride];
             rsdag::scratch::with::<Vec<f64>, _>(|work| {
                 work.resize(self.layout.total, 0.0);

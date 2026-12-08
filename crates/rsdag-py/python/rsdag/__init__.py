@@ -27,12 +27,13 @@ import numpy as np
 from ._rsdag import (
     Dispatch, Program, Scope, Tracer,
     select as _select, matmul as _matmul, reduce as _reduce, solve as _solve,
+    set_threads, threads,
 )
 
 __all__ = [
     "Scope", "Tracer", "Program", "trace", "jit", "jacobian", "grad", "where", "clip",
     "gt", "ge", "lt", "le", "eq", "ne",
-    "dot", "matmul", "sum", "solve",
+    "dot", "matmul", "sum", "solve", "set_threads", "threads",
 ]
 
 
