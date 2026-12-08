@@ -148,7 +148,7 @@ fn a_pass_dearer_than_the_compile_waits_for_it() {
         let a = Adaptive::new(tape, policy, Some(rsdag_jit::compiler()));
         let (mut w, mut o, mut rw, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         a.eval(&ins, &mut w, &mut o);
-        rsdag_jit::background::drain();
+        rspool::background::drain();
         assert_eq!(a.native().is_some(), wait, "wait {wait}");
         a.tape().eval(&ins, &mut rw, &mut ro);
         assert!(same(&o, &ro), "wait {wait}");

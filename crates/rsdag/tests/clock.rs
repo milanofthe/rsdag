@@ -1,5 +1,5 @@
 //! A clock is read where an rsprobe context records, or where a policy
-//! times its work (`rspool::Instant`), and nowhere else: a compile and an
+//! times its work (`rsprobe::Instant`), and nowhere else: a compile and an
 //! evaluation with nothing recording read none. Two ways of nothing
 //! recording: a context current on no thread of the work, and one whose
 //! threshold leaves rsdag's sites inactive.

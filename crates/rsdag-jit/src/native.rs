@@ -11,7 +11,7 @@
 //! liveness knows. A value that dies inside the chunk never touches
 //! memory; nothing is ever spilled anywhere but where the interpreter keeps
 //! it anyway. Compile time is linear in the op count, and the chunks are
-//! emitted in parallel ([`crate::background`]) into one executable
+//! emitted in parallel (`rspool::background`) into one executable
 //! mapping.
 //!
 //! A large program is executed once per evaluation, straight through, so
@@ -629,7 +629,7 @@ impl NativeTape {
             key: options_key(opts),
             submit: opts
                 .background
-                .then(|| -> rsdag::Submit { Arc::new(crate::background::submit) }),
+                .then(|| -> rsdag::Submit { Arc::new(crate::submit) }),
             variants: None,
         };
         let bundles: Result<Bundles, JitError> = {
@@ -720,7 +720,7 @@ impl NativeTape {
         let emitted: Result<Vec<Emitted>, JitError> = {
             let _s = rsprobe::scope!("emit");
             let node = rsprobe::current();
-            crate::background::map(jobs.len(), |k| {
+            rspool::background::map(jobs.len(), |k| {
                 let _node = node.enter();
                 emit_chunk::<A>(tape, jobs[k].clone(), &layout, &liveness, &bundles)
             })

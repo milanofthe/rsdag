@@ -33,7 +33,7 @@ fn variants_run_natively() {
                 );
             }
             for _ in 0..3 {
-                rsdag_jit::background::drain();
+                rspool::background::drain();
                 native.eval_prolog(&inputs(n, 0.0, binding), &mut nw);
             }
             for t in [0.0, 0.5, -1.25] {
@@ -69,7 +69,7 @@ fn an_episode_takes_the_variants_that_land_after_its_prolog() {
     let mut ep = program.eval_prolog(&inputs(n, 0.0, binding), &mut aw);
     let full = aw[..s].to_vec();
     for k in 0..8 {
-        rsdag_jit::background::drain();
+        rspool::background::drain();
         let ins = inputs(n, 0.25 * k as f64, binding);
         reference.eval(&ins, &mut w, &mut want);
         program.eval_main(&mut ep, &ins, &mut aw, &mut got);
