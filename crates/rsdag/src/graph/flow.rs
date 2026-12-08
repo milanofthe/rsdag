@@ -169,10 +169,14 @@ pub(crate) struct Cone {
 }
 
 #[derive(Default)]
-struct Walk {
+struct Sites {
     lists: FxHashSet<ArgList>,
     funcs: FxHashSet<FuncId>,
     contexts: FxHashSet<u32>,
+}
+
+#[derive(Default)]
+struct Walk {
     stack: Vec<(ExprId, bool)>,
     ops: Vec<ExprId>,
 }
@@ -183,6 +187,10 @@ impl Cone {
     #[inline]
     pub(crate) fn pos(&self, e: ExprId) -> usize {
         self.at.get(e).expect("a node of the cone") as usize
+    }
+
+    pub(crate) fn find(&self, e: ExprId) -> Option<usize> {
+        self.at.get(e).map(|k| k as usize)
     }
 
     pub(crate) fn in_arena_order(mut self) -> Cone {
@@ -211,18 +219,49 @@ impl<V> Flow<V> {
 
 impl<K: Field> Graph<K> {
     pub(crate) fn cone(&self, roots: &[ExprId], call_globals_as_operands: bool) -> Cone {
-        let mut at = NodeTable::new(self.len());
-        let mut walk: Pooled<Walk> = Pooled::take_uncleared();
-        let Walk {
+        let mut sites: Pooled<Sites> = Pooled::take_uncleared();
+        let Sites {
             lists,
             funcs,
             contexts,
-            stack,
-            ops,
-        } = &mut *walk;
+        } = &mut *sites;
         lists.clear();
         funcs.clear();
         contexts.clear();
+        let operands = |e: ExprId, ops: &mut Vec<ExprId>| {
+            let mut site = |f: FuncId, c: u32, l: ArgList| {
+                if lists.insert(l) {
+                    ops.extend_from_slice(self.args(l));
+                }
+                if c != NO_CONTEXT && contexts.insert(c) {
+                    ops.extend_from_slice(self.args(self.contexts[c as usize].exprs));
+                }
+                if call_globals_as_operands && funcs.insert(f) {
+                    ops.extend_from_slice(self.globals_of(f));
+                }
+            };
+            match *self.node(e) {
+                Node::Call(o, l) => site(self.output(o).0, self.output_ctx[o.0 as usize], l),
+                Node::Scatter(s, t) => {
+                    for r in self.scatter_of(s).reads(t) {
+                        site(r.func, r.ctx, r.list);
+                    }
+                }
+                ref node => ops.extend_from_slice(&node.operands(&self.arg_pool)),
+            }
+        };
+        self.cone_by(roots, operands, |_| true)
+    }
+
+    pub(crate) fn cone_by(
+        &self,
+        roots: &[ExprId],
+        mut operands: impl FnMut(ExprId, &mut Vec<ExprId>),
+        enter: impl Fn(ExprId) -> bool,
+    ) -> Cone {
+        let mut at = NodeTable::new(self.len());
+        let mut walk: Pooled<Walk> = Pooled::take_uncleared();
+        let Walk { stack, ops } = &mut *walk;
         stack.clear();
         stack.extend(roots.iter().rev().map(|&r| (r, false)));
         let mut nodes: Pooled<Vec<ExprId>> = Pooled::take_uncleared();
@@ -239,29 +278,10 @@ impl<K: Field> Graph<K> {
             at.set(e, VISITED_NOT_FINISHED);
             stack.push((e, true));
             ops.clear();
-            let mut site = |f: FuncId, c: u32, l: ArgList, ops: &mut Vec<ExprId>| {
-                if lists.insert(l) {
-                    ops.extend_from_slice(self.args(l));
-                }
-                if c != NO_CONTEXT && contexts.insert(c) {
-                    ops.extend_from_slice(self.args(self.contexts[c as usize].exprs));
-                }
-                if call_globals_as_operands && funcs.insert(f) {
-                    ops.extend_from_slice(self.globals_of(f));
-                }
-            };
-            match *self.node(e) {
-                Node::Call(o, l) => site(self.output(o).0, self.output_ctx[o.0 as usize], l, ops),
-                Node::Scatter(s, t) => {
-                    for r in self.scatter_of(s).reads(t) {
-                        site(r.func, r.ctx, r.list, ops);
-                    }
-                }
-                ref node => ops.extend_from_slice(&node.operands(&self.arg_pool)),
-            }
+            operands(e, ops);
             stack.extend(
                 (ops.iter().rev())
-                    .filter(|&&a| !at.contains(a))
+                    .filter(|&&a| !at.contains(a) && enter(a))
                     .map(|&a| (a, false)),
             );
         }

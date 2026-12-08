@@ -17,10 +17,6 @@ pub const REVERSE_MIN_TOUCHED: usize = 16;
 /// `d cbrt(a) = 1 / (3 cbrt(a)^2)`.
 pub(crate) const CBRT_DEGREE: i64 = 3;
 
-/// The first capacity of the stack of forward differentiation
-/// (`autodiff::forward`). The stack grows as needed.
-pub(crate) const FORWARD_STACK_CAPACITY: usize = 64;
-
 /// The size of a [`Node`](crate::node::Node) in bytes, which `node.rs`
 /// asserts.
 pub(crate) const NODE_BYTES: usize = 16;
