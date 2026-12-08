@@ -5,10 +5,11 @@
 //! boundaries constantly, so the write-back to the work array is exercised
 //! hard rather than incidentally.
 
-use rsdag::Program;
-use rsdag::{Graph, OutputRole, ParamRole, Scope, Tape};
+use rsdag_graph::{Graph, OutputRole, ParamRole, Scope};
 use rsdag_jit::{NativeTape, Options};
 use rsdag_synth::{cases, Spec, Vocabulary};
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 fn corpus(seeds: std::ops::Range<u64>) -> impl Iterator<Item = rsdag_synth::Case> {
     cases(seeds, |seed| {
@@ -87,9 +88,9 @@ fn compiled_specialized_tape_matches_the_interpreter() {
     }
 }
 
-fn symbol_of(g: &Graph, e: rsdag::ExprId) -> rsdag::SymbolId {
+fn symbol_of(g: &Graph, e: rsdag_graph::ExprId) -> rsdag_graph::SymbolId {
     match *g.node(e) {
-        rsdag::Node::Symbol(s) => s,
+        rsdag_graph::Node::Symbol(s) => s,
         _ => unreachable!(),
     }
 }
@@ -112,7 +113,7 @@ fn function_call_and_short_input_parity() {
     let e = ctx.exp(s);
 
     let (xi, yi) = (symbol_of(&ctx, x), symbol_of(&ctx, y));
-    let tape = Tape::compile(&ctx, &[e, s], &[xi, yi], &rsdag::Cache::new());
+    let tape = Tape::compile(&ctx, &[e, s], &[xi, yi], &rsdag_tape::Cache::new());
     let jit = NativeTape::compile_opts(
         &tape,
         &Options {

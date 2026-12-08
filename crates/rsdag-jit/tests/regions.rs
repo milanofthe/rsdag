@@ -1,20 +1,21 @@
 //! A program's ops without a call run in regions of independent pieces
-//! (`rsdag::Region`) on an installed pool, bit for bit as serially, in the
+//! (`rsdag_tape::Region`) on an installed pool, bit for bit as serially, in the
 //! interpreter and in native code; no piece writes a slot another piece
 //! reads or writes.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::{bits, pool};
 
-use rsdag::Program;
+use rsdag_tape::Program;
 use std::collections::HashSet;
 
-use rsdag::node::CmpOp;
-use rsdag::parallel::{self};
-use rsdag::tape::Op;
-use rsdag::{ExprId, Graph, Node, ReduceOp, SymbolId, Tape, F64};
+use rsdag_graph::node::CmpOp;
+use rsdag_graph::{ExprId, Graph, Node, ReduceOp, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::parallel::{self};
+use rsdag_tape::tape::Op;
+use rsdag_tape::Tape;
 
 const N: usize = 12000;
 const ENTRIES: usize = 3000;
@@ -70,7 +71,7 @@ fn inputs(shift: f64) -> Vec<f64> {
 #[test]
 fn the_pieces_of_a_region_share_no_slot_one_of_them_writes() {
     let (g, roots, syms) = assembly();
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     assert!(!tape.regions().is_empty(), "the assembly is a region");
     for r in tape.regions() {
         assert!(r.starts.len() >= 2);
@@ -92,7 +93,7 @@ fn the_pieces_of_a_region_share_no_slot_one_of_them_writes() {
                     "op {i} is no op of a region"
                 );
                 tape.for_each_operand(i, |s| {
-                    if rsdag::tape::input_index(s).is_none() {
+                    if rsdag_tape::tape::input_index(s).is_none() {
                         rd.insert(s);
                     }
                 });
@@ -121,7 +122,7 @@ fn the_pieces_of_a_region_share_no_slot_one_of_them_writes() {
 #[test]
 fn a_region_on_a_pool_is_the_serial_one() {
     let (g, roots, syms) = assembly();
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     let native = NativeTape::compile(&tape).expect("native code");
     for shift in [0.0, 0.37, -1.2] {
         let x = inputs(shift);

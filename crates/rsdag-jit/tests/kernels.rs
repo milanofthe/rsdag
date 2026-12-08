@@ -2,13 +2,14 @@
 //! products, the dense solve and the sums of a scatter, inputs read in place
 //! and gathered slots, bit-identical to the interpreter.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::identical;
 
-use rsdag::Program;
-use rsdag::{ExprId, Graph, Placement, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, Placement, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn the_gemv_kernel_matches_the_interpreter() {
@@ -43,7 +44,7 @@ fn the_gemv_kernel_matches_the_interpreter() {
                 g.add(ax, bu)
             })
             .collect();
-        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
         assert!(tape.dump().contains("Gemv"));
         let native = NativeTape::compile(&tape).expect("compile");
         let inputs: Vec<f64> = (0..syms.len())
@@ -81,7 +82,7 @@ fn the_gemm_kernel_matches_the_interpreter() {
                 roots.push(g.dot(a[i * k..(i + 1) * k].to_vec(), col));
             }
         }
-        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
         assert!(tape.dump().contains("Gemm"), "{}", tape.dump());
         let native = NativeTape::compile(&tape).expect("compile");
         let inputs: Vec<f64> = (0..syms.len())
@@ -110,7 +111,7 @@ fn the_solve_kernel_matches_the_interpreter() {
             (a, b)
         };
         let x = g.solve_dense(a, b);
-        let tape = Tape::compile(&g, &x, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &x, &syms, &rsdag_tape::Cache::new());
         assert!(tape.dump().contains("Solve"));
         let native = NativeTape::compile(&tape).expect("compile");
         let inputs: Vec<f64> = (0..syms.len())
@@ -145,7 +146,7 @@ fn the_multi_solve_kernel_matches_the_interpreter() {
     for b in &bs {
         roots.extend(g.solve_dense(a.clone(), b.clone()));
     }
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     assert!(tape.dump().contains("SolveMany"), "{}", tape.dump());
     let native = NativeTape::compile(&tape).expect("compile");
     let inputs: Vec<f64> = (0..syms.len())
@@ -197,9 +198,9 @@ fn a_batch_of_solves_matches_each_solve_alone() {
         }
         let first: Vec<ExprId> = roots[..n].to_vec();
         roots.extend(g.solve_dense(systems[count - 1].clone(), first));
-        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
         let d = tape.dump();
-        if n <= rsdag::constants::SOLVE_BATCH_MAX_N {
+        if n <= rsdag_graph::constants::SOLVE_BATCH_MAX_N {
             assert!(d.contains(&format!("SolveBatch(2 of {n}x{n}")), "{d}");
             if count >= 4 {
                 let rest = format!("SolveBatch({} of {n}x{n}", count - 2);
@@ -220,7 +221,7 @@ fn a_batch_of_solves_matches_each_solve_alone() {
         let mut at = 0;
         let mut i = 0;
         while at < roots.len() {
-            let alone = Tape::compile(&g, &roots[at..at + n], &syms, &rsdag::Cache::new());
+            let alone = Tape::compile(&g, &roots[at..at + n], &syms, &rsdag_tape::Cache::new());
             assert!(!alone.dump().contains("SolveBatch"));
             let (mut w, mut o) = (Vec::new(), Vec::new());
             alone.eval(&inputs, &mut w, &mut o);
@@ -269,8 +270,8 @@ fn the_sums_of_a_scatter_match_the_interpreter() {
             .map(|k| 0.03 * (k % 17) as f64 + 0.2)
             .collect();
         for tape in [
-            Tape::compile(&g, &roots, &syms, &rsdag::Cache::new()),
-            Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new()),
+            Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new()),
+            Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new()),
         ] {
             assert!(tape.dump().contains("Sums"));
             let native = NativeTape::compile(&tape).expect("compile");
@@ -290,8 +291,8 @@ fn the_plan_of_a_composite_function_matches_the_interpreter() {
             .map(|k| 0.2 + 0.03 * (k % 11) as f64)
             .collect();
         for tape in [
-            Tape::compile(&c.g, &c.roots, &c.syms, &rsdag::Cache::new()),
-            Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new()),
+            Tape::compile(&c.g, &c.roots, &c.syms, &rsdag_tape::Cache::new()),
+            Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new()),
         ] {
             let native = NativeTape::compile(&tape).expect("compile");
             let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());

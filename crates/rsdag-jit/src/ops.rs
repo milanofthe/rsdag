@@ -2,9 +2,9 @@
 //! which of them the ISA runs inline and which call a host routine, and
 //! when the value a slot holds dies.
 
-use rsdag::node::{ReduceOp, UnaryOp};
-use rsdag::tape::{input_index, Op};
-use rsdag::Tape;
+use rsdag_graph::node::{ReduceOp, UnaryOp};
+use rsdag_tape::tape::{input_index, Op};
+use rsdag_tape::Tape;
 
 use crate::constants::{HOST_PRODUCT_MIN_ROWS, INLINE_MINMAX_MAX_TERMS, POWI_INLINE_MAX_EXPONENT};
 use crate::isa::Isa;

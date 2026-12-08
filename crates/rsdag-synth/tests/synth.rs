@@ -1,6 +1,8 @@
-use rsdag::*;
-use rsdag::{Tape, F64};
+use rsdag_graph::F64;
+use rsdag_graph::*;
 use rsdag_synth::{build, cases, inputs, Spec, Vocabulary};
+use rsdag_tape::Tape;
+use rsdag_tape::*;
 
 #[test]
 fn a_seed_reproduces_the_same_program_and_values() {
@@ -8,7 +10,7 @@ fn a_seed_reproduces_the_same_program_and_values() {
         let mut g: Graph<F64> = Graph::new();
         let mut spec = Spec::new(42).steps(300).params(5).outputs(3);
         let (roots, syms) = build(&mut g, &mut spec);
-        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
         let (mut w, mut out) = (Vec::new(), Vec::new());
         tape.eval(&inputs(&mut spec.rng(), syms.len()), &mut w, &mut out);
         (g.len(), tape.n_ops(), out)
@@ -46,7 +48,7 @@ fn every_in_crate_path_matches_the_arena() {
             &case.roots,
             &case.syms,
             &pure,
-            &rsdag::Cache::new(),
+            &rsdag_tape::Cache::new(),
         );
         let (mut sw, mut so) = (Vec::new(), Vec::new());
         case.expect_bits("split tape", |row| {
@@ -67,14 +69,14 @@ fn smooth_programs_differentiate_and_evaluate_like_the_arena() {
         let mut g: Graph<F64> = Graph::new();
         let mut spec = Spec::new(seed).steps(120).smooth();
         let (roots, syms) = build(&mut g, &mut spec);
-        let d = rsdag::differentiate(&mut g, roots[0], syms[0]);
-        let tape = Tape::compile(&g, &[roots[0], d], &syms, &rsdag::Cache::new());
+        let d = rsdag_graph::differentiate(&mut g, roots[0], syms[0]);
+        let tape = Tape::compile(&g, &[roots[0], d], &syms, &rsdag_tape::Cache::new());
         let row = inputs(&mut spec.rng(), syms.len());
         let (mut w, mut out) = (Vec::new(), Vec::new());
         tape.eval(&row, &mut w, &mut out);
         let env: std::collections::HashMap<_, _> =
             syms.iter().copied().zip(row.iter().copied()).collect();
-        let want = rsdag::eval(&g, &[roots[0], d], &env);
+        let want = rsdag_tape::eval(&g, &[roots[0], d], &env);
         assert!(
             out.iter()
                 .zip(&want)

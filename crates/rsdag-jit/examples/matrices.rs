@@ -8,12 +8,13 @@
 //!
 //!     cargo run --release -p rsdag-jit --example matrices > docs/bench/data/matrices.csv
 
-use rsdag::Program;
+use rsdag_tape::Program;
 mod common;
 use common::per_call;
 
-use rsdag::{ExprId, Graph, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Tape;
 
 fn build(kind: &str, n: usize, count: usize) -> (Graph<F64>, Vec<ExprId>, Vec<SymbolId>, Vec<f64>) {
     let mut g: Graph<F64> = Graph::new();
@@ -72,7 +73,7 @@ fn main() {
         for kind in ["gemv", "gemm", "solve"] {
             for n in [2usize, 3, 4, 6, 8, 12, 16, 24, 32] {
                 let (g, roots, syms, vals) = build(kind, n, count);
-                let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+                let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
                 let native = NativeTape::compile(&tape).expect("native code");
                 let (mut w, mut o) = (vec![0.0; tape.work_len()], vec![0.0; tape.out_len()]);
                 tape.eval_into(&vals, &mut w, &mut o);

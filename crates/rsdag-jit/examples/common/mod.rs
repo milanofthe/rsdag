@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-#[path = "../../../rsdag/tests/common/mod.rs"]
+#[path = "../../../rsdag-tape/tests/common/mod.rs"]
 pub mod graph;
 
 const MIN_TIMED_BATCH_SECONDS: f64 = 0.05;

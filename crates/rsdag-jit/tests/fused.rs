@@ -3,9 +3,10 @@
 //! accumulator is the previous result, read in place) evaluates to the same
 //! bits as the interpreter, whole and split into prolog and main.
 
-use rsdag::Program;
-use rsdag::{ExprId, Graph, Node, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, Node, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 fn sym(g: &mut Graph<F64>, name: &str, syms: &mut Vec<SymbolId>) -> ExprId {
     let e = g.sym(name);
@@ -67,7 +68,7 @@ fn chained_block_updates(b: usize) {
         .collect();
     let mut pure = vec![true; n_pure];
     pure.resize(syms.len(), false);
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
     let d = tape.dump();
     assert!(d.contains(" acc "), "{d}");
     let native = NativeTape::compile(&tape).expect("compile");
@@ -108,7 +109,7 @@ fn a_small_kernel_folding_its_own_outputs_runs_natively() {
         roots.push(g.add(ri, ir));
         roots.push(g.neg(rr));
     }
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     let d = tape.dump();
     assert!(d.contains("-#") && d.contains("+#"), "{d}");
     let native = NativeTape::compile(&tape).expect("compile");

@@ -1,0 +1,29 @@
+[package]
+name = "rsdag-tape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Tape compiler and interpreter for rsdag graphs: kernels, function bodies, specialization and parallel stages"
+
+[dependencies]
+rsdag-graph.workspace = true
+rustc-hash.workspace = true
+rspool.workspace = true
+rsprobe.workspace = true
+
+[dev-dependencies]
+rsdag-graph = { workspace = true, features = ["serde", "exact"] }
+rsdag-synth = { path = "../rsdag-synth" }
+# The integration tests link against the crate, not against its
+# dependencies, so the few they name themselves are listed again here.
+num-rational.workspace = true
+num-traits.workspace = true
+rustc-hash.workspace = true
+rspool.workspace = true
+rsprobe.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

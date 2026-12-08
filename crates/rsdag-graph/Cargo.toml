@@ -1,0 +1,41 @@
+[package]
+name = "rsdag-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Hash-consed expression graph with functions, scatters, symbolic differentiation and modules"
+
+[features]
+# The graph (nodes, functions, differentiation, roles, modules) depends on
+# `rustc-hash`, `libm`, `rspool` and `rsprobe` alone and computes in `f64`;
+# `rsprobe` records only in a binary that enables `rsprobe/on`. Everything
+# else is opt-in, so a consumer that builds and evaluates pays for nothing
+# more.
+default = []
+
+# Exact rational constants: `Graph<BigRational>`, where folding never rounds.
+exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
+
+# Serialization of a module (`Module`, `rsdag_graph::module`): the interchange
+# format for caching analyses, code generation and FMI export.
+serde = ["dep:serde", "num-rational?/serde", "num-bigint?/serde"]
+
+[dependencies]
+rustc-hash.workspace = true
+rspool.workspace = true
+rsprobe.workspace = true
+libm.workspace = true
+serde = { version = "1", features = ["derive"], optional = true }
+num-bigint = { workspace = true, optional = true }
+num-rational = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
+
+[dev-dependencies]
+# A dev-dependency on self is how a test gets an optional feature of its own
+# crate.
+rsdag-graph = { path = ".", features = ["serde", "exact"] }
+
+[lints]
+workspace = true

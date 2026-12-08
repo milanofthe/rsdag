@@ -19,7 +19,7 @@
 //! the form the other tools are given.
 //!
 //! `--no-variants` runs every device body whole, its parameter branches
-//! both computed (see `rsdag::variant`), for comparing against.
+//! both computed (see `rsdag_tape::variant`), for comparing against.
 //! `--no-folded` leaves the folded build out (its columns empty), which
 //! takes minutes on a large module. `--interleave <MB>` has the calling
 //! thread write through a buffer of that many megabytes before every timed
@@ -29,7 +29,7 @@
 //!
 //! `--threads <n>` runs the residual and the Jacobian with a pool of `n`
 //! threads installed, their independent calls (the device instances) in
-//! parallel (`rsdag::parallel`, rsdag's `Workers`). A list (`--threads
+//! parallel (`rsdag_tape::parallel`, rsdag's `Workers`). A list (`--threads
 //! 1,2,4,12`) measures the native code at each count in one process, the
 //! counts taken in turn over `--rounds <n>` rounds (3 by default) so the
 //! machine's drift falls on all alike; one `threads` row per count, the
@@ -47,15 +47,16 @@
 //!     cargo run --release -p rsdag-jit --example modules -- [--values <dir>] [--composed <dir>] [--threads <n>[,<n>...]]
 //!         [--rounds <n>] [--native] [--interleave <MB>] [--no-folded] [--lanes <mode>] [--no-variants] <module.json>...
 
-use rsdag::Program;
+use rsdag_tape::Program;
 mod common;
 use std::time::Instant;
 
-use rsdag::{
+use rsdag_graph::{
     sparse_jacobian, substitute, ExprId, Graph, Module, Output, OutputRole, ParamRole, Scope,
-    SymbolId, Tape, F64,
+    SymbolId, F64,
 };
 use rsdag_jit::{Lanes, NativeTape, Options};
+use rsdag_tape::Tape;
 
 static INTERLEAVE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
@@ -92,7 +93,7 @@ fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
     (r, t.elapsed().as_secs_f64())
 }
 
-static POOLS: std::sync::OnceLock<Vec<(usize, Option<rsdag::parallel::Lent>)>> =
+static POOLS: std::sync::OnceLock<Vec<(usize, Option<rsdag_tape::parallel::Lent>)>> =
     std::sync::OnceLock::new();
 
 static ROUNDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -103,17 +104,17 @@ static LANES: std::sync::OnceLock<Lanes> = std::sync::OnceLock::new();
 
 static VARIANTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-fn on_pool<R: Send>(pool: &Option<rsdag::parallel::Lent>, f: impl FnOnce() -> R + Send) -> R {
+fn on_pool<R: Send>(pool: &Option<rsdag_tape::parallel::Lent>, f: impl FnOnce() -> R + Send) -> R {
     match pool.clone() {
-        Some(p) => rsdag::parallel::install_lent(p, f),
+        Some(p) => rsdag_tape::parallel::install_lent(p, f),
         None => f(),
     }
 }
 
 fn print_stats(tape: &Tape) {
-    use rsdag::tape::Op;
+    use rsdag_tape::tape::Op;
     for (b, bundle) in tape.bundles().iter().enumerate() {
-        let Some(body) = bundle.body().map(rsdag::TapeBody::body) else {
+        let Some(body) = bundle.body().map(rsdag_tape::TapeBody::body) else {
             continue;
         };
         let instances: u32 = (tape.ops().iter())
@@ -161,18 +162,18 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn measure(
     g: &Graph<F64>,
     roots: &[ExprId],
-    syms: &[rsdag::SymbolId],
+    syms: &[rsdag_graph::SymbolId],
     pure: &[bool],
     vals: &[f64],
     check: &[f64],
 ) -> ([f64; 4], Vec<f64>, Vec<f64>) {
     let (mut tape, s_tape) =
-        timed(|| Tape::compile_split(g, roots, syms, pure, &rsdag::Cache::new()));
+        timed(|| Tape::compile_split(g, roots, syms, pure, &rsdag_tape::Cache::new()));
     if STATS.get().copied().unwrap_or(false) {
         print_stats(&tape);
     }
-    tape.with_backend(&rsdag::BodyBackend {
-        variants: Some(rsdag::variant::VariantPolicy {
+    tape.with_backend(&rsdag_tape::BodyBackend {
+        variants: Some(rsdag_tape::variant::VariantPolicy {
             enabled: VARIANTS.get().copied().unwrap_or(true),
             ..Default::default()
         }),
@@ -289,8 +290,8 @@ fn main() {
         .iter()
         .map(|&n| {
             let pool = (n > 1).then(|| {
-                rsdag::parallel::Lent::new(std::sync::Arc::new(
-                    rsdag::parallel::Workers::new(n).expect("the workers start"),
+                rsdag_tape::parallel::Lent::new(std::sync::Arc::new(
+                    rsdag_tape::parallel::Workers::new(n).expect("the workers start"),
                 ))
             });
             (n, pool)
@@ -514,7 +515,7 @@ fn main() {
 
 fn write_composed(
     g: &mut Graph<F64>,
-    f: rsdag::FuncId,
+    f: rsdag_graph::FuncId,
     v: &serde_json::Value,
     dir: &str,
     path: &str,

@@ -3,17 +3,18 @@
 //! bundle whose output count changed after compile is refused instead of
 //! being handed a write past its block.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::sym;
 
-use rsdag::Program;
+use rsdag_tape::Program;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use rsdag::{ExternBundle, Graph, Output, OutputRole, ParamRole, Tape, F64};
+use rsdag_graph::{ExternBundle, Graph, Output, OutputRole, ParamRole, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Tape;
 
 struct Touchy {
     n_out: Arc<AtomicUsize>,
@@ -46,8 +47,8 @@ fn program(calls: usize) -> (NativeTape, Arc<AtomicUsize>, usize) {
         let c = g.konst_f64(k as f64);
         terms.push(g.call(f, 0, &[x, c]));
     }
-    let root = g.reduce(rsdag::ReduceOp::Sum, terms);
-    let tape = Tape::compile(&g, &[root], &[xs], &rsdag::Cache::new());
+    let root = g.reduce(rsdag_graph::ReduceOp::Sum, terms);
+    let tape = Tape::compile(&g, &[root], &[xs], &rsdag_tape::Cache::new());
     (NativeTape::compile(&tape).expect("native"), n_out, calls)
 }
 

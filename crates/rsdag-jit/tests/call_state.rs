@@ -3,13 +3,13 @@
 //! and since both backends lay out the state the same way, a prolog run by
 //! one serves the main phase of the other.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::{circuit, exp_ln_device, identical, Circuit};
 
-use rsdag::Program;
-use rsdag::Tape;
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn stateful_calls_run_natively_and_share_the_state_layout() {
@@ -20,7 +20,7 @@ fn stateful_calls_run_natively_and_share_the_state_layout() {
             syms,
             pure,
         } = circuit(n, |g| exp_ln_device(g, 30), &["q"]);
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
         let native = NativeTape::compile(&tape).expect("native");
         let ins = |t: f64| -> Vec<f64> {
             (0..syms.len())

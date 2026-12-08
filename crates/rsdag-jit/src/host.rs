@@ -1,12 +1,12 @@
 //! Host routines: what the emitted code calls for everything that is not
 //! an instruction. Every transcendental goes through the same
-//! [`unary_f64`](rsdag::semantics::unary_f64) as the interpreter, so the domain
+//! [`unary_f64`](rsdag_graph::semantics::unary_f64) as the interpreter, so the domain
 //! guards hold identically and the backends agree to the bit.
 
-use rsdag::extern_fn::ExternBundle;
-use rsdag::node::{BinOp, ReduceOp, UnaryOp};
-use rsdag::semantics::{binary_f64, reduce_slice, unary_f64};
-use rsdag::tape::calls::{run_call, run_stage, Call, Shared};
+use rsdag_graph::extern_fn::ExternBundle;
+use rsdag_graph::node::{BinOp, ReduceOp, UnaryOp};
+use rsdag_graph::semantics::{binary_f64, reduce_slice, unary_f64};
+use rsdag_tape::tape::calls::{run_call, run_stage, Call, Shared};
 use std::sync::Arc;
 
 use crate::constants::KERNEL_OPERANDS_A_XB_ACCUMULATOR;
@@ -39,7 +39,7 @@ pub(crate) extern "C" fn h_binary(op: u32, x: f64, y: f64) -> f64 {
     binary_f64(BinOp::from_code(op), x, y)
 }
 pub(crate) extern "C" fn h_powi(x: f64, n: i64) -> f64 {
-    rsdag::semantics::powi_f64(x, n as i32)
+    rsdag_graph::semantics::powi_f64(x, n as i32)
 }
 
 pub(crate) fn reduce_code(op: ReduceOp) -> u64 {
@@ -184,7 +184,7 @@ pub(crate) extern "C" fn h_sums(
     // a term reads before the call.
     hold_panic_past_emitted_frames(|| unsafe {
         let (slots, _, inputs) = layout_regions(l, work, inputs);
-        rsdag::tape::sums(d.terms, d.counts, d.dst as usize, slots, inputs)
+        rsdag_tape::tape::sums(d.terms, d.counts, d.dst as usize, slots, inputs)
     });
 }
 
@@ -194,7 +194,7 @@ pub(crate) extern "C" fn h_kernel(
     work: *mut f64,
     inputs: *const f64,
 ) {
-    use rsdag::semantics as s;
+    use rsdag_graph::semantics as s;
     let (l, d) = unsafe { (&*layout, &*d) };
     let (m, k, n) = (d.m as usize, d.k as usize, d.n as usize);
     // SAFETY: the code placed every operand, in the work array or the

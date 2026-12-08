@@ -1,18 +1,19 @@
 //! Per-binding variants against the full body: a device whose arms branch
 //! on its parameters (a polarity and a model level, each picking one of two
 //! chains of transcendental steps), `--n` instances, the main phase natively
-//! with the variants (`rsdag::variant`) and with both arms of every branch
+//! with the variants (`rsdag_tape::variant`) and with both arms of every branch
 //! computed. One CSV row per length of the chains.
 //!
 //!     cargo run --release -p rsdag-jit --example variants -- [--n <instances>]
 
-use rsdag::Program;
+use rsdag_tape::Program;
 mod common;
 use common::graph::sym;
 use common::per_call;
 
-use rsdag::{CmpOp, ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
+use rsdag_graph::{CmpOp, ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Tape;
 
 fn chain(g: &mut Graph<F64>, x: ExprId, n: usize, c: f64) -> ExprId {
     let mut y = x;
@@ -59,9 +60,9 @@ fn circuit(n: usize, arm: usize) -> (Graph<F64>, Vec<ExprId>, Vec<SymbolId>, Vec
 
 fn main_us(n: usize, arm: usize, variants: bool) -> f64 {
     let (g, roots, syms, pure) = circuit(n, arm);
-    let mut tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
-    tape.with_backend(&rsdag::BodyBackend {
-        variants: Some(rsdag::variant::VariantPolicy {
+    let mut tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
+    tape.with_backend(&rsdag_tape::BodyBackend {
+        variants: Some(rsdag_tape::variant::VariantPolicy {
             enabled: variants,
             ..Default::default()
         }),

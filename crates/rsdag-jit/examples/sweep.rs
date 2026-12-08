@@ -4,12 +4,13 @@
 //!
 //!     cargo run --release -p rsdag-jit --example sweep > docs/bench/data/ops.csv
 
-use rsdag::Program;
+use rsdag_tape::Program;
 mod common;
 use common::per_call;
-use rsdag::{Graph, Tape, F64};
+use rsdag_graph::{Graph, F64};
 use rsdag_jit::NativeTape;
 use rsdag_synth::{build, inputs, Spec, Vocabulary};
+use rsdag_tape::Tape;
 use std::time::Instant;
 fn main() {
     let _run = common::Run::new("sweep");
@@ -29,12 +30,12 @@ fn main() {
                 .width(64)
                 .smooth();
             let (roots, syms) = build(&mut g, &mut spec);
-            let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+            let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
             let best_of = 5;
             let t_t = (0..best_of)
                 .map(|_| {
                     let t = Instant::now();
-                    let _ = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+                    let _ = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
                     t.elapsed().as_secs_f64() * 1e9
                 })
                 .fold(f64::INFINITY, f64::min)

@@ -7,7 +7,7 @@
 //! callee-saved and so kept across host calls, then `d16` to `d31`.
 //!
 //! The exponential and the logarithm are instructions too (rsdag's own
-//! algorithm, its multiply-adds `fmadd`, as `rsdag::semantics::fused` has
+//! algorithm, its multiply-adds `fmadd`, as `rsdag_graph::semantics::fused` has
 //! them here): `x11` to `x15` and `d0` to `d7`, outside the cache, are
 //! their scratch, their constants and tables read from statics.
 //!
@@ -17,8 +17,8 @@
 
 use crate::constants::{PREFETCH_AHEAD_BYTES, PREFETCH_EVERY_BYTES};
 use crate::isa::*;
-use rsdag::node::{CmpOp, ReduceOp};
-use rsdag::semantics::exp_ln::*;
+use rsdag_graph::node::{CmpOp, ReduceOp};
+use rsdag_graph::semantics::exp_ln::*;
 
 const WORK: u32 = 19;
 const INPUTS: u32 = 20;

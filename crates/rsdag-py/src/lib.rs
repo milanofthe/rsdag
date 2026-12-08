@@ -15,7 +15,7 @@
 //! through the buffer protocol and evaluates on per-thread buffers without
 //! leaving Rust.
 
-use rsdag::Program as _;
+use rsdag_tape::Program as _;
 mod constants;
 
 use std::cell::RefCell;
@@ -30,14 +30,15 @@ use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyList, PyTuple};
 
-use rsdag::{
+use rsdag_graph::{
     BinOp, CmpOp, Elementary, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, SymbolId,
-    Tape, UnaryOp, F64,
+    UnaryOp, F64,
 };
+use rsdag_tape::Tape;
 
 struct Traced {
     graph: RefCell<Graph<F64>>,
-    cache: rsdag::Cache,
+    cache: rsdag_tape::Cache,
     func_by_program_id: RefCell<HashMap<u64, FuncId>>,
 }
 
@@ -225,7 +226,7 @@ impl Tracer {
         let g = self.g.graph.borrow();
         let mut budget = REPR_NODES;
         if tree_fits_budget(&g, self.id, &mut budget) {
-            format!("Tracer({})", rsdag::to_string(&g, self.id))
+            format!("Tracer({})", rsdag_graph::to_string(&g, self.id))
         } else {
             format!("Tracer(#{}, over {REPR_NODES} nodes)", self.id.0)
         }
@@ -339,7 +340,7 @@ impl Tracer {
     }
     /// The expression as text.
     pub fn expr(&self) -> String {
-        rsdag::to_string(&self.g.graph.borrow(), self.id)
+        rsdag_graph::to_string(&self.g.graph.borrow(), self.id)
     }
 }
 
@@ -350,7 +351,7 @@ impl Scope {
         Scope {
             g: Rc::new(Traced {
                 graph: RefCell::new(Graph::new()),
-                cache: rsdag::Cache::new(),
+                cache: rsdag_tape::Cache::new(),
                 func_by_program_id: RefCell::default(),
             }),
             inputs: Vec::new(),
@@ -399,7 +400,7 @@ impl Scope {
         let wrt = self.wrt_symbols(&wrt)?;
         let mut g = self.g.graph.borrow_mut();
         let zero = g.zero();
-        let rows = rsdag::sparse_jacobian(&mut g, &ids, &wrt);
+        let rows = rsdag_graph::sparse_jacobian(&mut g, &ids, &wrt);
         let mut flat: Vec<ExprId> = Vec::with_capacity(ids.len() * wrt.len());
         for row in rows {
             let mut dense = vec![zero; wrt.len()];
@@ -422,7 +423,7 @@ impl Scope {
     ) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
         let wrt = self.wrt_symbols(&wrt)?;
-        let jac = rsdag::Coo::jacobian(&mut self.g.graph.borrow_mut(), &ids, &wrt);
+        let jac = rsdag_graph::Coo::jacobian(&mut self.g.graph.borrow_mut(), &ids, &wrt);
         let mut p = self.program(&jac.vals);
         p.sparse_jacobian_pattern = Some((jac.rows, jac.cols));
         Ok(p)
@@ -433,7 +434,7 @@ impl Scope {
     pub fn gradient(&self, output: &Tracer, wrt: Vec<usize>) -> PyResult<Program> {
         let wrt = self.wrt_symbols(&wrt)?;
         let mut g = self.g.graph.borrow_mut();
-        let grad = rsdag::gradient(&mut g, output.id, &wrt);
+        let grad = rsdag_graph::gradient(&mut g, output.id, &wrt);
         drop(g);
         Ok(self.program(&grad))
     }
@@ -446,7 +447,7 @@ impl Scope {
 impl Scope {
     fn program(&self, roots: &[ExprId]) -> Program {
         let mut g = self.g.graph.borrow_mut();
-        let mut s = rsdag::Scope::new(&mut g, "program");
+        let mut s = rsdag_graph::Scope::new(&mut g, "program");
         for &x in &self.inputs {
             s.param(x, ParamRole::Free);
         }
@@ -604,7 +605,7 @@ impl Program {
             symbolic: None,
         }
     }
-    fn backend(&self) -> &dyn rsdag::Program {
+    fn backend(&self) -> &dyn rsdag_tape::Program {
         match self.native.get() {
             Some(n) => n,
             None => &self.tape,
@@ -710,7 +711,7 @@ impl Dispatch {
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
-        rsdag::scratch::with(|s: &mut Scratch| {
+        rsdag_graph::scratch::with(|s: &mut Scratch| {
             if let Err(e) = gather_all(args, s) {
                 if slf.call_method1("_traced", (args,))?.is_truthy()? {
                     return slf.call_method1("_compose", args);
@@ -811,7 +812,7 @@ impl Program {
         args: &Bound<'py, PyTuple>,
         out: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        rsdag::scratch::with(|s: &mut Scratch| {
+        rsdag_graph::scratch::with(|s: &mut Scratch| {
             gather_all(args, s)?;
             self.run(py, s)?;
             emit(py, &s.out, out)
@@ -845,7 +846,9 @@ impl Program {
                 Some(n) => n.eval_many(&ins, n_in, &mut all),
                 None => {
                     let mut work = vec![0.0; self.tape.work_len()];
-                    rsdag::Program::eval_many_into(&self.tape, &ins, n_in, &mut work, &mut all);
+                    rsdag_tape::Program::eval_many_into(
+                        &self.tape, &ins, n_in, &mut work, &mut all,
+                    );
                 }
             }
             all
@@ -969,21 +972,21 @@ fn solve(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<Tracer>> {
 }
 
 fn lent<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Send) -> PyResult<R> {
-    let pool = rsdag::parallel::held(DEFAULT_THREADS)?;
-    Ok(py.detach(|| rsdag::parallel::install(pool, f)))
+    let pool = rsdag_tape::parallel::held(DEFAULT_THREADS)?;
+    Ok(py.detach(|| rsdag_tape::parallel::install(pool, f)))
 }
 
 /// Set the number of worker threads every later evaluation runs on (`0`:
 /// one per logical core). The results do not depend on it.
 #[pyfunction]
 fn set_threads(threads: usize) -> PyResult<()> {
-    Ok(rsdag::parallel::hold(threads)?)
+    Ok(rsdag_tape::parallel::hold(threads)?)
 }
 
 /// The number of worker threads the evaluations run on.
 #[pyfunction]
 fn threads() -> PyResult<usize> {
-    Ok(rsdag::parallel::held(DEFAULT_THREADS)?.threads())
+    Ok(rsdag_tape::parallel::held(DEFAULT_THREADS)?.threads())
 }
 
 #[pymodule]

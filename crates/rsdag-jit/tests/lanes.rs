@@ -4,14 +4,15 @@
 //! special values (NaN, infinities, signed zeros) and for a batch that does
 //! not fill its last block of lanes; the prolog's states included.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::{same_bits, sym};
 
-use rsdag::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
-use rsdag::Program;
-use rsdag::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
+use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
+use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
 use rsdag_jit::{Lanes, NativeTape, Options};
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 const UNARY: [UnaryOp; 26] = [
     UnaryOp::Exp,
@@ -149,7 +150,7 @@ fn inputs(n: usize, shift: usize) -> Vec<f64> {
 fn lanes_are_the_scalar_code_for_every_op_and_value() {
     for n in [2usize, 3, 7] {
         let (g, roots, syms, pure) = program(n);
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
         let native = native(&tape);
         for shift in 0..SPECIAL.len() {
             let x = inputs(n, shift);
@@ -180,7 +181,7 @@ fn lanes_are_the_scalar_code_for_every_op_and_value() {
 fn lanes_without_state_are_the_scalar_code() {
     let n = 5;
     let (g, roots, syms, _) = program(n);
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     let native = native(&tape);
     for shift in 0..SPECIAL.len() {
         let x = inputs(n, shift);

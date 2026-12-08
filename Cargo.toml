@@ -1,16 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/rsdag", "crates/rsdag-jit", "crates/rsdag-py", "crates/rsdag-synth"]
+members = ["crates/rsdag-graph", "crates/rsdag-tape", "crates/rsdag-jit", "crates/rsdag-py", "crates/rsdag-synth"]
 
 [workspace.package]
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["Milan Rother"]
 repository = "https://github.com/milanofthe/rsdag"
 
 [workspace.dependencies]
-rsdag = { path = "crates/rsdag", version = "5.0.0" }
+rsdag-graph = { path = "crates/rsdag-graph", version = "6.0.0" }
+rsdag-tape = { path = "crates/rsdag-tape", version = "6.0.0" }
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"

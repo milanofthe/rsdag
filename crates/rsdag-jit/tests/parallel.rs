@@ -2,15 +2,16 @@
 //! installed pool, bit for bit as serially and as the interpreter: prologs,
 //! main phases over the instances' states, and calls without state.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::{bits, pool, sym};
 
-use rsdag::Program;
+use rsdag_tape::Program;
 
-use rsdag::parallel::{self};
-use rsdag::{ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, F64};
 use rsdag_jit::{NativeTape, Options};
+use rsdag_tape::parallel::{self};
+use rsdag_tape::Tape;
 
 const N: usize = 96;
 
@@ -73,7 +74,7 @@ fn inputs() -> Vec<f64> {
 #[test]
 fn a_split_native_program_on_a_pool_is_the_serial_one() {
     let (g, roots, syms, pure) = ring();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
     assert!(!tape.stages().is_empty());
     let native = NativeTape::compile(&tape).expect("native code");
     let x = inputs();
@@ -101,7 +102,7 @@ fn a_split_native_program_on_a_pool_is_the_serial_one() {
 #[test]
 fn native_calls_without_state_on_a_pool_are_the_serial_ones() {
     let (g, roots, syms, _) = ring();
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     let native = NativeTape::compile(&tape).expect("native code");
     let x = inputs();
     let (mut w, mut serial) = (Vec::new(), Vec::new());
@@ -114,7 +115,7 @@ fn native_calls_without_state_on_a_pool_are_the_serial_ones() {
 #[test]
 fn a_stage_across_chunks_is_the_serial_one() {
     let (g, roots, syms, pure) = ring();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
     let x = inputs();
     let (mut w, mut out) = (Vec::new(), Vec::new());
     tape.eval_prolog(&x, &mut w);
