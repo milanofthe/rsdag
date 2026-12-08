@@ -207,7 +207,7 @@ mod flow;
 mod scatter;
 
 pub(crate) use calls::Deps;
-pub(crate) use flow::{non_diff_prefix, Join, Set, Through};
+pub(crate) use flow::{non_diff_prefix, Cone, Join, Set, Through};
 pub(crate) use scatter::{Part, Placed, Read, Scatter};
 pub use scatter::{Placement, NO_ENTRY};
 

@@ -8,8 +8,9 @@ use crate::field::Field;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::func::{FuncId, OutputId};
-use crate::graph::{non_diff_prefix, Graph, Join, NodeTable, Set, Through};
+use crate::graph::{non_diff_prefix, Cone, Graph, Join, NodeTable, Set, Through};
 use crate::node::{ArgList, BinOp, CmpOp, ExprId, Node, ReduceOp, ScatterId, SymbolId, UnaryOp};
+use crate::scratch::Pooled;
 
 /// Derivative of `expr` with respect to the symbol `wrt`.
 pub fn differentiate<K: Field>(ctx: &mut Graph<K>, expr: ExprId, wrt: SymbolId) -> ExprId {
@@ -325,27 +326,6 @@ pub(crate) fn carrying<K: Field>(ctx: &Graph<K>, e: ExprId, out: &mut Vec<ExprId
     }
 }
 
-fn topological_cone<K: Field>(
-    ctx: &Graph<K>,
-    root: ExprId,
-    seen: &mut NodeTable<u32>,
-) -> Vec<ExprId> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    let mut ops = Vec::new();
-    while let Some(e) = stack.pop() {
-        if !seen.contains(e) {
-            seen.set(e, 0);
-            out.push(e);
-            carrying(ctx, e, &mut ops);
-            debug_assert!(ops.iter().all(|&c| c < e));
-            stack.extend_from_slice(&ops);
-        }
-    }
-    out.sort_unstable();
-    out
-}
-
 pub(crate) fn forward<K: Field>(
     ctx: &mut Graph<K>,
     roots: &[ExprId],
@@ -355,40 +335,34 @@ pub(crate) fn forward<K: Field>(
     calls: &mut CallOperands,
 ) -> Vec<ExprId> {
     let zero = ctx.zero();
-    let mut stack: Vec<(ExprId, bool)> =
-        Vec::with_capacity(crate::constants::FORWARD_STACK_CAPACITY);
-    stack.extend(roots.iter().rev().map(|&r| (r, false)));
-    let mut ops = Vec::new();
-    while let Some((e, expanded)) = stack.pop() {
-        let differentiated_already = memo.get(e).is_some();
-        if differentiated_already {
-            continue;
-        }
-        if expanded {
-            let d = tangent(ctx, e, wrt, memo, calls);
-            memo.set(e, d);
-        } else {
-            stack.push((e, true));
-            match *ctx.node(e) {
+    let mut fixed: Pooled<Vec<ExprId>> = Pooled::take_uncleared();
+    fixed.clear();
+    let cone = {
+        let (g, memo) = (&*ctx, &*memo);
+        let operands = |e: ExprId, ops: &mut Vec<ExprId>| {
+            if memo.get(e).is_some() {
+                return;
+            }
+            match *g.node(e) {
                 Node::Call(o, l) => {
-                    ops.clear();
-                    ops.extend(calls.live_operands(ctx, e, o, l).iter().map(|&(_, c)| c));
+                    ops.extend(calls.live_operands(g, e, o, l).iter().map(|&(_, c)| c))
                 }
                 Node::Scatter(s, t) => {
-                    ops.clear();
-                    ops.extend(calls.live_terms(ctx, e, s, t).iter().map(|&(_, _, c)| c));
+                    ops.extend(calls.live_terms(g, e, s, t).iter().map(|&(_, _, c)| c))
                 }
-                _ => carrying(ctx, e, &mut ops),
+                _ => carrying(g, e, ops),
             }
-            for &c in ops.iter().rev() {
-                if memo.get(c).is_none() {
-                    if moves(c) {
-                        stack.push((c, false));
-                    } else {
-                        memo.set(c, zero);
-                    }
-                }
-            }
+            fixed.extend(ops.iter().filter(|&&c| memo.get(c).is_none() && !moves(c)));
+        };
+        g.cone_by(roots, operands, |c| memo.get(c).is_none() && moves(c))
+    };
+    for &c in fixed.iter() {
+        memo.set(c, zero);
+    }
+    for &e in cone.nodes.iter() {
+        if memo.get(e).is_none() {
+            let d = tangent(ctx, e, wrt, memo, calls);
+            memo.set(e, d);
         }
     }
     roots
@@ -924,12 +898,9 @@ pub fn vjp<K: Field>(
 /// be differentiated again.
 pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Vec<ExprId> {
     let _s = rsprobe::scope!("gradient");
-    let mut pos = NodeTable::new(ctx.len());
-    let nodes = topological_cone(ctx, f, &mut pos);
-    for (k, &e) in nodes.iter().enumerate() {
-        pos.set(e, k as u32);
-    }
-    let at = |e: ExprId| pos.get(e).expect("in the cone") as usize;
+    let cone = (ctx.cone_by(&[f], |e, ops| carrying(ctx, e, ops), |_| true)).in_arena_order();
+    let nodes = &cone.nodes;
+    let at = |e: ExprId| cone.pos(e);
     let wanted: rustc_hash::FxHashSet<SymbolId> = wrt.iter().copied().collect();
     let mut active = vec![false; nodes.len()];
     let mut ops = Vec::new();
@@ -987,7 +958,7 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
             let sweep = Sweep {
                 act: &act,
                 at: &at,
-                pos: &pos,
+                cone: &cone,
             };
             let a = (a_bar, gated);
             sweep_node(ctx, e, a, &sweep, &mut adj, &mut sym_adj, &mut pending);
@@ -1143,7 +1114,7 @@ fn scaled<K: Field>(ctx: &mut Graph<K>, (a_bar, gated): (ExprId, bool), p: ExprI
 struct Sweep<'s> {
     act: &'s dyn Fn(ExprId) -> bool,
     at: &'s dyn Fn(ExprId) -> usize,
-    pos: &'s NodeTable<u32>,
+    cone: &'s Cone,
 }
 
 fn sweep_node<K: Field>(
@@ -1156,7 +1127,7 @@ fn sweep_node<K: Field>(
     pending: &mut HashMap<CallSite, Vec<CarriedAdjoint>>,
 ) {
     let (a_bar, gated) = a;
-    let (act, at, pos) = (sweep.act, sweep.at, sweep.pos);
+    let (act, at, cone) = (sweep.act, sweep.at, sweep.cone);
     let zero = ctx.zero();
     let push_gated_as_node = |adj: &mut Adjoints, child: ExprId, term: ExprId| {
         adj.push(at(child), term, gated);
@@ -1298,10 +1269,10 @@ fn sweep_node<K: Field>(
                     x_bar[k] = if xk == e {
                         a_bar
                     } else {
-                        match pos.get(xk) {
+                        match cone.find(xk) {
                             Some(p) => {
-                                let t = std::mem::take(&mut adj.terms[p as usize]);
-                                rhs_gated |= adj.gated[p as usize];
+                                let t = std::mem::take(&mut adj.terms[p]);
+                                rhs_gated |= adj.gated[p];
                                 ctx.reduce(ReduceOp::Sum, t)
                             }
                             None => zero,
