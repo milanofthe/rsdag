@@ -9,7 +9,7 @@ use common::{cells, pool, same};
 
 use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::{parallel, Adaptive, Graph, Policy, Program, Tape, F64};
-use rsdag_jit::NativeTape;
+use rsdag_jit::{Batch, NativeTape, Options};
 
 #[test]
 fn both_backends_through_one_interface() {
@@ -64,8 +64,14 @@ fn native_phases_and_the_adaptive_program_do_not_allocate_once_warm() {
     let c = cells(64, 16);
     let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
     let ins: Vec<f64> = (0..c.syms.len()).map(|k| 0.2 + 0.01 * k as f64).collect();
-    {
-        let native = NativeTape::compile(&tape).expect("native");
+    let batched = Options {
+        batch: Batch::Always,
+        ..Options::default()
+    };
+    for native in [
+        NativeTape::compile(&tape).expect("native"),
+        NativeTape::compile_opts(&tape, &batched, &[]).expect("native"),
+    ] {
         let mut work = vec![0.0; native.work_len()];
         let mut out = vec![0.0; native.out_len()];
         native.eval_into(&ins, &mut work, &mut out);

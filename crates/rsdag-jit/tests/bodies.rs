@@ -5,7 +5,7 @@
 
 #[path = "../../rsdag/tests/common/mod.rs"]
 mod common;
-use common::{same, symbol_of};
+use common::{pool, same, symbol_of};
 
 use rsdag::Program;
 use rsdag::{ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
@@ -67,7 +67,7 @@ fn a_parallel_batch_is_the_serial_loop() {
         let row: Vec<f64> = (0..n).map(|i| 0.1 + (i % 9) as f64 * 0.07).collect();
         let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         ser.eval(&row, &mut w1, &mut o1);
-        par.eval(&row, &mut w2, &mut o2);
+        rsdag::parallel::install_lent(pool(4), || par.eval(&row, &mut w2, &mut o2));
         assert!(same(&o1, &o2), "n = {n}");
     }
 }

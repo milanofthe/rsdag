@@ -1,10 +1,10 @@
-//! `eval_many` is `eval` per instance on the rayon pool: the same outputs,
+//! `eval_many` is `eval` per instance on the lent pool: the same outputs,
 //! in instance order, for any number of instances including none. The
 //! serial `Program::eval_many_into` is the same on either backend.
 
 #[path = "../../rsdag/tests/common/mod.rs"]
 mod common;
-use common::same;
+use common::{pool, same};
 
 use rsdag::synth::{cases, Spec, Vocabulary};
 use rsdag::Program;
@@ -23,7 +23,7 @@ fn eval_many_is_eval_per_instance() {
         let stride = case.rows[0].len();
         let flat: Vec<f64> = case.rows.iter().flatten().copied().collect();
         let mut many = Vec::new();
-        native.eval_many(&flat, stride, &mut many);
+        rsdag::parallel::install_lent(pool(4), || native.eval_many(&flat, stride, &mut many));
         let (mut w, mut o) = (Vec::new(), Vec::new());
         for (i, row) in case.rows.iter().enumerate() {
             native.eval(row, &mut w, &mut o);

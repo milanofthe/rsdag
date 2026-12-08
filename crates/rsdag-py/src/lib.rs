@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use constants::{DETACH_OPS, REPR_NODES};
+use constants::{DEFAULT_THREADS, DETACH_OPS, REPR_NODES};
 use pyo3::basic::CompareOp;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
@@ -629,7 +629,7 @@ impl Program {
         } = s;
         let mut run = || p.eval_into(ins, work, vals);
         if self.tape.n_ops() >= DETACH_OPS {
-            py.detach(run);
+            lent(py, run)?;
         } else {
             run();
         }
@@ -837,7 +837,7 @@ impl Program {
                 self.n_in
             )));
         }
-        let all = py.detach(|| {
+        let all = lent(py, || {
             let mut all = vec![0.0; ins.len() / n_in * self.n_out];
             match self.native.get() {
                 Some(n) => n.eval_many(&ins, n_in, &mut all),
@@ -848,7 +848,7 @@ impl Program {
             }
             all
         });
-        emit(py, &all, out)
+        emit(py, &all?, out)
     }
     /// Compile the tape to native code; evaluation switches over. A large
     /// batch of function-body calls runs on the thread pool.
@@ -966,6 +966,24 @@ fn solve(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<Tracer>> {
     Ok(xs.into_iter().map(|id| t.wrap(id)).collect())
 }
 
+fn lent<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Send) -> PyResult<R> {
+    let pool = rsdag::parallel::held(DEFAULT_THREADS)?;
+    Ok(py.detach(|| rsdag::parallel::install(pool, f)))
+}
+
+/// Set the number of worker threads every later evaluation runs on (`0`:
+/// one per logical core). The results do not depend on it.
+#[pyfunction]
+fn set_threads(threads: usize) -> PyResult<()> {
+    Ok(rsdag::parallel::hold(threads)?)
+}
+
+/// The number of worker threads the evaluations run on.
+#[pyfunction]
+fn threads() -> PyResult<usize> {
+    Ok(rsdag::parallel::held(DEFAULT_THREADS)?.threads())
+}
+
 #[pymodule]
 fn _rsdag(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scope>()?;
@@ -976,5 +994,7 @@ fn _rsdag(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(matmul, m)?)?;
     m.add_function(wrap_pyfunction!(reduce, m)?)?;
     m.add_function(wrap_pyfunction!(solve, m)?)?;
+    m.add_function(wrap_pyfunction!(set_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(threads, m)?)?;
     Ok(())
 }

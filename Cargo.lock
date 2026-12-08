@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "rspool"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rspool?rev=8187e0d#8187e0d98e54908d7961508fc85821cbd6d30fc6"
+source = "git+https://github.com/milanofthe/rspool?rev=3ab4a80#3ab4a8094149ea136bdf08408822ee1d37c6b3f0"
 dependencies = [
  "rayon",
  "rsprobe",

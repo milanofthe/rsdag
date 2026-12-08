@@ -152,8 +152,8 @@ runner (`tape::calls`).
 
 A multiply-instantiated model is one function and one call per instance.
 The body is compiled once; calls with the same shape lower to one kernel op
-that runs the body over all instances, serially or on the current rayon
-pool as `rsdag_jit::Options::batch` says.
+that runs the body over all instances, serially or on the lent pool as
+`rsdag_jit::Options::batch` says.
 
 On x86-64 a batch also runs in lanes: the body compiled once more per
 width over several instances at once, one in each lane of every vector

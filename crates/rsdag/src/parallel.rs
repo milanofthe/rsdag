@@ -22,7 +22,7 @@
 //! threads and one cost model with them.
 
 pub use rspool::{
-    chunks_mut, current, dispatch, in_piece, install, install_lent, map, map_init, ranges,
-    ranges_init, run_rated, threads, width, Disjoint, Dispatch, Go, Here, Lent, Piece, Place, Pool,
-    Rate, Serial, Spawn, Task, Work, Workers, GAIN, SPIN,
+    chunks_mut, current, dispatch, held, hold, in_piece, install, install_lent, map, map_init,
+    ranges, ranges_init, run_rated, threads, width, Disjoint, Dispatch, Go, Here, Lent, Piece,
+    Place, Pool, Rate, Serial, Spawn, Task, Work, Workers, GAIN, SPIN,
 };
