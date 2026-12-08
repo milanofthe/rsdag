@@ -333,20 +333,6 @@ impl Function {
         self.extern_body.as_ref()
     }
 
-    pub(crate) fn body_leading<K: crate::field::Field>(
-        &self,
-        ctx: &crate::graph::Graph<K>,
-        out: u32,
-        e: ExprId,
-    ) -> (Body, u32) {
-        let mut roots = Vec::new();
-        let mut slot_of = vec![None; self.outputs.len()];
-        let slot = push_root(&mut roots, &mut slot_of, out, e);
-        let all: Vec<u32> = (0..self.outputs.len() as u32).collect();
-        self.push_expr_roots(&all, &mut roots, &mut slot_of);
-        (self.interpreted_body(ctx, roots, slot_of), slot)
-    }
-
     pub(crate) fn body_for<K: crate::field::Field>(
         &self,
         ctx: &crate::graph::Graph<K>,

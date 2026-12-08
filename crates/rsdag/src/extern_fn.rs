@@ -180,18 +180,6 @@ pub trait ExternBundle: Send + Sync {
     /// Number of outputs this bundle writes.
     fn n_outputs(&self) -> usize;
 
-    /// Evaluate all outputs from the arguments. `out` has length
-    /// [`n_outputs`](Self::n_outputs); `args` holds one value per boundary
-    /// input, in input order.
-    ///
-    /// The default routes through [`call_into`](Self::call_into) with a
-    /// thread-local buffer, for callers that have none of their own; a
-    /// caller in an inner loop holds one buffer per bundle and calls
-    /// `call_into` directly.
-    fn call(&self, args: &[f64], out: &mut [f64]) {
-        crate::scratch::with_len(self.work_len(), 0.0, |w| self.call_into(args, w, out));
-    }
-
     /// Scratch values [`call_into`](Self::call_into) needs; `0` for a bundle
     /// that keeps none (an opaque body with its own state, a native one).
     fn work_len(&self) -> usize {
@@ -217,8 +205,9 @@ pub trait ExternBundle: Send + Sync {
         1
     }
 
-    /// [`call`](Self::call) over a work buffer the caller owns: the form a
-    /// solver drives per instance per iteration, with nothing allocated and
+    /// Evaluate all outputs from the arguments (`args`, one value per
+    /// boundary input, in input order) into `out` ([`n_outputs`](Self::n_outputs)
+    /// values), over a work buffer the caller owns: nothing allocated and
     /// nothing hidden in a thread-local.
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]);
 
@@ -282,17 +271,18 @@ pub trait ExternBundle: Send + Sync {
 
     /// Evaluate `n_groups` independent argument groups at once (instance
     /// batching): `args` is group-major (`n_groups * n_args`), `out` likewise
-    /// (`n_groups * n_outputs`). The default loops over [`call`](Self::call);
+    /// (`n_groups * n_outputs`). The default loops over
+    /// [`call_into`](Self::call_into);
     /// implementations may evaluate the groups as SIMD lanes -- results must
     /// stay bit-identical to the sequential loop.
     fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
         let n_out = self.n_outputs();
-        for g in 0..n_groups {
-            self.call(
-                &args[g * n_args..(g + 1) * n_args],
-                &mut out[g * n_out..(g + 1) * n_out],
-            );
-        }
+        crate::scratch::with_len(self.work_len(), 0.0, |w| {
+            for g in 0..n_groups {
+                let a = &args[g * n_args..(g + 1) * n_args];
+                self.call_into(a, w, &mut out[g * n_out..(g + 1) * n_out]);
+            }
+        });
     }
     /// The arguments [`main_into`](Self::main_into) reads, ascending, when
     /// it reads only some: the others need not be passed per evaluation
