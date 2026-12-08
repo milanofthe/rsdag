@@ -3,12 +3,13 @@
 //!
 //!     cargo run --release -p rsdag-jit --example bench
 
-use rsdag::Program;
+use rsdag_tape::Program;
 mod common;
 use common::per_call;
-use rsdag::{ExprId, Graph, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, SymbolId, F64};
 use rsdag_jit::NativeTape;
 use rsdag_synth::{build, inputs, Spec, Vocabulary};
+use rsdag_tape::Tape;
 use std::time::Instant;
 
 fn lorenz(g: &mut Graph<F64>) -> (Vec<ExprId>, Vec<SymbolId>) {
@@ -45,7 +46,7 @@ fn synthetic(seed: u64, steps: usize, vocab: Vocabulary) -> (Tape, Vec<f64>) {
         .width(64)
         .smooth();
     let (roots, syms) = build(&mut g, &mut spec);
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     let row = inputs(&mut spec.rng(), syms.len());
     (tape, row)
 }
@@ -74,7 +75,7 @@ fn main() {
     let _run = common::Run::new("bench");
     let mut g: Graph<F64> = Graph::new();
     let (roots, syms) = lorenz(&mut g);
-    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     row("lorenz", &tape, &[1.0, 1.0, 1.0]);
     for (name, vocab) in [
         ("ring", Vocabulary::Ring),

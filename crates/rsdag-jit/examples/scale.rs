@@ -25,17 +25,18 @@
 //!     cargo run --release -p rsdag-jit --example scale -- [--gates <n>] [--card <n>] [--placed once|flat|both]
 //!         [--bind] [--inline]
 
-use rsdag::Program;
+use rsdag_tape::Program;
 mod common;
 use common::graph::sym;
 use common::per_call;
 use std::time::Instant;
 
-use rsdag::{
+use rsdag_graph::{
     sparse_jacobian, Bound, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, Scope,
-    SymbolId, Tape, F64,
+    SymbolId, F64,
 };
 use rsdag_jit::NativeTape;
+use rsdag_tape::Tape;
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -246,8 +247,8 @@ fn run(gates: usize, card: usize, once: bool, bind: bool, inline_first: bool) {
         .collect();
     let pure: Vec<bool> = (0..syms.len()).map(|k| k >= states.len()).collect();
     let t = Instant::now();
-    let tape_f = Tape::compile_split(&g, res, &syms, &pure, &rsdag::Cache::new());
-    let tape_j = Tape::compile_split(&g, jac, &syms, &pure, &rsdag::Cache::new());
+    let tape_f = Tape::compile_split(&g, res, &syms, &pure, &rsdag_tape::Cache::new());
+    let tape_j = Tape::compile_split(&g, jac, &syms, &pure, &rsdag_tape::Cache::new());
     let tapes = ms(t);
     let t = Instant::now();
     let nat_f = NativeTape::compile(&tape_f).expect("native code");

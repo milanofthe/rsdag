@@ -1,21 +1,29 @@
 //! The native backend over a reused, larger or poisoned work buffer: the
 //! same result as over a fresh one.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::sine_series;
 
-use rsdag::Program;
-use rsdag::{Graph, Tape, F64};
+use rsdag_graph::{Graph, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn a_reused_buffer_gives_the_fresh_result() {
     let mut g: Graph<F64> = Graph::new();
     let (big, syms) = sine_series(&mut g, 300);
     let (small, _) = sine_series(&mut g, 7);
-    let big_tape = Tape::compile_split(&g, &[big], &syms, &[true, false], &rsdag::Cache::new());
-    let small_tape = Tape::compile_split(&g, &[small], &syms, &[true, false], &rsdag::Cache::new());
+    let big_tape =
+        Tape::compile_split(&g, &[big], &syms, &[true, false], &rsdag_tape::Cache::new());
+    let small_tape = Tape::compile_split(
+        &g,
+        &[small],
+        &syms,
+        &[true, false],
+        &rsdag_tape::Cache::new(),
+    );
     let big_native = NativeTape::compile(&big_tape).expect("compile");
     let small_native = NativeTape::compile(&small_tape).expect("compile");
     let inputs: [f64; 2] = [0.3, 0.7];

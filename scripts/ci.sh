@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TERM_COLOR=always
-FEATURES='rsdag/synth rsdag/serde'
+FEATURES='rsdag-graph/serde'
 STABLE_BIN=$(dirname "$(rustup which cargo --toolchain stable)")
 export PATH="$STABLE_BIN:$PATH"
 CARGO=cargo
@@ -13,18 +13,18 @@ for probe in "" rsprobe/on; do
     run $CARGO test --workspace --exclude rsdag-py --features "$FEATURES $probe"
 done
 test_sse2() {
-    RSDAG_SSE2=1 run $CARGO test -p rsdag-jit --features rsdag/synth
-    RSDAG_SSE2=1 run $CARGO test -p rsdag --features synth --test simd_kernels
+    RSDAG_SSE2=1 run $CARGO test -p rsdag-jit
+    RSDAG_SSE2=1 run $CARGO test -p rsdag-tape --test simd_kernels
 }
 test_sse2
-run $CARGO clippy -p rsdag --all-targets -- -D warnings
-RUSTDOCFLAGS='-D warnings' run $CARGO doc --no-deps --workspace --exclude rsdag-py --features "$FEATURES rsdag/exact"
+run $CARGO clippy -p rsdag-graph -p rsdag-tape --all-targets -- -D warnings
+RUSTDOCFLAGS='-D warnings' run $CARGO doc --no-deps --workspace --exclude rsdag-py --features "$FEATURES rsdag-graph/exact"
 for f in "" exact serde exact,serde; do
-    run $CARGO clippy -p rsdag --lib --no-default-features --features "$f" -- -D warnings
+    run $CARGO clippy -p rsdag-graph --lib --no-default-features --features "$f" -- -D warnings
 done
 check_wasm() {
     for probe in "" ,rsprobe/on; do
-        run $CARGO build --release -p rsdag --example wasm_probe --target wasm32-unknown-unknown --features "exact,serde$probe"
+        run $CARGO build --release -p rsdag-tape --example wasm_probe --target wasm32-unknown-unknown --features "rsdag-graph/exact,rsdag-graph/serde$probe"
         run python3 scripts/wasm_imports.py target/wasm32-unknown-unknown/release/examples/wasm_probe.wasm
     done
 }

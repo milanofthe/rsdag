@@ -5,9 +5,10 @@
 //! code multiplies the powers out inline up to a bound and calls the host
 //! beyond it; both agree with the reference.
 
-use rsdag::Program;
-use rsdag::{Graph, Node, Tape, F64};
+use rsdag_graph::{Graph, Node, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn integer_powers_agree_with_the_reference_natively() {
@@ -36,7 +37,7 @@ fn integer_powers_agree_with_the_reference_natively() {
         .iter()
         .map(|&n| g.pow_i(x, n))
         .collect();
-    let tape = Tape::compile(&g, &roots, &[s], &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &roots, &[s], &rsdag_tape::Cache::new());
     let native = NativeTape::compile(&tape).expect("native code");
     for &v in &xs {
         let (mut w, mut o) = (Vec::new(), Vec::new());
@@ -44,17 +45,17 @@ fn integer_powers_agree_with_the_reference_natively() {
         let (mut wn, mut on) = (Vec::new(), Vec::new());
         native.eval(&[v], &mut wn, &mut on);
         for (k, &n) in ns_across_the_inline_limit.iter().enumerate() {
-            let r = rsdag::semantics::powi_f64(v, n as i32);
+            let r = rsdag_graph::semantics::powi_f64(v, n as i32);
             let same = |a: f64| a.to_bits() == r.to_bits() || (a.is_nan() && r.is_nan());
             assert!(same(o[k]), "interpreter {v:e}^{n}");
             assert!(same(on[k]), "native {v:e}^{n}: {:e} vs {r:e}", on[k]);
         }
         assert_eq!(
-            rsdag::semantics::powi_f64(v, -1).to_bits(),
+            rsdag_graph::semantics::powi_f64(v, -1).to_bits(),
             (1.0 / v).to_bits()
         );
         assert_eq!(
-            rsdag::semantics::powi_f64(v, 2).to_bits(),
+            rsdag_graph::semantics::powi_f64(v, 2).to_bits(),
             (v * v).to_bits()
         );
     }

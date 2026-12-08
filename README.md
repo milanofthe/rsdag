@@ -24,37 +24,41 @@ NOTICE); for a commercial license contact info@milanrother.com.
 
 ## Crates
 
-- `rsdag`: `Graph<K: Field>` (exact rationals or `f64`), functions with
-  calls and roles, bindings (`Graph::bind`), composition (`Graph::import`,
-  hierarchies compiled through templates),
-  `Scope`, `Module` (serialization), `differentiate`,
-  `gradient` (reverse mode), `vjp`, `sparse_jacobian` (and its
-  coordinate form `Coo`), `affine_in`, `substitute`, `Elementary` (the
-  functions a frontend calls by name), `Tape`
-  (interpreter, choice specialization, instance batching, `Gemv`, `Gemm`
-  and dense `Solve` kernels, prolog/main split), `semantics` (the reference
-  arithmetic), `parallel` (a program's independent calls on a pool,
-  `Workers`), `dot` (a graph's DAG as data for a viewer).
+- `rsdag-graph`: `Graph<K: Field>` (exact rationals or `f64`), functions
+  with calls and roles, bindings (`Graph::bind`), composition
+  (`Graph::import`), scatters, `Scope`, `Module` (serialization),
+  `differentiate`, `gradient` (reverse mode), `vjp`, `sparse_jacobian` (and
+  its coordinate form `Coo`), `affine_in`, `substitute`, `Elementary` (the
+  functions a frontend calls by name), `ExternBundle` (the body of an extern
+  function), `semantics` (the reference arithmetic and its kernels), `dot`
+  (a graph's DAG as data for a viewer).
+- `rsdag-tape`: `Tape` (compiler and interpreter, hierarchies compiled
+  through templates, choice specialization, instance batching, `Gemv`,
+  `Gemm` and dense `Solve` kernels, prolog/main split), `Cache` (the
+  compiled bodies of a graph's functions, which its tapes share),
+  `Adaptive`, `parallel` (a program's independent calls on the lent pool).
 - `rsdag-jit`: `NativeTape`, machine code for AArch64 and x86-64 on Linux,
   macOS and Windows; function bodies compiled once and batched over
-  instances, on x86-64 in vector lanes; `eval_many` over many input sets in parallel
-  (`Program::eval_many_into` serially, on either backend). `rsdag_jit::compiler()` is
-  the native `Compiler` for `Adaptive`.
+  instances, on x86-64 in vector lanes; `eval_many` over many input sets in
+  parallel (`Program::eval_many_into` serially, on either backend).
+  `rsdag_jit::compiler()` is the native `Compiler` for `Adaptive`.
 - `rsdag-py`: Python package `rsdag` (`trace`, `jit`, `jacobian`, `grad`,
   `where`, `matmul`, `solve`; traced programs compose), built with maturin.
+- `rsdag-synth`, not published: synthetic programs for the tests and
+  benchmarks of the workspace.
 
-Dependencies of the core: `rustc-hash`, `libm`, `rspool` (threads, section
-costs, the clock of the policies), `rsprobe` (scopes, measures and messages).
-`Graph` is `Graph<F64>`.
-Features:
+Dependencies of `rsdag-graph` and `rsdag-tape`: `rustc-hash`, `libm`,
+`rspool` (threads, section costs, the clock of the policies), `rsprobe`
+(scopes, measures and messages). `Graph` is `Graph<F64>`.
+Features of `rsdag-graph`:
 
 | feature | adds | dependencies |
 |---|---|---|
 | `exact` | `Graph<BigRational>`, folding without rounding | num-bigint, num-rational |
 | `serde` | `Module` serialization | serde |
 
-`rsdag` builds for `wasm32-unknown-unknown` (interpreter only) with every
-feature. A clock is read only where an rsprobe context records or a policy
+`rsdag-graph` and `rsdag-tape` build for `wasm32-unknown-unknown` with
+every feature. A clock is read only where an rsprobe context records or a policy
 times its work (`rspool::Instant`, zero on wasm32).
 
 The compile pipeline (lowering, differentiation, tape passes, native code,
@@ -180,7 +184,7 @@ A body that branches on its parameters (a polarity, a model level, a
 switch that shorts a resistance) runs per binding: the conditions of the
 selects a binding decides are prolog values, and each instance's main
 phase runs the body those conditions decide, the untaken arms dropped
-(`rsdag::variant`, `Tape::decide`). A variant is built when its pattern of
+(`rsdag_tape::variant`, `Tape::decide`). A variant is built when its pattern of
 conditions first turns up, natively like the full body, and is shared by
 every instance that takes it; a binding that flips a condition moves its
 instances to another variant at their next prolog. The outputs and the
@@ -241,11 +245,11 @@ or a step decision apart, reach awake workers. Any `parallel::Pool` serves.
 
 ```rust
 use std::sync::Arc;
-use rsdag::parallel::{self, Parallel, Workers};
-use rsdag::Program;
+use rsdag_tape::parallel::{self, Workers};
+use rsdag_tape::Program;
 
-let p = Parallel::new(Arc::new(Workers::new(4)));
-parallel::install(p, || {
+let workers = Arc::new(Workers::new(4).expect("the workers start"));
+parallel::install(workers, || {
     tape.eval_prolog(&x, &mut work);
     for _ in 0..iterations {
         tape.eval_main(&x, &mut work, &mut out);   // stages on 4 threads
@@ -348,13 +352,15 @@ neither the PSP103 nor the BSIM4 Jacobians within a minute.
 ## Rust
 
 ```rust
-use rsdag::{Graph, Program, Tape, SymbolId};
+use rsdag_graph::{differentiate, Graph, SymbolId};
+use rsdag_tape::{Cache, Program, Tape};
 
 let mut g: Graph = Graph::new();          // f64 constants; Graph<BigRational> with `exact`
 let (x, y) = (g.sym("x"), g.sym("y"));
 let e = { let s = g.sin(x); g.mul(s, y) };
-let dx = rsdag::differentiate(&mut g, e, SymbolId(0));
-let tape = Tape::compile(&g, &[e, dx], &[SymbolId(0), SymbolId(1)]);
+let dx = differentiate(&mut g, e, SymbolId(0));
+let cache = Cache::new();                 // the compiled bodies of g's functions
+let tape = Tape::compile(&g, &[e, dx], &[SymbolId(0), SymbolId(1)], &cache);
 let (mut work, mut out) = (Vec::new(), Vec::new());
 tape.eval(&[0.5, 2.0], &mut work, &mut out);
 ```

@@ -2,13 +2,14 @@
 //! interpreter's values bit for bit, plain and split over the card, on a
 //! batch wide enough for lanes.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::sym;
 
-use rsdag::Program;
-use rsdag::{ExprId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn native_calls_read_their_globals() {
@@ -57,9 +58,9 @@ fn native_calls_read_their_globals() {
     let pure: Vec<bool> = (0..syms.len()).map(|k| k > n).collect();
     for split in [false, true] {
         let tape = if split {
-            Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new())
+            Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new())
         } else {
-            Tape::compile(&g, &roots, &syms, &rsdag::Cache::new())
+            Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new())
         };
         let native = NativeTape::compile(&tape).expect("native code");
         let (mut w1, mut o1) = (Vec::new(), Vec::new());
@@ -124,7 +125,7 @@ fn native_bound_calls_are_the_full_ones() {
         let (g, roots, syms, n) = build(bound);
         let x: Vec<f64> = (0..syms.len()).map(|k| 0.1 + 0.029 * k as f64).collect();
         let pure: Vec<bool> = (0..syms.len()).map(|k| k >= n).collect();
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
         let native = NativeTape::compile(&tape).expect("native code");
         let (mut w, mut o) = (Vec::new(), Vec::new());
         native.eval_prolog(&x, &mut w);

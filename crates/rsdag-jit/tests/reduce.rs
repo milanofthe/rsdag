@@ -3,9 +3,10 @@
 //! bit-identical to the interpreter on short lists (inline instructions)
 //! and long ones (the host routine).
 
-use rsdag::Program;
-use rsdag::{ExprId, Graph, ReduceOp, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, ReduceOp, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn min_and_max_match_the_interpreter_with_nans_and_signed_zeros() {
@@ -38,7 +39,7 @@ fn min_and_max_match_the_interpreter_with_nans_and_signed_zeros() {
             let sines: Vec<ExprId> = xs.iter().map(|&x| g.sin(x)).collect();
             let r1 = g.reduce(op, sines);
             let r2 = g.reduce(op, xs);
-            let tape = Tape::compile(&g, &[r1, r2], &syms, &rsdag::Cache::new());
+            let tape = Tape::compile(&g, &[r1, r2], &syms, &rsdag_tape::Cache::new());
             let native = NativeTape::compile(&tape).expect("compile");
             let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             tape.eval(vals, &mut w1, &mut o1);

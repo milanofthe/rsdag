@@ -9,7 +9,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-rsdag.workspace = true
+rsdag-graph.workspace = true
+rsdag-tape.workspace = true
 
 [lints]
 workspace = true

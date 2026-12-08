@@ -3,15 +3,16 @@
 //! shape, nested when a body calls another, and the result is the
 //! interpreter's to the bit.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::{pool, same, symbol_of};
 
-use rsdag::Program;
-use rsdag::{ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, Tape, F64};
+use rsdag_graph::{ExprId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
 use rsdag_jit::{Batch, NativeTape, Options};
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
-fn cell(g: &mut Graph<F64>) -> rsdag::FuncId {
+fn cell(g: &mut Graph<F64>) -> rsdag_graph::FuncId {
     let mut s = Scope::new(g, "cell");
     let [l, c, r] = ["l", "c", "r"].map(|n| s.param(n, ParamRole::Free));
     let d1 = s.sub(c, l);
@@ -37,7 +38,7 @@ fn batched_instances_of_a_body_match_the_interpreter() {
         let roots: Vec<ExprId> = (0..n)
             .map(|i| g.call(f, 0, &[xs[(i + n - 1) % n], xs[i], xs[(i + 1) % n]]))
             .collect();
-        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
         let native = NativeTape::compile(&tape).expect("compile");
         let row: Vec<f64> = (0..n).map(|i| 0.1 + (i % 9) as f64 * 0.07).collect();
         let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -57,7 +58,7 @@ fn a_parallel_batch_is_the_serial_loop() {
         let roots: Vec<ExprId> = (0..n)
             .map(|i| g.call(f, 0, &[xs[(i + n - 1) % n], xs[i], xs[(i + 1) % n]]))
             .collect();
-        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
         let opts = Options {
             batch: Batch::Always,
             ..Options::default()
@@ -67,7 +68,7 @@ fn a_parallel_batch_is_the_serial_loop() {
         let row: Vec<f64> = (0..n).map(|i| 0.1 + (i % 9) as f64 * 0.07).collect();
         let (mut w1, mut o1, mut w2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         ser.eval(&row, &mut w1, &mut o1);
-        rsdag::parallel::install_lent(pool(4), || par.eval(&row, &mut w2, &mut o2));
+        rsdag_tape::parallel::install_lent(pool(4), || par.eval(&row, &mut w2, &mut o2));
         assert!(same(&o1, &o2), "n = {n}");
     }
 }
@@ -91,7 +92,7 @@ fn a_body_called_on_expressions_and_a_body_calling_a_body() {
     let o1 = g.call(outer, 0, &[xy, z]);
     let o2 = g.call(f, 0, &[o1, x, xy]);
     let s = g.sin(o2);
-    let tape = Tape::compile(&g, &[o1, o2, s], &syms, &rsdag::Cache::new());
+    let tape = Tape::compile(&g, &[o1, o2, s], &syms, &rsdag_tape::Cache::new());
     let native = NativeTape::compile(&tape).expect("compile");
     let (mut w1, mut o1v, mut w2, mut o2v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for row in [[0.3, 0.2, 0.5], [1.0, -0.4, 0.1], [0.0, 0.0, 0.0]] {

@@ -8,7 +8,8 @@ repository.workspace = true
 description = "Native code backend for rsdag programs"
 
 [dependencies]
-rsdag.workspace = true
+rsdag-graph.workspace = true
+rsdag-tape.workspace = true
 rustc-hash.workspace = true
 rspool = { workspace = true, features = ["rayon"] }
 # Scopes of the compile and the background jobs; `--features rsprobe/on`
@@ -19,7 +20,7 @@ rsprobe.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-rsdag = { workspace = true, features = ["serde"] }
+rsdag-graph = { workspace = true, features = ["serde"] }
 rsdag-synth = { path = "../rsdag-synth" }
 # examples/modules: module JSON.
 serde_json = "1"

@@ -10,7 +10,7 @@
 //! [`arith`](Isa::arith), whose result may alias the first operand (the
 //! folds accumulate in place).
 
-use rsdag::node::{CmpOp, ReduceOp};
+use rsdag_graph::node::{CmpOp, ReduceOp};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Base {

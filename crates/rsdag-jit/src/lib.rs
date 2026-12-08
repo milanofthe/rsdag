@@ -1,6 +1,6 @@
-//! Native backend for the evaluation [`Tape`](rsdag::Tape).
+//! Native backend for the evaluation [`Tape`](rsdag_tape::Tape).
 //!
-//! The tape is the evaluation IR; [`Program::eval_into`](rsdag::Program::eval_into) on a [`Tape`](rsdag::Tape) is the
+//! The tape is the evaluation IR; [`Program::eval_into`](rsdag_tape::Program::eval_into) on a [`Tape`](rsdag_tape::Tape) is the
 //! interpreting backend and [`NativeTape`] the native one: the op stream
 //! emitted straight to AArch64 or x86-64 machine code (compiled at around
 //! 100 to 200 ns per op), with the interpreter's storage model as the register allocator's
@@ -13,12 +13,12 @@
 //! the interpreter (`MulAdd` is a multiply and an add, two roundings, on
 //! every backend), reductions folded in the reference
 //! order, the exponential and the logarithm inline by the reference's steps
-//! ([`exp_with`](rsdag::semantics::exp_with)), and every other
-//! transcendental through the same [`unary_f64`](rsdag::semantics::unary_f64)
+//! ([`exp_with`](rsdag_graph::semantics::exp_with)), and every other
+//! transcendental through the same [`unary_f64`](rsdag_graph::semantics::unary_f64)
 //! host routine, so the domain guards hold identically. `tests/parity.rs` fuzzes arena == tape ==
 //! native to the bit.
 
-pub use rsdag::constants::CHUNK_OPS;
+pub use rsdag_tape::constants::CHUNK_OPS;
 
 /// How a natively compiled function body runs a batch of instances (the
 /// calls one `CallBatch` makes).
@@ -29,7 +29,7 @@ pub enum Batch {
     Serial,
     /// Split over the lent pool where that is worth it: the batch's ops at
     /// what an op of the body costs (a constant estimate) against what a
-    /// section costs the pool (its [`rsdag::parallel::Dispatch`]); serially
+    /// section costs the pool (its [`rsdag_tape::parallel::Dispatch`]); serially
     /// below and where no pool is lent. The result is the serial loop's,
     /// bit for bit.
     Parallel,
@@ -62,7 +62,7 @@ pub struct Options {
     pub batch: Batch,
     /// Lane code for the function bodies.
     pub lanes: Lanes,
-    /// Whether a body's per-binding variants (see [`rsdag::variant`]) are
+    /// Whether a body's per-binding variants (see [`rsdag_tape::variant`]) are
     /// found, built and compiled on rspool's background threads, an instance
     /// running the full body until its variant is ready. Off, a prolog
     /// does that work itself where it first needs it: it pays once, and
@@ -112,17 +112,21 @@ mod x86_64;
 
 pub use native::NativeTape;
 
-/// The native backend as an [`rsdag::Compiler`]: [`NativeTape`] compiled on
-/// rspool's background threads, for an [`rsdag::Adaptive`].
+/// The native backend as an [`rsdag_tape::Compiler`]: [`NativeTape`] compiled on
+/// rspool's background threads, for an [`rsdag_tape::Adaptive`].
 pub struct Jit {
     pub options: Options,
 }
 
-impl rsdag::Compiler for Jit {
-    fn compile(&self, tape: &rsdag::Tape, live: &[u32]) -> Option<Box<dyn rsdag::Program>> {
+impl rsdag_tape::Compiler for Jit {
+    fn compile(
+        &self,
+        tape: &rsdag_tape::Tape,
+        live: &[u32],
+    ) -> Option<Box<dyn rsdag_tape::Program>> {
         NativeTape::compile_opts(tape, &self.options, live)
             .ok()
-            .map(|n| Box::new(n) as Box<dyn rsdag::Program>)
+            .map(|n| Box::new(n) as Box<dyn rsdag_tape::Program>)
     }
     fn submit(&self, job: Box<dyn FnOnce() + Send>) {
         submit(job);
@@ -130,8 +134,9 @@ impl rsdag::Compiler for Jit {
 }
 
 /// [`Jit`] with the default [`Options`], shared.
-pub fn compiler() -> std::sync::Arc<dyn rsdag::Compiler> {
-    static C: std::sync::OnceLock<std::sync::Arc<dyn rsdag::Compiler>> = std::sync::OnceLock::new();
+pub fn compiler() -> std::sync::Arc<dyn rsdag_tape::Compiler> {
+    static C: std::sync::OnceLock<std::sync::Arc<dyn rsdag_tape::Compiler>> =
+        std::sync::OnceLock::new();
     C.get_or_init(|| {
         std::sync::Arc::new(Jit {
             options: Options::default(),

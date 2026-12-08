@@ -2,14 +2,16 @@
 //! rung serves a call: across region flips, parameter changes between
 //! episodes, and the native code landing in the middle of an episode.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::same;
 
-use rsdag::Program;
-use rsdag::{Adaptive, OutputRole, ParamRole, Policy, Scope};
-use rsdag::{Graph, Tape, F64};
+use rsdag_graph::{Graph, F64};
+use rsdag_graph::{OutputRole, ParamRole, Scope};
 use rsdag_synth::{build, inputs, Rng, Spec, Vocabulary};
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
+use rsdag_tape::{Adaptive, Policy};
 
 fn program(seed: u64) -> (Tape, Vec<f64>, Vec<bool>) {
     let mut g: Graph<F64> = Graph::new();
@@ -25,7 +27,7 @@ fn program(seed: u64) -> (Tape, Vec<f64>, Vec<bool>) {
     let pure: Vec<bool> = (0..syms.len()).map(|k| k % 3 == 0).collect();
     let ins = inputs(&mut spec.rng(), syms.len());
     (
-        Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new()),
+        Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new()),
         ins,
         pure,
     )
@@ -45,7 +47,7 @@ fn every_rung_is_the_interpreter() {
     for seed in 0..6u64 {
         let (tape, mut ins, pure) = program(seed);
         let policy = Policy {
-            choices: rsdag::ChoicePolicy {
+            choices: rsdag_tape::ChoicePolicy {
                 min_selects: 1,
                 min_shrink_pct: 0,
                 ..Default::default()
@@ -114,7 +116,7 @@ fn without_the_jit_it_stays_interpreted_and_correct() {
 
 #[test]
 fn a_pass_dearer_than_the_compile_waits_for_it() {
-    use rsdag::{Node, SymbolId};
+    use rsdag_graph::{Node, SymbolId};
     let mut g: Graph<F64> = Graph::new();
     let x = g.sym("x");
     let Node::Symbol(xs) = *g.node(x) else {
@@ -140,10 +142,10 @@ fn a_pass_dearer_than_the_compile_waits_for_it() {
         syms.push(s);
         calls.push(g.call(f, 0, &[e]));
     }
-    let sum = g.reduce(rsdag::ReduceOp::Sum, calls);
+    let sum = g.reduce(rsdag_graph::ReduceOp::Sum, calls);
     let ins: Vec<f64> = (0..n).map(|k| 1e-4 * k as f64).collect();
     for wait in [true, false] {
-        let tape = Tape::compile(&g, &[sum], &syms, &rsdag::Cache::new());
+        let tape = Tape::compile(&g, &[sum], &syms, &rsdag_tape::Cache::new());
         let policy = Policy {
             kick_after: u32::MAX,
             wait,

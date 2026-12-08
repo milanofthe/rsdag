@@ -4,16 +4,15 @@
 //! no specialization, whether the shortened bodies are compiled where they
 //! are first needed or in the background while the evaluations go on.
 
-#[path = "../../rsdag/tests/common/mod.rs"]
+#[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::{circuit, same, sym};
 
-use rsdag::variant::VariantPolicy;
-use rsdag::Program;
-use rsdag::{
-    BodyBackend, ChoicePolicy, CmpOp, FuncId, Graph, OutputRole, ParamRole, Scope, Tape, F64,
-};
+use rsdag_graph::{CmpOp, FuncId, Graph, OutputRole, ParamRole, Scope, F64};
 use rsdag_jit::{Lanes, NativeTape, Options};
+use rsdag_tape::variant::VariantPolicy;
+use rsdag_tape::Program;
+use rsdag_tape::{BodyBackend, ChoicePolicy, Tape};
 
 fn device(g: &mut Graph<F64>) -> FuncId {
     let (v, vs) = sym(g, "dev.v");
@@ -50,7 +49,7 @@ fn tape(n: usize, choices: bool) -> (Tape, Vec<f64>) {
     let ins = (0..n)
         .flat_map(|i| [0.7 + 0.2 * i as f64 / n as f64, 0.6 + 0.001 * i as f64])
         .collect();
-    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
+    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
     t.with_backend(&BodyBackend {
         variants: Some(VariantPolicy {
             choices: ChoicePolicy {

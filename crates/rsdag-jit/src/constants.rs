@@ -1,6 +1,6 @@
 //! Every number the native backend's behavior depends on, in one place.
-//! What the code computes is rsdag's contract (`rsdag::constants::contract`,
-//! the steps of `rsdag::semantics::exp_ln`); these decide how it is
+//! What the code computes is rsdag's contract (`rsdag_graph::constants::contract`,
+//! the steps of `rsdag_graph::semantics::exp_ln`); these decide how it is
 //! emitted and run, and change time alone. The instruction encodings,
 //! register numbers and ABI frames stay with their encoders (`x86_64.rs`,
 //! `aarch64.rs`).
@@ -26,7 +26,7 @@ pub(crate) const HOST_GATHER_MIN_ARGS: usize = 64;
 
 /// Integer powers up to this exponent in magnitude are emitted as their
 /// products, and larger ones call the host. Both compute the same products
-/// (`rsdag::semantics::powi_f64`). The limit is independent of rsdag's
+/// (`rsdag_graph::semantics::powi_f64`). The limit is independent of rsdag's
 /// `POWF_AS_POWI_MAX`, which decides what is an integer power at all.
 pub(crate) const POWI_INLINE_MAX_EXPONENT: u32 = 64;
 

@@ -25,13 +25,13 @@
 //! algorithm with its integer steps in the packed integer forms and its
 //! table rows loaded lane by lane: no call, so the cache keeps its values
 //! across them. Its multiply-adds are `vfmadd` where
-//! `rsdag::semantics::fused` says the machine fuses, else a product and a
+//! `rsdag_graph::semantics::fused` says the machine fuses, else a product and a
 //! sum. Four lanes need AVX2.
 
 use crate::constants::CODE_ALIGN_BYTES;
 use crate::isa::*;
-use rsdag::node::{CmpOp, ReduceOp};
-use rsdag::semantics::exp_ln::*;
+use rsdag_graph::node::{CmpOp, ReduceOp};
+use rsdag_graph::semantics::exp_ln::*;
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -208,7 +208,7 @@ const LN_ROW_MASK: u32 = {
 pub(crate) fn features() -> Features {
     static F: std::sync::OnceLock<Features> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
-        let baseline = rsdag::semantics::sse2_baseline();
+        let baseline = rsdag_graph::semantics::sse2_baseline();
         Features {
             sse41: !baseline && is_x86_feature_detected!("sse4.1"),
             avx: !baseline && is_x86_feature_detected!("avx"),
@@ -981,7 +981,7 @@ impl<const L: usize> Isa for X64<L> {
         X64 {
             code: Vec::with_capacity(8192),
             avx,
-            fma: avx && rsdag::semantics::fused(),
+            fma: avx && rsdag_graph::semantics::fused(),
             hot: hot.iter().copied().take(HOT_REGS.len()).collect(),
             pool: Vec::new(),
             fixups: Vec::new(),

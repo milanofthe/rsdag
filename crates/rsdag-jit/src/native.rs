@@ -31,10 +31,11 @@
 //! operation sequence, reductions folded in the reference order, every
 //! transcendental through the same host function.
 
-use rsdag::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
-use rsdag::tape::calls::{Call, Operands, Phase};
-use rsdag::tape::{input_index, read, Accum, Fold, Op, Operand, Src, INPUT};
-use rsdag::{Bundle, ExternBundle, Instances, Program, Tape};
+use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
+use rsdag_graph::{ExternBundle, Instances};
+use rsdag_tape::tape::calls::{Call, Operands, Phase};
+use rsdag_tape::tape::{input_index, read, Accum, Fold, Op, Operand, Src, INPUT};
+use rsdag_tape::{Bundle, Program, Tape};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -46,12 +47,12 @@ use crate::constants::{
 };
 use crate::host::{self, Bundles};
 use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness};
-use rsdag::constants::FOLD_LANES;
+use rsdag_graph::constants::FOLD_LANES;
 
 const F64_BYTES: usize = std::mem::size_of::<f64>();
 
-static NATIVE_REGION_OP_RATE: rsdag::parallel::Rate =
-    rsdag::parallel::Rate::new(rsdag::constants::NATIVE_NS_PER_OP);
+static NATIVE_REGION_OP_RATE: rsdag_tape::parallel::Rate =
+    rsdag_tape::parallel::Rate::new(rsdag_tape::constants::NATIVE_NS_PER_OP);
 use crate::isa::{Arg, Arith, Base, IArg, Isa, Round};
 use crate::{Batch, JitError, Lanes, Options};
 
@@ -106,7 +107,7 @@ struct NativeBody {
     pure: Vec<bool>,
     rank_among_pure: Vec<Option<usize>>,
     batch: Batch,
-    rate: rsdag::parallel::Rate,
+    rate: rsdag_tape::parallel::Rate,
 }
 
 impl NativeBody {
@@ -169,7 +170,7 @@ fn chunked(
     out
 }
 
-fn stage_of(tape: &Tape, i: usize) -> Option<&rsdag::tape::Stage> {
+fn stage_of(tape: &Tape, i: usize) -> Option<&rsdag_tape::tape::Stage> {
     let stages = tape.stages();
     stages
         .get(stages.partition_point(|st| st.hi as usize <= i))
@@ -285,8 +286,8 @@ impl NativeBody {
             Phase::Main => lt.prolog_chunks..lt.chunks.len(),
             Phase::Whole => 0..lt.chunks.len(),
         };
-        rsdag::scratch::with_len(lt.layout.total, 0.0, |work: &mut [f64]| {
-            rsdag::scratch::with_len(n_in * l, f64::NAN, |ins: &mut [f64]| {
+        rsdag_graph::scratch::with_len(lt.layout.total, 0.0, |work: &mut [f64]| {
+            rsdag_graph::scratch::with_len(n_in * l, f64::NAN, |ins: &mut [f64]| {
                 let end = block.end;
                 // https://github.com/milanofthe/rsdag/issues/240
                 let mut state_rows_in_lanes: Option<[usize; MAX_LANES]> = None;
@@ -350,7 +351,7 @@ impl ExternBundle for NativeBody {
     fn n_outputs(&self) -> usize {
         self.n_out
     }
-    fn rate(&self) -> &rsdag::parallel::Rate {
+    fn rate(&self) -> &rsdag_tape::parallel::Rate {
         &self.rate
     }
     fn work_len(&self) -> usize {
@@ -374,7 +375,7 @@ impl ExternBundle for NativeBody {
     fn prolog_into(&self, pure: &[f64], work: &mut [f64], state: &mut [f64]) {
         let (w, a) = work.split_at_mut(self.tape.layout.total);
         let a = &mut a[..self.pure.len()];
-        rsdag::extern_fn::spread_pure(&self.pure, pure, a);
+        rsdag_graph::extern_fn::spread_pure(&self.pure, pure, a);
         self.tape.run(0..self.tape.prolog_chunks, a, w);
         let sl = self.tape.state_len;
         state[..sl].copy_from_slice(&w[..sl]);
@@ -403,7 +404,7 @@ impl ExternBundle for NativeBody {
             )
         });
         let (na, sl, st) = (at.n_args, self.tape.state_len, at.stride);
-        rsdag::scratch::with_len(self.work_len(), 0.0, |w| {
+        rsdag_graph::scratch::with_len(self.work_len(), 0.0, |w| {
             for g in (k0..at.len()).map(|k| at.at(k)) {
                 let (p, r) = (&pure[g * na..(g + 1) * na], at.row(g));
                 self.prolog_into(p, w, &mut states[r * st..r * st + sl]);
@@ -424,7 +425,7 @@ impl ExternBundle for NativeBody {
             )
         });
         let (na, sl, st, no) = (at.n_args, self.tape.state_len, at.stride, self.n_out);
-        rsdag::scratch::with_len(self.work_len(), 0.0, |w| {
+        rsdag_graph::scratch::with_len(self.work_len(), 0.0, |w| {
             for g in (k0..at.len()).map(|k| at.at(k)) {
                 let (a, r) = (&args[g * na..(g + 1) * na], at.row(g));
                 let s = &states[r * st..r * st + sl];
@@ -438,7 +439,7 @@ impl ExternBundle for NativeBody {
             let g0 = self.run_lanes_first(Phase::Whole, n_groups, |lc, r| {
                 self.run_lanes(lc, Phase::Whole, args, &at, r, None, None, Some(&mut *out))
             });
-            rsdag::scratch::with::<Vec<f64>, _>(|work| {
+            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
                 self.run_groups(work, args, n_args, out, g0..n_groups)
             });
             return;
@@ -448,7 +449,7 @@ impl ExternBundle for NativeBody {
             _ => rspool::Work::of((n_groups * self.tape.n_ops) as f64, &self.rate),
         };
         if self.n_out == 0 {
-            rsdag::scratch::with::<Vec<f64>, _>(|work| {
+            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
                 self.run_groups(work, args, n_args, out, 0..n_groups)
             });
             return;
@@ -456,7 +457,7 @@ impl ExternBundle for NativeBody {
         rspool::chunks_mut::<rspool::Here, _>(out, self.n_out, work, |g0, dst| {
             let g1 = g0 + dst.len() / self.n_out;
             let ins = &args[g0 * n_args..g1 * n_args];
-            rsdag::scratch::with::<Vec<f64>, _>(|work| {
+            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
                 self.run_groups(work, ins, n_args, dst, 0..g1 - g0)
             });
         });
@@ -514,7 +515,7 @@ fn native_body(
             })
             .collect(),
         batch: opts.batch,
-        rate: rsdag::parallel::Rate::new(rsdag::constants::NATIVE_NS_PER_OP),
+        rate: rsdag_tape::parallel::Rate::new(rsdag_tape::constants::NATIVE_NS_PER_OP),
     }))
 }
 
@@ -571,8 +572,8 @@ impl NativeTape {
     /// Compile as `opts` says, keeping the slots `live` written to the work
     /// array at the end of the program, as the outputs are: what a consumer
     /// that reads a specialized tape's prolog guards from `work` after
-    /// [`eval_prolog_into`](rsdag::Program::eval_prolog_into) passes
-    /// ([`rsdag::SpecializedTape::prolog_guards`]).
+    /// [`eval_prolog_into`](rsdag_tape::Program::eval_prolog_into) passes
+    /// ([`rsdag_tape::SpecializedTape::prolog_guards`]).
     pub fn compile_opts(tape: &Tape, opts: &Options, live: &[u32]) -> Result<NativeTape, JitError> {
         Self::compile_isa::<Arch>(tape, opts, live)
     }
@@ -622,14 +623,14 @@ impl NativeTape {
             return Err(JitError::Unsupported);
         }
         let o = *opts;
-        let backend = rsdag::BodyBackend {
+        let backend = rsdag_tape::BodyBackend {
             compile: Some(Arc::new(move |t: &Tape, pure: &[bool], n_out: usize| {
                 native_body(t, pure, n_out, &o).ok()
             })),
             key: options_key(opts),
             submit: opts
                 .background
-                .then(|| -> rsdag::Submit { Arc::new(crate::submit) }),
+                .then(|| -> rsdag_tape::Submit { Arc::new(crate::submit) }),
             variants: None,
         };
         let bundles: Result<Bundles, JitError> = {
@@ -778,7 +779,7 @@ impl NativeTape {
 
     fn padded<R>(&self, inputs: &[f64], f: impl FnOnce(&[f64]) -> R) -> R {
         match inputs.len() < self.layout.n_inputs {
-            true => rsdag::scratch::with(|buf: &mut Vec<f64>| {
+            true => rsdag_graph::scratch::with(|buf: &mut Vec<f64>| {
                 buf.clear();
                 buf.extend_from_slice(inputs);
                 buf.resize(self.layout.n_inputs, f64::NAN);
@@ -823,7 +824,7 @@ impl NativeTape {
                         let end = r.starts.get(k + 1).copied().unwrap_or(r.hi);
                         (r.starts[k]..end).for_each(chunk);
                     };
-                    rsdag::parallel::run_rated(
+                    rsdag_tape::parallel::run_rated(
                         r.starts.len(),
                         r.ops as f64,
                         &NATIVE_REGION_OP_RATE,
@@ -859,7 +860,7 @@ impl NativeTape {
                     self.outputs.len(),
                     "output buffer of the wrong size"
                 );
-                rsdag::tape::write_outputs(&self.outputs, inputs, work, out);
+                rsdag_tape::tape::write_outputs(&self.outputs, inputs, work, out);
             }
         })
     }
@@ -871,7 +872,7 @@ impl NativeTape {
     /// threads of the lent pool as their ops are worth, serially where
     /// none is lent, each over a work buffer of its thread's; this is what a batch of identical
     /// devices, a parameter sweep or an ensemble amounts to. The serial
-    /// form is [`Program::eval_many_into`](rsdag::Program::eval_many_into).
+    /// form is [`Program::eval_many_into`](rsdag_tape::Program::eval_many_into).
     pub fn eval_many(&self, inputs: &[f64], stride: usize, out: &mut Vec<f64>) {
         let n = inputs.len().checked_div(stride).unwrap_or(0);
         let n_out = self.outputs.len();
@@ -884,7 +885,7 @@ impl NativeTape {
         let work = rspool::Work::of((n * self.n_ops) as f64, &NATIVE_REGION_OP_RATE);
         rspool::chunks_mut::<rspool::Here, _>(out, n_out, work, |i, dst| {
             let ins = &inputs[i * stride..(i + dst.len() / n_out) * stride];
-            rsdag::scratch::with::<Vec<f64>, _>(|work| {
+            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
                 work.resize(self.layout.total, 0.0);
                 if n_in == stride {
                     self.eval_many_into(ins, stride, work, dst);
@@ -1954,7 +1955,7 @@ impl Drop for Mapping {
     }
 }
 
-impl rsdag::Program for NativeTape {
+impl rsdag_tape::Program for NativeTape {
     fn n_inputs(&self) -> usize {
         self.layout.n_inputs
     }
@@ -1991,8 +1992,8 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::x86_64::X64;
-    use rsdag::semantics::{exp_guarded, ln_guarded, EXP_LIMIT, LN_FLOOR};
-    use rsdag::{Graph, Node, F64};
+    use rsdag_graph::semantics::{exp_guarded, ln_guarded, EXP_LIMIT, LN_FLOOR};
+    use rsdag_graph::{Graph, Node, F64};
 
     const N: usize = 64;
 
@@ -2007,7 +2008,7 @@ mod tests {
             roots.extend([g.exp(x), g.ln(x)]);
             syms.push(s);
         }
-        Tape::compile(&g, &roots, &syms, &rsdag::Cache::new())
+        Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new())
     }
 
     fn edge_values_and_random_bits() -> Vec<f64> {
@@ -2083,7 +2084,7 @@ mod tests {
             unreachable!()
         };
         let roots = [g.floor(x)];
-        let t = Tape::compile(&g, &roots, &[s], &rsdag::Cache::new());
+        let t = Tape::compile(&g, &roots, &[s], &rsdag_tape::Cache::new());
         let code = NativeTape::compile_isa::<X64<2>>(&t, &Options::default(), &[]).expect("lanes");
         let total = code.layout.total;
         let mark = f64::from_bits(0x7FF8_0000_DEAD_BEEF);

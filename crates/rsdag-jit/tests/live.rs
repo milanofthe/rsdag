@@ -2,9 +2,10 @@
 //! prolog pass: the native backend keeps the guard slots written when asked
 //! to, and the check then agrees with the interpreter's.
 
-use rsdag::Program;
-use rsdag::{CmpOp, Graph, Node, SymbolId, Tape, F64};
+use rsdag_graph::{CmpOp, Graph, Node, SymbolId, F64};
 use rsdag_jit::{NativeTape, Options};
+use rsdag_tape::Program;
+use rsdag_tape::Tape;
 
 #[test]
 fn prolog_guards_are_checked_against_the_native_prolog() {
@@ -24,7 +25,13 @@ fn prolog_guards_are_checked_against_the_native_prolog() {
     let a = g.mul(two, x);
     let b = g.mul(three, x);
     let root = g.select(c, a, b);
-    let tape = Tape::compile_split(&g, &[root], &syms, &[true, false], &rsdag::Cache::new());
+    let tape = Tape::compile_split(
+        &g,
+        &[root],
+        &syms,
+        &[true, false],
+        &rsdag_tape::Cache::new(),
+    );
     let (mut w, mut o, mut choices) = (Vec::new(), Vec::new(), Vec::new());
     tape.eval_with(&[1.0, 0.5], &mut w, &mut o, &mut choices);
     let spec = tape.specialize(&choices, &vec![true; tape.n_selects()]);

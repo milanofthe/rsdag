@@ -5,13 +5,13 @@ D=docs/bench/data
 mkdir -p "$D"
 export CARGO_INCREMENTAL=0
 echo "op sweep"
-nice cargo run -q --release -p rsdag-jit --example sweep --features rsdag/synth > "$D/ops.csv"
+nice cargo run -q --release -p rsdag-jit --example sweep > "$D/ops.csv"
 echo "dense kernels"
-nice cargo run -q --release -p rsdag --example dense > "$D/dense.csv"
+nice cargo run -q --release -p rsdag-tape --example dense > "$D/dense.csv"
 echo "small matrices"
 nice cargo run -q --release -p rsdag-jit --example matrices > "$D/matrices.csv"
 echo "composition"
-nice cargo run -q --release -p rsdag --example hierarchy > "$D/hierarchy.csv"
+nice cargo run -q --release -p rsdag-tape --example hierarchy > "$D/hierarchy.csv"
 PY="${PYTHON:-$(command -v python3 || command -v python)}"
 if [ -n "${RSDAG_MODULES:-}" ]; then
     M="$RSDAG_MODULES"
