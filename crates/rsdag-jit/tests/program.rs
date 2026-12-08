@@ -7,9 +7,9 @@ mod common;
 use common::allocs::after_a_warm_up;
 use common::{cells, pool, same};
 
-use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::{parallel, Adaptive, Graph, Policy, Program, Tape, F64};
 use rsdag_jit::{Batch, NativeTape, Options};
+use rsdag_synth::{build, inputs, Spec, Vocabulary};
 
 #[test]
 fn both_backends_through_one_interface() {

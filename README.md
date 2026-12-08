@@ -290,9 +290,9 @@ reductions and dot products, the same domain guards. The multiply-adds
 of the exponential and the logarithm round once where the CPU fuses them
 (x86-64 with FMA, AArch64) and twice elsewhere, in every backend alike, so
 the backends of one machine agree to the bit and machines may differ in
-the last bits. `rsdag::synth` generates random programs over the whole op
-vocabulary; the test suites compare the arena sweep, the tape and the
-native code on them bit for bit.
+the last bits. The workspace crate `rsdag-synth` generates random programs
+over the whole op vocabulary, and the test suites compare the interpreter
+and the native code on them bit for bit.
 
 ## Benchmarks
 

@@ -264,8 +264,8 @@ fn the_jacobian_is_sparse() {
 
 #[test]
 fn sparse_jacobian_modes_agree_with_forward_derivatives() {
-    use rsdag::synth::{build, inputs, Spec, Vocabulary};
     use rsdag::{autodiff::REVERSE_MIN_TOUCHED, differentiate, sparse_jacobian, Tape, F64};
+    use rsdag_synth::{build, inputs, Spec, Vocabulary};
     for (seed, params) in [(1u64, 4usize), (2, 40), (3, 64)] {
         let mut g: Graph<F64> = Graph::new();
         let mut spec = Spec::new(seed)

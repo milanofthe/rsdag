@@ -1,0 +1,15 @@
+[package]
+name = "rsdag-synth"
+description = "Synthetic programs for the tests and benchmarks of the rsdag workspace."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rsdag.workspace = true
+
+[lints]
+workspace = true

@@ -2,9 +2,9 @@
 //! folds in the same order however its terms were built, so it evaluates to
 //! the same bits after any unrelated construction and in any build order.
 
-use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::Program;
 use rsdag::{differentiate, sparse_jacobian, ExprId, Graph, Node, ReduceOp, SymbolId, Tape, F64};
+use rsdag_synth::{build, inputs, Spec, Vocabulary};
 
 fn syms(g: &mut Graph<F64>, n: usize) -> (Vec<ExprId>, Vec<SymbolId>) {
     let xs: Vec<ExprId> = (0..n).map(|i| g.sym(&format!("x{i}"))).collect();

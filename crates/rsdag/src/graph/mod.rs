@@ -432,7 +432,8 @@ impl<K: Field> Graph<K> {
         }
     }
 
-    pub(crate) fn ratio(&mut self, num: i64, den: i64) -> ExprId {
+    /// The constant `num / den`, exact in a field of rationals.
+    pub fn ratio(&mut self, num: i64, den: i64) -> ExprId {
         self.konst(K::from_ratio(num, den))
     }
 

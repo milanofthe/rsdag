@@ -102,10 +102,10 @@ const EXEMPT: &[Exempt] = &[
         reason: "the rank of each role's group in a signature, an enumeration",
     },
     Exempt {
-        file: "rsdag/src/synth.rs",
+        file: "rsdag-synth/src/lib.rs",
         item_paths: &[WHOLE_FILE],
         not_exempt: &[],
-        reason: "the synthetic program generator (test support behind feature synth)",
+        reason: "the synthetic program generator of the tests and benchmarks",
     },
 ];
 

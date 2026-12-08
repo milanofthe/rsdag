@@ -2,14 +2,14 @@
 //! and ns per op compiled, per program size and vocabulary, as CSV on
 //! stdout (`docs/bench/data/ops.csv` for the README figures).
 //!
-//!     cargo run --release -p rsdag-jit --example sweep --features rsdag/synth > docs/bench/data/ops.csv
+//!     cargo run --release -p rsdag-jit --example sweep > docs/bench/data/ops.csv
 
 use rsdag::Program;
 mod common;
 use common::per_call;
-use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::{Graph, Tape, F64};
 use rsdag_jit::NativeTape;
+use rsdag_synth::{build, inputs, Spec, Vocabulary};
 use std::time::Instant;
 fn main() {
     let _run = common::Run::new("sweep");

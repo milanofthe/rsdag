@@ -4,9 +4,9 @@
 mod common;
 use common::same;
 
-use rsdag::synth::{build, inputs, Rng, Spec, Vocabulary};
 use rsdag::Program;
 use rsdag::{Adaptive, Graph, Policy, Tape, F64};
+use rsdag_synth::{build, inputs, Rng, Spec, Vocabulary};
 
 #[test]
 fn specialization_alone_is_the_interpreter() {

@@ -1,6 +1,6 @@
-use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::*;
 use rsdag::{Tape, F64};
+use rsdag_synth::{build, inputs, Spec, Vocabulary};
 
 #[test]
 fn a_module_round_trips_bit_exactly() {

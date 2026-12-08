@@ -5,9 +5,9 @@
 mod common;
 use common::same;
 
-use rsdag::synth::{build, inputs, Spec, Vocabulary};
 use rsdag::Program;
 use rsdag::{Graph, Tape, F64};
+use rsdag_synth::{build, inputs, Spec, Vocabulary};
 
 #[test]
 fn the_state_prefix_carries_the_prolog() {
