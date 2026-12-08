@@ -376,12 +376,14 @@ impl Lane<'_> {
 }
 
 pub mod body;
+pub(crate) mod cache;
 pub mod calls;
 pub(crate) mod compile;
 mod specialize;
 mod topo;
 
 pub use body::{BackendCache, BodyBackend, BodyCompiler, Bundle, Submit, TapeBody};
+pub use cache::Cache;
 use calls::Shared;
 pub use compile::Lowered;
 pub use specialize::{Guards, ParamSelects, SpecializedTape};

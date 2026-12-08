@@ -16,7 +16,7 @@
 //! let mut spec = Spec::new(7);          // seed
 //! spec.steps = 200;
 //! let (outs, syms) = build(&mut g, &mut spec);
-//! let tape = Tape::compile(&g, &outs, &syms);
+//! let tape = Tape::compile(&g, &outs, &syms, &rsdag::Cache::new());
 //! let (mut w, mut out) = (Vec::new(), Vec::new());
 //! tape.eval(&inputs(&mut spec.rng(), syms.len()), &mut w, &mut out);
 //! ```
@@ -497,7 +497,7 @@ pub fn cases(
         let mut spec = spec_for(seed);
         let mut graph: Graph<rsdag::F64> = Graph::new();
         let (roots, syms) = build(&mut graph, &mut spec);
-        let tape = rsdag::Tape::compile(&graph, &roots, &syms);
+        let tape = rsdag::Tape::compile(&graph, &roots, &syms, &rsdag::Cache::new());
         let mut rng = spec.rng();
         let rows = (0..4).map(|_| inputs(&mut rng, syms.len())).collect();
         Case {

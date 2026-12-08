@@ -36,7 +36,7 @@ fn integer_powers_agree_with_the_reference_natively() {
         .iter()
         .map(|&n| g.pow_i(x, n))
         .collect();
-    let tape = Tape::compile(&g, &roots, &[s]);
+    let tape = Tape::compile(&g, &roots, &[s], &rsdag::Cache::new());
     let native = NativeTape::compile(&tape).expect("native code");
     for &v in &xs {
         let (mut w, mut o) = (Vec::new(), Vec::new());

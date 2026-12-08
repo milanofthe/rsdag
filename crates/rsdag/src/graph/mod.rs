@@ -55,15 +55,8 @@ pub struct Graph<K: Field = F64> {
     defined: HashMap<FuncKey, FuncId>,
     scatters: Vec<Arc<scatter::Scatter>>,
     scatter_dedup: HashMap<u64, Vec<ScatterId>>,
-    pub(crate) templates: std::sync::Mutex<TemplateCache>,
-    pub(crate) plans: std::sync::Mutex<PlanCache>,
-    pub(crate) between: std::sync::Mutex<HashMap<usize, Arc<crate::tape::compile::Between>>>,
+    id: u64,
 }
-
-pub(crate) type TemplateCache =
-    HashMap<(u32, Vec<u32>, Option<Vec<bool>>), Arc<crate::tape::compile::Program>>;
-pub(crate) type PlanCache =
-    HashMap<(u32, Vec<u32>, Option<Vec<bool>>), Arc<crate::tape::compile::Plan>>;
 
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct FuncKey {
@@ -244,13 +237,19 @@ impl<K: Field> Graph<K> {
             defined: HashMap::default(),
             scatters: Vec::new(),
             scatter_dedup: HashMap::default(),
-            templates: Default::default(),
-            plans: Default::default(),
-            between: Default::default(),
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         };
         ctx.zero = ctx.konst(K::zero());
         ctx.one = ctx.konst(K::one());
         ctx
+    }
+
+    /// Identifies the graph among those of the process.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Number of distinct nodes currently interned (useful for sharing checks).

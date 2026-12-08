@@ -45,7 +45,7 @@ fn synthetic(seed: u64, steps: usize, vocab: Vocabulary) -> (Tape, Vec<f64>) {
         .width(64)
         .smooth();
     let (roots, syms) = build(&mut g, &mut spec);
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let row = inputs(&mut spec.rng(), syms.len());
     (tape, row)
 }
@@ -74,7 +74,7 @@ fn main() {
     let _run = common::Run::new("bench");
     let mut g: Graph<F64> = Graph::new();
     let (roots, syms) = lorenz(&mut g);
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     row("lorenz", &tape, &[1.0, 1.0, 1.0]);
     for (name, vocab) in [
         ("ring", Vocabulary::Ring),

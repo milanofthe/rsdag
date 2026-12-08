@@ -50,7 +50,7 @@ pub use num_rational::BigRational;
 pub use role::{Crossing, OutputRole, ParamRole, Signature};
 pub use scope::Scope;
 pub use tape::{
-    BackendCache, BodyBackend, BodyCompiler, Bundle, Guards, Lowered, NoTrace, ParamSelects,
+    BackendCache, BodyBackend, BodyCompiler, Bundle, Cache, Guards, Lowered, NoTrace, ParamSelects,
     Program, Region, SpecializedTape, Submit, Tape, TapeBody, TraceSink,
 };
 

@@ -47,7 +47,7 @@ fn program(calls: usize) -> (NativeTape, Arc<AtomicUsize>, usize) {
         terms.push(g.call(f, 0, &[x, c]));
     }
     let root = g.reduce(rsdag::ReduceOp::Sum, terms);
-    let tape = Tape::compile(&g, &[root], &[xs]);
+    let tape = Tape::compile(&g, &[root], &[xs], &rsdag::Cache::new());
     (NativeTape::compile(&tape).expect("native"), n_out, calls)
 }
 

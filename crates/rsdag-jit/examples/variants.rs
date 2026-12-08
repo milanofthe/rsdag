@@ -59,7 +59,7 @@ fn circuit(n: usize, arm: usize) -> (Graph<F64>, Vec<ExprId>, Vec<SymbolId>, Vec
 
 fn main_us(n: usize, arm: usize, variants: bool) -> f64 {
     let (g, roots, syms, pure) = circuit(n, arm);
-    let mut tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let mut tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     tape.with_backend(&rsdag::BodyBackend {
         variants: Some(rsdag::variant::VariantPolicy {
             enabled: variants,

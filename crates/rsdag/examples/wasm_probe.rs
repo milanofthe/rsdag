@@ -24,7 +24,7 @@ fn main() {
     let s = g.sin(e);
     let r = g.add(s, x);
     let jac = sparse_jacobian(&mut g, &[r], &[xs]);
-    let tape = Tape::compile(&g, &[r, jac[0][0].1], &[xs]);
+    let tape = Tape::compile(&g, &[r, jac[0][0].1], &[xs], &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[black_box(0.5)], &mut w, &mut o);
     black_box(&o);

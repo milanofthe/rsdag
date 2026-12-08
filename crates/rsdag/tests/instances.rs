@@ -122,9 +122,9 @@ fn two_instances_rewrite_differentiate_and_compile_as_inlined() {
     );
     let ins: Vec<f64> = (0..wrt.len()).map(|k| 0.2 + 0.03 * k as f64).collect();
     let (mut w, mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    Tape::compile(&g, &fixed, &wrt).eval(&ins, &mut w, &mut a);
-    Tape::compile(&g, &spec, &wrt).eval(&ins, &mut w, &mut b);
-    Tape::compile(&g, &flat, &wrt).eval(&ins, &mut w, &mut c);
+    Tape::compile(&g, &fixed, &wrt, &rsdag::Cache::new()).eval(&ins, &mut w, &mut a);
+    Tape::compile(&g, &spec, &wrt, &rsdag::Cache::new()).eval(&ins, &mut w, &mut b);
+    Tape::compile(&g, &flat, &wrt, &rsdag::Cache::new()).eval(&ins, &mut w, &mut c);
     for k in 0..a.len() {
         let tol = REORDERED * (1.0 + c[k].abs());
         assert!(
@@ -179,9 +179,9 @@ fn composite_functions_inline_and_leaves_stay_calls() {
     let all = g.inline_all(&rows);
     let x: Vec<f64> = (0..2 * N).map(|k| 0.1 + 0.02 * k as f64).collect();
     let (mut w, mut r0, mut r1, mut r2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    Tape::compile(&g, &rows, &ins).eval(&x, &mut w, &mut r0);
-    Tape::compile(&g, &flat, &ins).eval(&x, &mut w, &mut r1);
-    Tape::compile(&g, &all, &ins).eval(&x, &mut w, &mut r2);
+    Tape::compile(&g, &rows, &ins, &rsdag::Cache::new()).eval(&x, &mut w, &mut r0);
+    Tape::compile(&g, &flat, &ins, &rsdag::Cache::new()).eval(&x, &mut w, &mut r1);
+    Tape::compile(&g, &all, &ins, &rsdag::Cache::new()).eval(&x, &mut w, &mut r2);
     for k in 0..N {
         assert!(
             (r0[k] - r1[k]).abs() <= REORDERED * (1.0 + r0[k].abs()),
@@ -226,7 +226,7 @@ fn leaf_calls_with_the_same_operands_merge_into_one_instance() {
         .iter()
         .map(|&s| g.symbol_name(s).starts_with('p'))
         .collect();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let mut instances: Vec<u32> = (tape.ops().iter())
         .filter_map(|op| match *op {
             rsdag::tape::Op::Call { n_groups, .. } => Some(n_groups),
@@ -240,7 +240,7 @@ fn leaf_calls_with_the_same_operands_merge_into_one_instance() {
         "the leaf once per distinct operand list, the sum around it once per site"
     );
     let all = g.inline_all(&roots);
-    let flat = Tape::compile(&g, &all, &syms);
+    let flat = Tape::compile(&g, &all, &syms, &rsdag::Cache::new());
     let x = [0.3, -0.7, 0.2, -0.4, 1.0, 2.0, 3.0, 4.0];
     let (mut w, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
     tape.eval_prolog(&x, &mut w);

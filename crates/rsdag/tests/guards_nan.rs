@@ -35,14 +35,14 @@ fn nan_passes_the_derivatives_and_a_missing_input_shows() {
         roots.push(v);
         roots.push(d);
     }
-    let tape = Tape::compile(&g, &roots, &[xs]);
+    let tape = Tape::compile(&g, &roots, &[xs], &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[f64::NAN], &mut w, &mut o);
     assert!(o.iter().all(|v| v.is_nan()), "{o:?}");
     tape.eval(&[-2.0], &mut w, &mut o);
     assert_eq!(o[3], 0.0, "ln' below the floor");
     assert_eq!(o[5], 0.0, "sqrt' below zero");
-    let tape = Tape::compile(&g, &roots, &[ys, xs]);
+    let tape = Tape::compile(&g, &roots, &[ys, xs], &rsdag::Cache::new());
     tape.eval(&[1.0], &mut w, &mut o);
     assert!(
         o.iter().all(|v| v.is_nan()),
@@ -65,7 +65,7 @@ fn integer_powers_stay_in_range() {
         matches!(*g.node(pp), Node::Pow(b, n) if b == p && n == 1 << 20),
         "a nested power whose product overflows did not stay nested"
     );
-    let tape = Tape::compile(&g, &[big, pp], &[xs]);
+    let tape = Tape::compile(&g, &[big, pp], &[xs], &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[1.0], &mut w, &mut o);
     assert_eq!(o, vec![1.0, 1.0]);

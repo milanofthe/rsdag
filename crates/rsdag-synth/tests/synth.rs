@@ -8,7 +8,7 @@ fn a_seed_reproduces_the_same_program_and_values() {
         let mut g: Graph<F64> = Graph::new();
         let mut spec = Spec::new(42).steps(300).params(5).outputs(3);
         let (roots, syms) = build(&mut g, &mut spec);
-        let tape = Tape::compile(&g, &roots, &syms);
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
         let (mut w, mut out) = (Vec::new(), Vec::new());
         tape.eval(&inputs(&mut spec.rng(), syms.len()), &mut w, &mut out);
         (g.len(), tape.n_ops(), out)
@@ -41,7 +41,13 @@ fn every_in_crate_path_matches_the_arena() {
             o.clone()
         });
         let pure: Vec<bool> = (0..case.syms.len()).map(|k| k % 2 == 0).collect();
-        let split = Tape::compile_split(&case.graph, &case.roots, &case.syms, &pure);
+        let split = Tape::compile_split(
+            &case.graph,
+            &case.roots,
+            &case.syms,
+            &pure,
+            &rsdag::Cache::new(),
+        );
         let (mut sw, mut so) = (Vec::new(), Vec::new());
         case.expect_bits("split tape", |row| {
             split.eval(row, &mut sw, &mut so);
@@ -62,7 +68,7 @@ fn smooth_programs_differentiate_and_evaluate_like_the_arena() {
         let mut spec = Spec::new(seed).steps(120).smooth();
         let (roots, syms) = build(&mut g, &mut spec);
         let d = rsdag::differentiate(&mut g, roots[0], syms[0]);
-        let tape = Tape::compile(&g, &[roots[0], d], &syms);
+        let tape = Tape::compile(&g, &[roots[0], d], &syms, &rsdag::Cache::new());
         let row = inputs(&mut spec.rng(), syms.len());
         let (mut w, mut out) = (Vec::new(), Vec::new());
         tape.eval(&row, &mut w, &mut out);

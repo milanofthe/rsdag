@@ -24,7 +24,11 @@ fn program(seed: u64) -> (Tape, Vec<f64>, Vec<bool>) {
     let (roots, syms) = build(&mut g, &mut spec);
     let pure: Vec<bool> = (0..syms.len()).map(|k| k % 3 == 0).collect();
     let ins = inputs(&mut spec.rng(), syms.len());
-    (Tape::compile_split(&g, &roots, &syms, &pure), ins, pure)
+    (
+        Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new()),
+        ins,
+        pure,
+    )
 }
 
 fn drift(rng: &mut Rng, ins: &mut [f64], pure: &[bool], params_too: bool) {
@@ -139,7 +143,7 @@ fn a_pass_dearer_than_the_compile_waits_for_it() {
     let sum = g.reduce(rsdag::ReduceOp::Sum, calls);
     let ins: Vec<f64> = (0..n).map(|k| 1e-4 * k as f64).collect();
     for wait in [true, false] {
-        let tape = Tape::compile(&g, &[sum], &syms);
+        let tape = Tape::compile(&g, &[sum], &syms, &rsdag::Cache::new());
         let policy = Policy {
             kick_after: u32::MAX,
             wait,

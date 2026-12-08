@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::extern_fn::{ExternBundle, Instances};
-use crate::func::InterpretedBody;
+use crate::tape::cache::InterpretedBody;
 use crate::tape::{
     BackendCache, BodyBackend, BodyCompiler, Guards, ParamSelects, Program as _, Tape, TapeBody,
 };

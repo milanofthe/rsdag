@@ -50,7 +50,7 @@ fn tape(n: usize, choices: bool) -> (Tape, Vec<f64>) {
     let ins = (0..n)
         .flat_map(|i| [0.7 + 0.2 * i as f64 / n as f64, 0.6 + 0.001 * i as f64])
         .collect();
-    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     t.with_backend(&BodyBackend {
         variants: Some(VariantPolicy {
             choices: ChoicePolicy {

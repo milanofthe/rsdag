@@ -41,7 +41,7 @@ fn a_matrix_product_is_one_kernel_whatever_the_entry_order() {
         let (m, k, n) = (9, 7, 3);
         let mut g: Graph<F64> = Graph::new();
         let (roots, syms) = matmul(&mut g, m, k, n, column_major);
-        let tape = Tape::compile(&g, &roots, &syms);
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
         assert_eq!(kernels_in(&tape, "Gemm(9x7"), 1, "{}", tape.dump());
         assert_eq!(kernels_in(&tape, "Gemv"), 0, "{}", tape.dump());
         let inputs: Vec<f64> = (0..syms.len())
@@ -68,7 +68,7 @@ fn computed_factors_are_gathered() {
             roots.push(g.dot(a[i * k..(i + 1) * k].to_vec(), col));
         }
     }
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert_eq!(kernels_in(&tape, "Gemm(8x5"), 1, "{}", tape.dump());
     let inputs: Vec<f64> = (0..syms.len()).map(|i| 0.1 + 0.07 * i as f64).collect();
     assert_matches_eval(&g, &roots, &syms, &tape, &inputs);
@@ -78,7 +78,7 @@ fn computed_factors_are_gathered() {
 fn a_single_vector_stays_a_gemv() {
     let mut g: Graph<F64> = Graph::new();
     let (roots, syms) = matmul(&mut g, 10, 4, 1, false);
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert_eq!(kernels_in(&tape, "Gemv"), 1, "{}", tape.dump());
     assert_eq!(kernels_in(&tape, "Gemm"), 0);
 }
@@ -97,7 +97,7 @@ fn the_kernel_survives_specialization() {
             g.select(c, r, nr)
         })
         .collect();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let inputs: Vec<f64> = (0..syms.len())
         .map(|i| 0.02 * (i % 11) as f64 - 0.09)
         .collect();

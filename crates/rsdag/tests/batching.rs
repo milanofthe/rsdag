@@ -40,7 +40,7 @@ fn instances_with_computed_arguments_batch_into_one_call() {
             g.call(f, 0, &[a, b])
         })
         .collect();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert_eq!(batches_in(&tape), 1, "one batched call:\n{}", tape.dump());
     let row: Vec<f64> = (0..n).map(|i| 0.1 + (i % 7) as f64 * 0.05).collect();
     let env: HashMap<SymbolId, f64> = syms.iter().copied().zip(row.iter().copied()).collect();
@@ -71,7 +71,7 @@ fn instances_that_feed_instances_batch_by_depth() {
         })
         .collect();
     let roots: Vec<ExprId> = first.iter().chain(&second).copied().collect();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert_eq!(
         batches_in(&tape),
         2,

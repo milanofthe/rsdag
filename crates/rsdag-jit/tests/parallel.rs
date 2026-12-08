@@ -73,7 +73,7 @@ fn inputs() -> Vec<f64> {
 #[test]
 fn a_split_native_program_on_a_pool_is_the_serial_one() {
     let (g, roots, syms, pure) = ring();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     assert!(!tape.stages().is_empty());
     let native = NativeTape::compile(&tape).expect("native code");
     let x = inputs();
@@ -101,7 +101,7 @@ fn a_split_native_program_on_a_pool_is_the_serial_one() {
 #[test]
 fn native_calls_without_state_on_a_pool_are_the_serial_ones() {
     let (g, roots, syms, _) = ring();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let native = NativeTape::compile(&tape).expect("native code");
     let x = inputs();
     let (mut w, mut serial) = (Vec::new(), Vec::new());
@@ -114,7 +114,7 @@ fn native_calls_without_state_on_a_pool_are_the_serial_ones() {
 #[test]
 fn a_stage_across_chunks_is_the_serial_one() {
     let (g, roots, syms, pure) = ring();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let x = inputs();
     let (mut w, mut out) = (Vec::new(), Vec::new());
     tape.eval_prolog(&x, &mut w);

@@ -112,7 +112,7 @@ fn function_call_and_short_input_parity() {
     let e = ctx.exp(s);
 
     let (xi, yi) = (symbol_of(&ctx, x), symbol_of(&ctx, y));
-    let tape = Tape::compile(&ctx, &[e, s], &[xi, yi]);
+    let tape = Tape::compile(&ctx, &[e, s], &[xi, yi], &rsdag::Cache::new());
     let jit = NativeTape::compile_opts(
         &tape,
         &Options {

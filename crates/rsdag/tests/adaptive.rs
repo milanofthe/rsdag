@@ -31,7 +31,11 @@ fn specialization_alone_is_the_interpreter() {
             },
             ..Policy::default()
         };
-        let a = Adaptive::new(Tape::compile_split(&g, &roots, &syms, &pure), policy, None);
+        let a = Adaptive::new(
+            Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new()),
+            policy,
+            None,
+        );
         let mut rng = Rng::new(seed + 7);
         let (mut w, mut o, mut rw, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for episode in 0..40 {
@@ -66,7 +70,7 @@ fn a_session_evaluates_as_the_program() {
     let (roots, syms) = build(&mut g, &mut spec);
     let pure: Vec<bool> = (0..syms.len()).map(|k| k % 2 == 0).collect();
     let ins = inputs(&mut spec.rng(), syms.len());
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let program = Adaptive::new(tape, Policy::default(), None);
     let (mut work, mut want) = (Vec::new(), Vec::new());
     let at = |k: usize| -> Vec<f64> {
@@ -140,7 +144,7 @@ fn select_regions() -> (Graph<F64>, Vec<rsdag::ExprId>, Vec<rsdag::SymbolId>) {
 #[test]
 fn a_specialization_is_compiled_where_the_interpreted_one_does_not_serve() {
     let (g, roots, syms) = select_regions();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let full = tape.n_ops();
     let a = Adaptive::new(
         tape,

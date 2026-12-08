@@ -54,7 +54,7 @@ fn circuit(n: usize) -> Circuit {
 }
 
 fn tape(c: &Circuit, specialize_over_choices: bool) -> Tape {
-    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     t.with_backend(&BodyBackend {
         variants: Some(VariantPolicy {
             choices: ChoicePolicy {

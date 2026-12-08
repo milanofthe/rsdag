@@ -16,9 +16,8 @@
 //!   is how a single-instance module keeps a fully symbolic fragment and how
 //!   the differential reference (every instance as its own graph) is produced;
 //! - **evaluation** runs the body once per distinct argument list and reads
-//!   the outputs, in the arena evaluator through a per-function tape and in a
-//!   compiled tape through its body (its native forms
-//!   and lane batching); a batch of calls into one function is what the SIMD
+//!   the outputs, in a compiled tape through its body (its native forms and
+//!   lane batching); a batch of calls into one function is what the SIMD
 //!   lanes evaluate.
 //!
 //! An *extern* function has no symbolic body: its outputs, including the
@@ -33,7 +32,6 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::extern_fn::ExternBundle;
 use crate::node::{ExprId, SymbolId};
 use crate::role::{OutputRole, ParamRole};
-use crate::tape::Program as _;
 
 /// Index of a function in a [`Graph`](crate::graph::Graph).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -57,19 +55,6 @@ pub enum Output {
     Zero,
 }
 
-#[derive(Clone)]
-pub(crate) struct Body {
-    pub(crate) bundle: crate::tape::Bundle,
-    pub(crate) slot_of: Vec<Option<u32>>,
-}
-
-fn push_root(roots: &mut Vec<ExprId>, slot_of: &mut [Option<u32>], k: u32, e: ExprId) -> u32 {
-    let slot = roots.len() as u32;
-    slot_of[k as usize] = Some(slot);
-    roots.push(e);
-    slot
-}
-
 /// A function of a [`Graph`](crate::graph::Graph), read through its
 /// accessors and changed only through the graph, so the derivative index
 /// always says what the output roles say.
@@ -80,8 +65,6 @@ pub struct Function {
     outputs: Vec<Output>,
     output_roles: Vec<OutputRole>,
     extern_body: Option<Arc<dyn ExternBundle>>,
-    interpreted: std::sync::Mutex<Vec<Body>>,
-    lowered: std::sync::Mutex<Option<Arc<crate::tape::Lowered>>>,
     deriv_index: HashMap<(u32, u32), u32>,
     pub(crate) deps: std::sync::Mutex<Option<Arc<crate::graph::Deps>>>,
     support: std::sync::Mutex<Vec<Option<Arc<[u32]>>>>,
@@ -91,92 +74,6 @@ pub struct Function {
 }
 
 pub(crate) type ReadsKey = (crate::graph::Through, Box<[u32]>);
-
-pub(crate) struct InterpretedBody {
-    pub(crate) tape: crate::tape::Tape,
-    n_out: usize,
-    pure: Vec<bool>,
-    pub(crate) backends: crate::tape::BackendCache,
-    rate: crate::parallel::Rate,
-}
-
-impl InterpretedBody {
-    pub(crate) fn new(tape: crate::tape::Tape, n_out: usize, pure: Vec<bool>) -> InterpretedBody {
-        InterpretedBody {
-            tape,
-            n_out,
-            pure,
-            backends: Default::default(),
-            rate: crate::parallel::Rate::new(crate::constants::INTERPRETED_NS_PER_OP),
-        }
-    }
-}
-
-impl ExternBundle for InterpretedBody {
-    fn n_outputs(&self) -> usize {
-        self.n_out
-    }
-    fn rate(&self) -> &crate::parallel::Rate {
-        &self.rate
-    }
-    fn batch_lanes(&self) -> usize {
-        self.tape.batch_lanes()
-    }
-    fn call_into(&self, args: &[f64], _work: &mut [f64], out: &mut [f64]) {
-        let at = crate::Instances::first(1, args.len(), 0);
-        self.tape.eval_batch(args, out, self.n_out, &at);
-    }
-    fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
-        let at = crate::Instances::first(n_groups, n_args, 0);
-        self.tape.eval_batch(args, out, self.n_out, &at);
-    }
-    fn state_len(&self) -> usize {
-        self.tape.state_len()
-    }
-    fn pure_args(&self) -> &[bool] {
-        &self.pure
-    }
-    fn prolog_into(&self, pure: &[f64], _work: &mut [f64], state: &mut [f64]) {
-        let at = crate::Instances::first(1, pure.len(), self.tape.state_len());
-        self.prolog_batch(pure, state, &at);
-    }
-    fn prolog_batch(&self, pure: &[f64], states: &mut [f64], at: &crate::Instances) {
-        self.tape.prolog_batch(&self.pure, pure, states, at);
-    }
-    fn main_into(&self, args: &[f64], state: &[f64], _work: &mut [f64], out: &mut [f64]) {
-        let at = crate::Instances::first(1, args.len(), self.tape.state_len());
-        self.main_batch(args, state, out, &at);
-    }
-    fn main_batch(&self, args: &[f64], states: &[f64], out: &mut [f64], at: &crate::Instances) {
-        self.tape.main_batch(args, states, out, self.n_out, at);
-    }
-    fn main_reads(&self) -> Option<Vec<u32>> {
-        Some(self.tape.main_reads())
-    }
-}
-
-impl crate::tape::TapeBody for InterpretedBody {
-    fn body(&self) -> &crate::tape::Tape {
-        &self.tape
-    }
-    fn backend_cache(&self) -> &crate::tape::BackendCache {
-        &self.backends
-    }
-}
-
-pub(crate) fn body_bundle(
-    tape: crate::tape::Tape,
-    n_out: usize,
-    pure: Vec<bool>,
-) -> crate::tape::Bundle {
-    let specializes =
-        (!pure.is_empty() && tape.has_param_selects(&pure)) || tape.n_main_selects() > 0;
-    let full = InterpretedBody::new(tape, n_out, pure);
-    crate::tape::Bundle::Body(match specializes {
-        true => Arc::new(crate::variant::VariantBody::new(full)),
-        false => Arc::new(full),
-    })
-}
 
 pub(crate) struct Globals {
     pub(crate) exprs: Arc<[ExprId]>,
@@ -197,8 +94,6 @@ impl Function {
             outputs: Vec::new(),
             output_roles: Vec::new(),
             extern_body,
-            interpreted: Default::default(),
-            lowered: Default::default(),
             deriv_index: HashMap::default(),
             deps: Default::default(),
             support: Default::default(),
@@ -337,154 +232,6 @@ impl Function {
     }
     pub(crate) fn extern_body(&self) -> Option<&Arc<dyn ExternBundle>> {
         self.extern_body.as_ref()
-    }
-
-    pub(crate) fn body_for<K: crate::field::Field>(
-        &self,
-        ctx: &crate::graph::Graph<K>,
-        needed: &[u32],
-    ) -> Body {
-        if self.extern_body.is_none() {
-            let built = self.interpreted.lock().unwrap();
-            let covering = built.iter().filter(|c| self.covers(c, needed));
-            if let Some(c) = covering.min_by_key(|c| c.bundle.n_outputs()) {
-                return c.clone();
-            }
-        }
-        self.build_body(ctx, needed)
-    }
-
-    fn build_body<K: crate::field::Field>(
-        &self,
-        ctx: &crate::graph::Graph<K>,
-        needed: &[u32],
-    ) -> Body {
-        if let Some(b) = &self.extern_body {
-            return Body {
-                bundle: crate::tape::Bundle::Extern(b.clone()),
-                slot_of: self
-                    .outputs
-                    .iter()
-                    .map(|o| match o {
-                        Output::Slot(k) => Some(*k),
-                        _ => None,
-                    })
-                    .collect(),
-            };
-        }
-        let mut roots = Vec::new();
-        let mut slot_of = vec![None; self.outputs.len()];
-        self.push_expr_roots(needed, &mut roots, &mut slot_of);
-        self.interpreted_body(ctx, roots, slot_of)
-    }
-
-    fn push_expr_roots(
-        &self,
-        needed: &[u32],
-        roots: &mut Vec<ExprId>,
-        slot_of: &mut [Option<u32>],
-    ) {
-        for &k in needed {
-            if let (Output::Expr(e), None) = (self.outputs[k as usize], slot_of[k as usize]) {
-                push_root(roots, slot_of, k, e);
-            }
-        }
-    }
-
-    fn interpreted_body<K: crate::field::Field>(
-        &self,
-        ctx: &crate::graph::Graph<K>,
-        roots: Vec<ExprId>,
-        slot_of: Vec<Option<u32>>,
-    ) -> Body {
-        let globals = &self.globals_in(ctx).symbols;
-        let params_then_globals: Vec<crate::node::SymbolId> = self
-            .params
-            .iter()
-            .copied()
-            .chain(globals.iter().copied())
-            .collect();
-        let pure: Vec<bool> = self
-            .param_roles
-            .iter()
-            .map(|r| matches!(r, ParamRole::Param))
-            .chain(globals.iter().map(|_| true))
-            .collect();
-        let pure = if pure.iter().any(|&p| p) {
-            pure
-        } else {
-            Vec::new()
-        };
-        let tape = self.view(ctx, &roots, &params_then_globals, &pure);
-        let bundle = body_bundle(tape, roots.len(), pure);
-        let body = Body { bundle, slot_of };
-        self.interpreted.lock().unwrap().push(body.clone());
-        body
-    }
-
-    fn view<K: crate::field::Field>(
-        &self,
-        ctx: &crate::graph::Graph<K>,
-        roots: &[ExprId],
-        inputs: &[crate::node::SymbolId],
-        pure: &[bool],
-    ) -> crate::tape::Tape {
-        let split = (!pure.is_empty()).then_some(pure);
-        let held = self.lowered.lock().unwrap().clone();
-        let lowered = match held {
-            Some(l) if l.serves(roots, inputs, split) => l,
-            held => {
-                let mut all: Vec<ExprId> = (held.iter())
-                    .filter(|l| l.signature(inputs, split))
-                    .flat_map(|l| l.roots().to_vec())
-                    .collect();
-                all.extend_from_slice(roots);
-                let l = Arc::new(crate::tape::Lowered::new(ctx, &all, inputs, split));
-                *self.lowered.lock().unwrap() = Some(l.clone());
-                l
-            }
-        };
-        lowered.tape(ctx, roots)
-    }
-
-    pub(crate) fn body_exact<K: crate::field::Field>(
-        &self,
-        ctx: &crate::graph::Graph<K>,
-        needed: &[u32],
-    ) -> Body {
-        if self.extern_body.is_none() {
-            let mut exprs: Vec<u32> = (needed.iter().copied())
-                .filter(|&k| matches!(self.outputs[k as usize], Output::Expr(_)))
-                .collect();
-            exprs.sort_unstable();
-            exprs.dedup();
-            let built = self.interpreted.lock().unwrap();
-            let exact = (built.iter())
-                .find(|c| self.covers(c, needed) && c.bundle.n_outputs() == exprs.len());
-            if let Some(c) = exact {
-                return c.clone();
-            }
-        }
-        self.build_body(ctx, needed)
-    }
-
-    pub(crate) fn slot_outputs(&self, bundle: &crate::tape::Bundle) -> Option<Vec<u32>> {
-        let built = self.interpreted.lock().unwrap();
-        let body = built.iter().find(|c| c.bundle.same(bundle))?;
-        let mut outs = vec![u32::MAX; body.bundle.n_outputs()];
-        for (k, s) in body.slot_of.iter().enumerate() {
-            if let Some(s) = s {
-                outs[*s as usize] = k as u32;
-            }
-        }
-        Some(outs)
-    }
-
-    fn covers(&self, body: &Body, needed: &[u32]) -> bool {
-        needed.iter().all(|&k| {
-            !matches!(self.outputs[k as usize], Output::Expr(_))
-                || body.slot_of.get(k as usize).is_some_and(|s| s.is_some())
-        })
     }
 
     /// The expression outputs carrying `role`, and their roles, in output

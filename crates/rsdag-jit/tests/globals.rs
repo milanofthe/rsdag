@@ -57,9 +57,9 @@ fn native_calls_read_their_globals() {
     let pure: Vec<bool> = (0..syms.len()).map(|k| k > n).collect();
     for split in [false, true] {
         let tape = if split {
-            Tape::compile_split(&g, &roots, &syms, &pure)
+            Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new())
         } else {
-            Tape::compile(&g, &roots, &syms)
+            Tape::compile(&g, &roots, &syms, &rsdag::Cache::new())
         };
         let native = NativeTape::compile(&tape).expect("native code");
         let (mut w1, mut o1) = (Vec::new(), Vec::new());
@@ -124,7 +124,7 @@ fn native_bound_calls_are_the_full_ones() {
         let (g, roots, syms, n) = build(bound);
         let x: Vec<f64> = (0..syms.len()).map(|k| 0.1 + 0.029 * k as f64).collect();
         let pure: Vec<bool> = (0..syms.len()).map(|k| k >= n).collect();
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
         let native = NativeTape::compile(&tape).expect("native code");
         let (mut w, mut o) = (Vec::new(), Vec::new());
         native.eval_prolog(&x, &mut w);

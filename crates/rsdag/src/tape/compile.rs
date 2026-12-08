@@ -42,12 +42,13 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet, FxHasher};
 
+use super::cache::{Body, Cache};
 use super::calls::Operands;
 use super::topo::Topo;
 use super::Bundle;
 use super::{input_index, Accum, Fold, Op, Region, Src, Tape, INPUT};
 use crate::field::Field;
-use crate::func::{Body, FuncId, Output};
+use crate::func::{FuncId, Output};
 use crate::graph::Graph;
 use crate::graph::NO_CONTEXT;
 use crate::node::{ArgList, ExprId, Node, SymbolId};
@@ -87,8 +88,18 @@ impl Tape {
     /// from every instance then run as one batch, as in a flat graph.
     /// Differentiate and specialize on the hierarchy first: that work stays
     /// on its functions.
-    pub fn compile<K: Field>(ctx: &Graph<K>, roots: &[ExprId], input_syms: &[SymbolId]) -> Tape {
-        Self::compile_inner(ctx, roots, input_syms, None)
+    ///
+    /// `cache` keeps what the compilation makes of the graph's functions
+    /// (their bodies, templates and plans) for the next compilation of the
+    /// same graph, whose tapes then share the bodies; a cache serves one
+    /// graph.
+    pub fn compile<K: Field>(
+        ctx: &Graph<K>,
+        roots: &[ExprId],
+        input_syms: &[SymbolId],
+        cache: &Cache,
+    ) -> Tape {
+        Self::compile_inner(ctx, roots, input_syms, None, cache)
     }
 
     /// [`compile`](Self::compile) with a prolog split: `pure_inputs[k]` marks
@@ -105,8 +116,9 @@ impl Tape {
         roots: &[ExprId],
         input_syms: &[SymbolId],
         pure_inputs: &[bool],
+        cache: &Cache,
     ) -> Tape {
-        Self::compile_inner(ctx, roots, input_syms, Some(pure_inputs))
+        Self::compile_inner(ctx, roots, input_syms, Some(pure_inputs), cache)
     }
 
     fn compile_inner<K: Field>(
@@ -114,9 +126,10 @@ impl Tape {
         roots: &[ExprId],
         input_syms: &[SymbolId],
         pure_inputs: Option<&[bool]>,
+        cache: &Cache,
     ) -> Tape {
         let _s = rsprobe::scope!("compile");
-        let program = lower(ctx, roots, input_syms, pure_inputs);
+        let program = lower(ctx, roots, input_syms, pure_inputs, cache);
         finish(program, pure_inputs, input_syms.len())
     }
 }
@@ -126,13 +139,18 @@ fn lower<K: Field>(
     roots: &[ExprId],
     input_syms: &[SymbolId],
     pure_inputs: Option<&[bool]>,
+    cache: &Cache,
 ) -> Program {
+    cache.check(ctx);
     let forest = {
         let _s = rsprobe::scope!("analyze");
         Forest::analyze(ctx, roots, input_syms, pure_inputs)
     };
     rsprobe::add!("nodes", forest.base.len());
-    let mut templates = Templates::default();
+    let mut templates = Templates {
+        cache,
+        expanded_leaf_calls_apart: false,
+    };
     let mut program = {
         let _s = rsprobe::scope!("lower");
         forest.lower(ctx, roots, &mut templates)
@@ -199,9 +217,10 @@ impl Lowered {
         roots: &[ExprId],
         input_syms: &[SymbolId],
         pure_inputs: Option<&[bool]>,
+        cache: &Cache,
     ) -> Lowered {
         let _s = rsprobe::scope!("lowered");
-        let program = lower(ctx, roots, input_syms, pure_inputs);
+        let program = lower(ctx, roots, input_syms, pure_inputs, cache);
         let mut first_index_of_root: HashMap<ExprId, u32> = HashMap::default();
         for (k, &r) in roots.iter().enumerate() {
             first_index_of_root.entry(r).or_insert(k as u32);
@@ -240,7 +259,8 @@ impl Lowered {
     }
 
     /// The tape computing `roots`, each one of the lowered roots.
-    pub fn tape<K: Field>(&self, ctx: &Graph<K>, roots: &[ExprId]) -> Tape {
+    pub fn tape<K: Field>(&self, ctx: &Graph<K>, roots: &[ExprId], cache: &Cache) -> Tape {
+        cache.check(ctx);
         let _s = rsprobe::scope!("view");
         let mut p = self.program.clone();
         p.roots = (roots.iter())
@@ -253,7 +273,7 @@ impl Lowered {
         {
             let _s = rsprobe::scope!("narrow");
             p.retain_reachable();
-            while p.narrow_calls(ctx, pure) {
+            while p.narrow_calls(ctx, pure, cache) {
                 p.retain_reachable();
             }
         }
@@ -967,11 +987,12 @@ impl Program {
         &mut self,
         ctx: &Graph<K>,
         pure_inputs: Option<&[bool]>,
+        cache: &Cache,
     ) -> bool {
         let mut group_outputs_read: HashMap<u32, Vec<bool>> = HashMap::default();
         let mut between: HashMap<u32, Arc<Between>> = HashMap::default();
         {
-            let known = ctx.between.lock().unwrap();
+            let known = cache.between.lock().unwrap();
             for (i, inst) in self.insts.iter().enumerate() {
                 if let Kind::Call {
                     bundle,
@@ -1049,16 +1070,15 @@ impl Program {
                 moved.insert(i, (at, used.len() as u32, narrowed.slots.clone()));
                 continue;
             }
-            let function = ctx.func(FuncId(func));
             let old = self.bundles[bundle as usize].clone();
-            let Some(outs) = function.slot_outputs(&old) else {
+            let Some(outs) = cache.slot_outputs(FuncId(func), &old) else {
                 continue;
             };
             let needed: Vec<u32> = (used.iter().zip(&outs))
                 .filter(|(&u, _)| u)
                 .map(|(_, &k)| k)
                 .collect();
-            let body = function.body_exact(ctx, &needed);
+            let body = cache.body_exact(ctx, FuncId(func), &needed);
             if body.bundle.same(&old) {
                 continue;
             }
@@ -1582,7 +1602,11 @@ impl Forest {
             batches: Vec::new(),
             template_consts_by_bits: HashMap::default(),
         };
-        let mut bodies = Bodies::default();
+        let mut bodies = Bodies {
+            cache: templates.cache,
+            of: HashMap::default(),
+            bundle_idx: HashMap::default(),
+        };
         for unit in order {
             match unit {
                 Unit::Node(i) => {
@@ -2868,7 +2892,7 @@ impl Between {
             true => pure_in.to_vec(),
             false => Vec::new(),
         };
-        crate::func::body_bundle(tape, n_out, pure_args)
+        super::cache::body_bundle(tape, n_out, pure_args)
     }
 
     fn narrowed(&self, read: &[bool]) -> Arc<Narrowed> {
@@ -3076,12 +3100,12 @@ impl Lowering {
     }
 }
 
-#[derive(Default)]
-struct Templates {
+struct Templates<'c> {
+    cache: &'c Cache,
     expanded_leaf_calls_apart: bool,
 }
 
-impl Templates {
+impl Templates<'_> {
     fn get<K: Field>(
         &mut self,
         ctx: &Graph<K>,
@@ -3092,7 +3116,7 @@ impl Templates {
         self.expanded_leaf_calls_apart = true;
         let key = (f, outs.to_vec(), mask);
         // https://github.com/milanofthe/rsdag/issues/241
-        let cached = ctx.templates.lock().unwrap().get(&key).cloned();
+        let cached = self.cache.templates.lock().unwrap().get(&key).cloned();
         if let Some(t) = cached {
             return t;
         }
@@ -3126,12 +3150,12 @@ impl Templates {
             .collect();
         lw.p.roots = all;
         let t = Arc::new(lw.p);
-        ctx.templates.lock().unwrap().insert(key, t.clone());
+        self.cache.templates.lock().unwrap().insert(key, t.clone());
         t
     }
 }
 
-impl Templates {
+impl Templates<'_> {
     fn plan<K: Field>(
         &mut self,
         ctx: &Graph<K>,
@@ -3140,7 +3164,7 @@ impl Templates {
         mask: Option<Vec<bool>>,
     ) -> Arc<Plan> {
         let key = (f, outs.to_vec(), mask);
-        let cached = ctx.plans.lock().unwrap().get(&key).cloned();
+        let cached = self.cache.plans.lock().unwrap().get(&key).cloned();
         if let Some(plan) = cached {
             self.expanded_leaf_calls_apart = true;
             return plan;
@@ -3148,19 +3172,24 @@ impl Templates {
         let t = self.get(ctx, f, outs, key.2.clone());
         let func = ctx.func(FuncId(f));
         let n_inputs = func.params().len() + func.globals_in(ctx).symbols.len();
-        let plan = Arc::new(Plan::of(&t, key.2.as_deref(), n_inputs, &ctx.between));
-        ctx.plans.lock().unwrap().insert(key, plan.clone());
+        let plan = Arc::new(Plan::of(
+            &t,
+            key.2.as_deref(),
+            n_inputs,
+            &self.cache.between,
+        ));
+        self.cache.plans.lock().unwrap().insert(key, plan.clone());
         plan
     }
 }
 
-#[derive(Default)]
-struct Bodies {
+struct Bodies<'c> {
+    cache: &'c Cache,
     of: HashMap<(u32, u32), (u32, Body)>,
     bundle_idx: HashMap<usize, u32>,
 }
 
-impl Bodies {
+impl Bodies<'_> {
     fn intern(&mut self, bundles: &mut Vec<Bundle>, bundle: &Bundle) -> u32 {
         let ptr = bundle.address();
         *self.bundle_idx.entry(ptr).or_insert_with(|| {
@@ -3177,9 +3206,9 @@ impl Bodies {
         set: u32,
         sets: &[Vec<u32>],
     ) -> (u32, &Body) {
-        let bundle_idx = &mut self.bundle_idx;
+        let (bundle_idx, cache) = (&mut self.bundle_idx, self.cache);
         let (b, body) = self.of.entry((f, set)).or_insert_with(|| {
-            let body = ctx.func(FuncId(f)).body_for(ctx, &sets[set as usize]);
+            let body = cache.body_for(ctx, FuncId(f), &sets[set as usize]);
             let ptr = body.bundle.address();
             let b = *bundle_idx.entry(ptr).or_insert_with(|| {
                 bundles.push(body.bundle.clone());

@@ -33,8 +33,8 @@ fn a_split_caller_runs_the_callees_prolog_in_its_own() {
             syms,
             pure,
         } = circuit(n, |g| exp_ln_device(g, 40), &["q"]);
-        let split = Tape::compile_split(&g, &roots, &syms, &pure);
-        let whole = Tape::compile(&g, &roots, &syms);
+        let split = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+        let whole = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
         assert!(
             split.dump().contains("CallProlog"),
             "{n} instances:\n{}",
@@ -78,8 +78,8 @@ fn instances_of_the_same_parameters_share_a_state_with_the_same_results() {
         syms,
         pure,
     } = circuit(qs.len(), |g| exp_ln_device(g, 40), &["q"]);
-    let split = Tape::compile_split(&g, &roots, &syms, &pure);
-    let whole = Tape::compile(&g, &roots, &syms);
+    let split = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+    let whole = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let ins = |t: f64| -> Vec<f64> {
         (0..syms.len())
             .map(|k| match k % 2 {
@@ -149,7 +149,7 @@ fn a_call_of_many_blocks_of_instances_gives_each_what_one_block_gives() {
                 (i, j) => qs[(i + j) % qs.len()],
             })
             .collect();
-        let split = Tape::compile_split(&g, &roots, &syms, &pure);
+        let split = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
         let mut w = vec![0.0; split.work_len()];
         let mut out = vec![0.0; split.out_len()];
         split.eval_prolog_into(&ins, &mut w);
@@ -215,8 +215,8 @@ fn instances_share_rows_by_the_arguments_they_own() {
             };
             roots.push(g.call(f, 0, &[x, card, q]));
         }
-        let split = Tape::compile_split(&g, &roots, &syms, &pure);
-        let whole = Tape::compile(&g, &roots, &syms);
+        let split = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
+        let whole = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
         let prolog = (0..split.ops().len())
             .find(|&i| matches!(split.ops()[i], rsdag::tape::Op::CallProlog { .. }))
             .expect("a prolog call");

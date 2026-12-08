@@ -110,7 +110,7 @@ fn tape_matches_arena_sweep_bit_exact() {
 
         let want = eval(&ctx, &[root], &env)[0];
 
-        let tape = Tape::compile(&ctx, &[root], &sym_ids);
+        let tape = Tape::compile(&ctx, &[root], &sym_ids, &rsdag::Cache::new());
         let (mut work, mut out) = (Vec::new(), Vec::new());
         tape.eval(&inputs, &mut work, &mut out);
         let got = out[0];
@@ -139,8 +139,8 @@ fn split_tape_matches_unsplit_bit_exact_over_main_passes_of_one_prolog() {
         let at_least_one_impure = rng.below(nsym);
         pure[at_least_one_impure] = false;
 
-        let plain = Tape::compile(&ctx, &[root], &sym_ids);
-        let split = Tape::compile_split(&ctx, &[root], &sym_ids, &pure);
+        let plain = Tape::compile(&ctx, &[root], &sym_ids, &rsdag::Cache::new());
+        let split = Tape::compile_split(&ctx, &[root], &sym_ids, &pure, &rsdag::Cache::new());
 
         let (mut w1, mut o1) = (Vec::new(), Vec::new());
         let (mut w2, mut o2) = (Vec::new(), Vec::new());
@@ -183,7 +183,7 @@ fn liveness_reuses_slots_on_deep_chains() {
         let c = ctx.konst_f64(i as f64);
         acc = ctx.add(acc, c);
     }
-    let tape = Tape::compile(&ctx, &[acc], &[sym_id(&ctx, x)]);
+    let tape = Tape::compile(&ctx, &[acc], &[sym_id(&ctx, x)], &rsdag::Cache::new());
     assert!(
         tape.n_slots() <= 8,
         "expected a handful of live slots, got {}",
@@ -231,7 +231,7 @@ fn long_reduce_and_dot_lists_on_the_4_lane_path_match_the_arena_bit_exact() {
             .collect();
         let want = eval(&ctx, &[root], &env)[0];
 
-        let tape = Tape::compile(&ctx, &[root], &sym_ids);
+        let tape = Tape::compile(&ctx, &[root], &sym_ids, &rsdag::Cache::new());
         let (mut work, mut out) = (Vec::new(), Vec::new());
         tape.eval(&inputs, &mut work, &mut out);
         assert!(
@@ -251,7 +251,7 @@ fn specialize_pins_and_guards() {
     let ex = ctx.exp(x);
     let nx = ctx.neg(x);
     let y = ctx.select(c, ex, nx);
-    let tape = Tape::compile(&ctx, &[y], &[sym_id(&ctx, x)]);
+    let tape = Tape::compile(&ctx, &[y], &[sym_id(&ctx, x)], &rsdag::Cache::new());
     assert_eq!(tape.n_selects(), 1);
 
     let (mut w, mut o) = (Vec::new(), Vec::new());
@@ -300,7 +300,7 @@ fn specialized_tape_matches_full_bit_exact_and_its_guards_catch_every_live_flip(
         let steps = 8 + rng.below(24);
         let r1 = build_branchy(&mut ctx, &mut rng, &syms, steps);
         let r2 = build_branchy(&mut ctx, &mut rng, &syms, steps);
-        let tape = Tape::compile(&ctx, &[r1, r2], &sym_ids);
+        let tape = Tape::compile(&ctx, &[r1, r2], &sym_ids, &rsdag::Cache::new());
 
         let mut inputs: Vec<f64> = (0..nsym).map(|_| rng.val()).collect();
         let (mut w, mut of, mut os) = (Vec::new(), Vec::new(), Vec::new());
@@ -410,7 +410,7 @@ fn partial_specialization_checked_evals_bit_exact_while_unpinned_selects_flip() 
         let sym_ids: Vec<SymbolId> = syms.iter().map(|&e| sym_id(&ctx, e)).collect();
         let steps = 8 + rng.below(24);
         let root = build_with_syms(&mut ctx, &mut rng, &syms, steps, true);
-        let tape = Tape::compile(&ctx, &[root], &sym_ids);
+        let tape = Tape::compile(&ctx, &[root], &sym_ids, &rsdag::Cache::new());
         if tape.n_selects() == 0 {
             continue;
         }

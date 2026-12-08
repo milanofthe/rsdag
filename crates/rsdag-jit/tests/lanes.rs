@@ -149,7 +149,7 @@ fn inputs(n: usize, shift: usize) -> Vec<f64> {
 fn lanes_are_the_scalar_code_for_every_op_and_value() {
     for n in [2usize, 3, 7] {
         let (g, roots, syms, pure) = program(n);
-        let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+        let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
         let native = native(&tape);
         for shift in 0..SPECIAL.len() {
             let x = inputs(n, shift);
@@ -180,7 +180,7 @@ fn lanes_are_the_scalar_code_for_every_op_and_value() {
 fn lanes_without_state_are_the_scalar_code() {
     let n = 5;
     let (g, roots, syms, _) = program(n);
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let native = native(&tape);
     for shift in 0..SPECIAL.len() {
         let x = inputs(n, shift);

@@ -13,8 +13,8 @@ fn a_larger_buffer_from_another_tape_serves_prolog_and_main() {
     let mut g: Graph<F64> = Graph::new();
     let (big, syms) = sine_series(&mut g, 200);
     let (small, _) = sine_series(&mut g, 5);
-    let big_tape = Tape::compile_split(&g, &[big], &syms, &[true, false]);
-    let small_tape = Tape::compile_split(&g, &[small], &syms, &[true, false]);
+    let big_tape = Tape::compile_split(&g, &[big], &syms, &[true, false], &rsdag::Cache::new());
+    let small_tape = Tape::compile_split(&g, &[small], &syms, &[true, false], &rsdag::Cache::new());
     let inputs: [f64; 2] = [0.3, 0.7];
     let (mut work, mut out) = (Vec::new(), Vec::new());
     big_tape.eval(&inputs, &mut work, &mut out);

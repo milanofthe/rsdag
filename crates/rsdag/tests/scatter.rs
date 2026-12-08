@@ -191,25 +191,30 @@ fn an_entry_is_a_node_and_its_expansion_the_fold_of_its_calls() {
 
 #[test]
 fn an_entry_evaluates_as_its_expansion_in_the_arena_and_on_a_tape() {
+    let cache = rsdag::Cache::new();
     let n = net();
     let at_entries = rsdag::eval(&n.g, &n.entries, &n.env);
     let at_expansion = rsdag::eval(&n.g, &n.by_hand, &n.env);
     assert!(identical(&at_entries, &at_expansion));
 
     let (syms, pure, at) = n.inputs();
-    let whole = run(&Tape::compile(&n.g, &n.entries, &syms), &at);
+    let whole = run(&Tape::compile(&n.g, &n.entries, &syms, &cache), &at);
     assert!(identical(&whole, &at_expansion));
-    let split = run(&Tape::compile_split(&n.g, &n.entries, &syms, &pure), &at);
+    let split = run(
+        &Tape::compile_split(&n.g, &n.entries, &syms, &pure, &cache),
+        &at,
+    );
     assert!(identical(&split, &at_expansion));
 
-    let lowered = Lowered::new(&n.g, &n.entries, &syms, Some(&pure));
+    let lowered = Lowered::new(&n.g, &n.entries, &syms, Some(&pure), &cache);
     let some = [n.entries[4], n.entries[1]];
-    let view = run(&lowered.tape(&n.g, &some), &at);
+    let view = run(&lowered.tape(&n.g, &some, &cache), &at);
     assert!(identical(&view, &[at_expansion[4], at_expansion[1]]));
 }
 
 #[test]
 fn a_view_computes_the_entries_it_reads_and_what_they_read() {
+    let cache = rsdag::Cache::new();
     const ENTRIES: usize = 3;
     let mut g: Graph<F64> = Graph::new();
     let f = common::exp_ln_device(&mut g, 2);
@@ -231,7 +236,7 @@ fn a_view_computes_the_entries_it_reads_and_what_they_read() {
     };
     let entries = g.scatter(2 * ENTRIES, &[placement]);
     let inputs: Vec<f64> = (0..syms.len()).map(|k| 0.1 + 0.01 * k as f64).collect();
-    let lowered = Lowered::new(&g, &entries, &syms, None);
+    let lowered = Lowered::new(&g, &entries, &syms, None, &cache);
     let kernel = |tape: &Tape| -> (u32, u32) {
         let mut found = (0, 0);
         for op in tape.ops() {
@@ -243,9 +248,9 @@ fn a_view_computes_the_entries_it_reads_and_what_they_read() {
         }
         found
     };
-    let all = lowered.tape(&g, &entries);
+    let all = lowered.tape(&g, &entries, &cache);
     assert_eq!(kernel(&all), (2 * ENTRIES as u32, 2));
-    let of_the_first_output = lowered.tape(&g, &entries[..ENTRIES]);
+    let of_the_first_output = lowered.tape(&g, &entries[..ENTRIES], &cache);
     assert_eq!(
         kernel(&of_the_first_output),
         (ENTRIES as u32, 1),
@@ -259,11 +264,12 @@ fn a_view_computes_the_entries_it_reads_and_what_they_read() {
 
 #[test]
 fn an_entry_and_a_call_read_one_instance() {
+    let cache = rsdag::Cache::new();
     let mut n = net();
     let call = n.g.call(n.f, 2, &n.first_site);
     let (syms, _, at) = n.inputs();
     let roots: Vec<ExprId> = n.entries.iter().copied().chain([call]).collect();
-    let tape = Tape::compile(&n.g, &roots, &syms);
+    let tape = Tape::compile(&n.g, &roots, &syms, &cache);
     let instances: u32 = (tape.ops().iter())
         .map(|op| match *op {
             Op::Call { n_groups, .. } => n_groups,

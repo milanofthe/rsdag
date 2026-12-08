@@ -16,7 +16,7 @@ use crate::tape::{Program, Tape};
 /// non-finite value is the origin, since a node's operands have smaller ids.
 pub fn eval<K: Field>(ctx: &Graph<K>, roots: &[ExprId], env: &HashMap<SymbolId, f64>) -> Vec<f64> {
     let (syms, inputs): (Vec<SymbolId>, Vec<f64>) = env.iter().map(|(&s, &v)| (s, v)).unzip();
-    let tape = Tape::compile(ctx, roots, &syms);
+    let tape = Tape::compile(ctx, roots, &syms, &crate::tape::Cache::new());
     let mut work = vec![0.0; tape.work_len()];
     let mut out = vec![0.0; tape.out_len()];
     tape.eval_into(&inputs, &mut work, &mut out);

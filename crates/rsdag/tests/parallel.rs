@@ -67,7 +67,7 @@ fn inputs() -> Vec<f64> {
 #[test]
 fn stages_hold_the_independent_calls() {
     let (g, roots, syms, pure) = ring();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let st = tape.stages();
     assert!(!st.is_empty(), "the device calls form stages");
     let calls: u32 = st.iter().map(|s| s.instances).sum();
@@ -81,7 +81,7 @@ fn stages_hold_the_independent_calls() {
 #[test]
 fn a_split_program_on_a_pool_is_the_serial_one() {
     let (g, roots, syms, pure) = ring();
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let x = inputs();
     let (mut w, mut out) = (Vec::new(), Vec::new());
     tape.eval_prolog(&x, &mut w);
@@ -105,7 +105,7 @@ fn a_split_program_on_a_pool_is_the_serial_one() {
 #[test]
 fn calls_without_state_on_a_pool_are_the_serial_ones() {
     let (g, roots, syms, _) = ring();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     assert!(!tape.stages().is_empty());
     let x = inputs();
     let serial = eval(&tape, &x);
@@ -116,7 +116,7 @@ fn calls_without_state_on_a_pool_are_the_serial_ones() {
 #[test]
 fn small_stages_stay_serial_and_nothing_is_installed_outside() {
     let (g, roots, syms, _) = ring();
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let x = inputs();
     let mut p = pool(4);
     p.dispatch = parallel::Dispatch::never();

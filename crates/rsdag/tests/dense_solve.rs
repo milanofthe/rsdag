@@ -47,7 +47,7 @@ fn the_kernel_is_the_reference_solve_to_the_bit() {
         let mut g: Graph<F64> = Graph::new();
         let (a, b, syms, vals) = diagonally_dominant_system(&mut g, n, seed);
         let x = g.solve_dense(a.clone(), b.clone());
-        let tape = Tape::compile(&g, &x, &syms);
+        let tape = Tape::compile(&g, &x, &syms, &rsdag::Cache::new());
         assert!(tape.dump().contains("Solve"), "{}", tape.dump());
         let (mut w, mut o) = (Vec::new(), Vec::new());
         tape.eval(&vals, &mut w, &mut o);
@@ -77,9 +77,9 @@ fn forward_and_reverse_derivatives_agree_with_finite_differences() {
         .iter()
         .map(|&s| rsdag::differentiate(&mut g, f, s))
         .collect();
-    let tape = Tape::compile(&g, &[f], &syms);
-    let gtape = Tape::compile(&g, &grad, &syms);
-    let ftape = Tape::compile(&g, &fwd, &syms);
+    let tape = Tape::compile(&g, &[f], &syms, &rsdag::Cache::new());
+    let gtape = Tape::compile(&g, &grad, &syms, &rsdag::Cache::new());
+    let ftape = Tape::compile(&g, &fwd, &syms, &rsdag::Cache::new());
     let (mut w, mut o) = (Vec::new(), Vec::new());
     gtape.eval(&vals, &mut w, &mut o);
     let g_rev = o.clone();
@@ -122,7 +122,7 @@ fn solves_over_one_matrix_fuse_into_one_kernel_and_match_the_single_solves() {
     for b in &bs {
         roots.extend(g.solve_dense(a.clone(), b.clone()));
     }
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let d = tape.dump();
     assert_eq!(d.matches("SolveMany(").count(), 1, "{d}");
     assert_eq!(d.matches("Solve(").count(), 0, "{d}");

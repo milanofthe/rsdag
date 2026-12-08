@@ -29,12 +29,12 @@ fn main() {
                 .width(64)
                 .smooth();
             let (roots, syms) = build(&mut g, &mut spec);
-            let tape = Tape::compile(&g, &roots, &syms);
+            let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
             let best_of = 5;
             let t_t = (0..best_of)
                 .map(|_| {
                     let t = Instant::now();
-                    let _ = Tape::compile(&g, &roots, &syms);
+                    let _ = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
                     t.elapsed().as_secs_f64() * 1e9
                 })
                 .fold(f64::INFINITY, f64::min)

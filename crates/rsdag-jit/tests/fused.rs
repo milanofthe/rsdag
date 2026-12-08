@@ -67,7 +67,7 @@ fn chained_block_updates(b: usize) {
         .collect();
     let mut pure = vec![true; n_pure];
     pure.resize(syms.len(), false);
-    let tape = Tape::compile_split(&g, &roots, &syms, &pure);
+    let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag::Cache::new());
     let d = tape.dump();
     assert!(d.contains(" acc "), "{d}");
     let native = NativeTape::compile(&tape).expect("compile");
@@ -108,7 +108,7 @@ fn a_small_kernel_folding_its_own_outputs_runs_natively() {
         roots.push(g.add(ri, ir));
         roots.push(g.neg(rr));
     }
-    let tape = Tape::compile(&g, &roots, &syms);
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag::Cache::new());
     let d = tape.dump();
     assert!(d.contains("-#") && d.contains("+#"), "{d}");
     let native = NativeTape::compile(&tape).expect("compile");

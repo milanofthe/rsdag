@@ -17,7 +17,7 @@ use variants::{circuit, inputs, main_phase_allocations, variant_of};
 fn variants_run_natively() {
     for n in [1usize, 12] {
         let c = circuit(n);
-        let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+        let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
         let native = NativeTape::compile(&tape).expect("native");
         let (mut w, mut want) = (Vec::new(), Vec::new());
         let (mut nw, mut got) = (Vec::new(), Vec::new());
@@ -50,8 +50,8 @@ fn variants_run_natively() {
 fn an_episode_takes_the_variants_that_land_after_its_prolog() {
     let n = 12;
     let c = circuit(n);
-    let reference = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let reference = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     let s = tape.state_len();
     let policy = Policy {
         jit: true,
@@ -87,7 +87,7 @@ fn an_episode_takes_the_variants_that_land_after_its_prolog() {
 fn a_native_prolog_builds_its_variant_without_the_background() {
     let n = 12;
     let c = circuit(n);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     let opts = Options {
         background: false,
         ..Options::default()
@@ -110,7 +110,7 @@ fn a_native_prolog_builds_its_variant_without_the_background() {
 fn a_prolog_of_one_backend_serves_the_main_phase_of_the_other() {
     let n = 12;
     let c = circuit(n);
-    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag::Cache::new());
     let native = NativeTape::compile(&tape).expect("native");
     let s = tape.state_len();
     let (mut w, mut want) = (Vec::new(), Vec::new());

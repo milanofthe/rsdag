@@ -51,6 +51,7 @@ fn tape() -> Tape {
         &[o1, o2, s1, x, s6],
         &[sa, sb, sp, sq],
         &[false, false, true, true],
+        &rsdag::Cache::new(),
     )
 }
 

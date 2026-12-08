@@ -2007,7 +2007,7 @@ mod tests {
             roots.extend([g.exp(x), g.ln(x)]);
             syms.push(s);
         }
-        Tape::compile(&g, &roots, &syms)
+        Tape::compile(&g, &roots, &syms, &rsdag::Cache::new())
     }
 
     fn edge_values_and_random_bits() -> Vec<f64> {
@@ -2083,7 +2083,7 @@ mod tests {
             unreachable!()
         };
         let roots = [g.floor(x)];
-        let t = Tape::compile(&g, &roots, &[s]);
+        let t = Tape::compile(&g, &roots, &[s], &rsdag::Cache::new());
         let code = NativeTape::compile_isa::<X64<2>>(&t, &Options::default(), &[]).expect("lanes");
         let total = code.layout.total;
         let mark = f64::from_bits(0x7FF8_0000_DEAD_BEEF);
