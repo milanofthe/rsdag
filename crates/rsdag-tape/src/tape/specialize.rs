@@ -169,10 +169,7 @@ impl Tape {
             }
         }
         arm.resize(p.insts.len(), None);
-        let resolve =
-            |v: &[Ref]| -> Vec<Ref> { v.iter().map(|&r| decided(&p, &arm, r, false)).collect() };
-        (p.pool, p.roots) = (resolve(&p.pool), resolve(&p.roots));
-        let tape = self.emit_again(&mut p, self.prolog_ops > 0);
+        let tape = self.with_arms(&mut p, &arm);
         let n_individual_guards = if form == Guards::Each {
             expected.len()
         } else {
@@ -197,6 +194,21 @@ impl Tape {
 }
 
 impl Tape {
+    // https://github.com/milanofthe/rsdag/issues/241
+    fn with_arms(&self, p: &mut Program, arm: &[Option<Ref>]) -> Tape {
+        let mut operand_read_by_main = vec![false; p.pool.len()];
+        for inst in &p.insts {
+            let (s, l) = inst.ins;
+            operand_read_by_main[s as usize..(s + l) as usize].fill(!inst.pure);
+        }
+        let pool: Vec<Ref> = (0..p.pool.len())
+            .map(|k| decided(p, arm, p.pool[k], operand_read_by_main[k]))
+            .collect();
+        let roots: Vec<Ref> = p.roots.iter().map(|&r| decided(p, arm, r, true)).collect();
+        (p.pool, p.roots) = (pool, roots);
+        self.emit_again(p, self.prolog_ops > 0)
+    }
+
     fn emit_again(&self, p: &mut Program, keep_prolog_split: bool) -> Tape {
         p.retain_reachable();
         let order = p.schedule();
@@ -501,21 +513,7 @@ impl Tape {
         let mut p = self.lift();
         assert_eq!(pattern.len(), ps.n_conds(), "pattern length mismatch");
         let arm = ps.decided_arm_per_inst(&p, pattern);
-        let mut operand_read_by_main = vec![false; p.pool.len()];
-        for inst in &p.insts {
-            let (s, l) = inst.ins;
-            operand_read_by_main[s as usize..(s + l) as usize].fill(!inst.pure);
-        }
-        let pool: Vec<Ref> = (0..p.pool.len())
-            .map(|k| decided(&p, &arm, p.pool[k], operand_read_by_main[k]))
-            .collect();
-        let roots: Vec<Ref> = p
-            .roots
-            .iter()
-            .map(|&r| decided(&p, &arm, r, true))
-            .collect();
-        (p.pool, p.roots) = (pool, roots);
-        self.emit_again(&mut p, self.prolog_ops > 0)
+        self.with_arms(&mut p, &arm)
     }
 }
 
