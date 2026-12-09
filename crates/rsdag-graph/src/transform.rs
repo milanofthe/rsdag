@@ -281,6 +281,7 @@ struct Substitute<'a, K: Field> {
     map: &'a HashMap<SymbolId, ExprId>,
     copies: HashMap<FuncId, Option<FuncId>>,
     contexts: Contexts,
+    specialized: Option<HashMap<(FuncId, u32), u32>>,
 }
 
 impl<K: Field> Rule<K> for Substitute<'_, K> {
@@ -295,20 +296,33 @@ impl<K: Field> Rule<K> for Substitute<'_, K> {
         }
     }
     fn calls(&mut self, call: &Call<ExprId>, outs: &[(ExprId, u32)], vals: &mut Vec<ExprId>) {
-        let (f, ctx) = self.site(call);
-        self.g.calls_over(f, ctx, call, outs, vals)
+        match self.site(call) {
+            (f, ctx, Some(rest)) => {
+                for &(_, k) in outs {
+                    vals.push(self.g.call_list_in(f, k, ctx, rest));
+                }
+            }
+            (f, ctx, None) => self.g.calls_over(f, ctx, call, outs, vals),
+        }
     }
 }
 
 impl<K: Field> Substitute<'_, K> {
-    fn site(&mut self, call: &Call<ExprId>) -> (FuncId, u32) {
+    fn site(&mut self, call: &Call<ExprId>) -> (FuncId, u32, Option<ArgList>) {
         let (g, map) = (&mut *self.g, self.map);
         let f = *self
             .copies
             .entry(call.f)
             .or_insert_with(|| g.rebound(call.f, map));
         let f = f.unwrap_or(call.f);
-        (f, self.contexts.of(g, call, f))
+        let ctx = self.contexts.of(g, call, f);
+        if let Some(kept_contexts) = &mut self.specialized {
+            let full = call.params(g);
+            if let Some((copy, ctx, rest)) = g.specialize_instance(f, ctx, &full, kept_contexts) {
+                return (copy, ctx, Some(rest));
+            }
+        }
+        (f, ctx, None)
     }
 }
 
@@ -318,8 +332,13 @@ impl<K: Field> Resite<K> for Substitute<'_, K> {
         self.g
     }
     fn resite(&mut self, call: &Call<ExprId>) -> Resited {
-        let (f, ctx) = self.site(call);
-        Resited::Site(f, ctx)
+        match self.site(call) {
+            (f, ctx, Some(rest)) => {
+                self.g.note_list_shape(ctx, rest);
+                Resited::SiteOver(f, ctx, rest)
+            }
+            (f, ctx, None) => Resited::Site(f, ctx),
+        }
     }
 }
 
@@ -477,11 +496,21 @@ pub fn substitute<K: Field>(
     roots: &[ExprId],
     map: &HashMap<SymbolId, ExprId>,
 ) -> Vec<ExprId> {
+    substitute_in(ctx, roots, map, false)
+}
+
+pub(crate) fn substitute_in<K: Field>(
+    g: &mut Graph<K>,
+    roots: &[ExprId],
+    map: &HashMap<SymbolId, ExprId>,
+    specialize: bool,
+) -> Vec<ExprId> {
     let mut rule = Substitute {
-        g: ctx,
+        g,
         map,
         copies: HashMap::default(),
         contexts: Contexts::default(),
+        specialized: specialize.then(HashMap::default),
     };
     rewrite_sites(&mut rule, roots)
 }

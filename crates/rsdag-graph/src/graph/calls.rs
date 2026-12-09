@@ -106,13 +106,12 @@ impl<K: Field> Graph<K> {
     /// its work is the body's prolog, once per binding, and the instances
     /// keep sharing one body whatever their parameter values.
     ///
-    /// The copy keeps the roles of the parameters it keeps; its outputs are
-    /// `Plain` apart from their non-derivative roles, a derivative of it is
-    /// derived anew. Calls into an extern body are left as they are.
+    /// The copy is the one [`rebound`](Self::rebound) makes, over the
+    /// parameters it keeps. Calls into an extern body are left as they are.
     pub fn specialize_calls(&mut self, roots: &[ExprId]) -> Vec<ExprId> {
         let _s = rsprobe::scope!("specialize calls");
         let funcs = self.n_funcs();
-        let out = specialize_calls_in(self, roots, &mut HashMap::default());
+        let out = crate::transform::substitute_in(self, roots, &HashMap::default(), true);
         rsprobe::add!("functions", self.n_funcs() - funcs);
         out
     }
@@ -125,8 +124,11 @@ impl<K: Field> Graph<K> {
     /// keeps `f`'s parameters, roles and output indices, and the derivative
     /// roles with respect to its parameters.
     pub fn rebound(&mut self, f: FuncId, map: &HashMap<SymbolId, ExprId>) -> Option<FuncId> {
+        if map.is_empty() {
+            return None;
+        }
         let globals = self.globals(f);
-        let mut binding: Vec<(SymbolId, ExprId)> = globals
+        let binding: Vec<(SymbolId, ExprId)> = globals
             .iter()
             .filter_map(|&e| match *self.node(e) {
                 Node::Symbol(s) => map.get(&s).filter(|&&v| v != e).map(|&v| (s, v)),
@@ -136,35 +138,56 @@ impl<K: Field> Graph<K> {
         if binding.is_empty() {
             return None;
         }
+        Some(self.bound_copy(f, binding, false))
+    }
+
+    // https://github.com/milanofthe/rsdag/issues/242
+    fn bound_copy(
+        &mut self,
+        f: FuncId,
+        mut binding: Vec<(SymbolId, ExprId)>,
+        specialize: bool,
+    ) -> FuncId {
         binding.sort_unstable();
-        if let Some(&copy) = self.rebound.get(&(f, binding.clone())) {
-            return Some(copy);
+        let key = (f, binding, specialize);
+        if let Some(&copy) = self.bound_copies.get(&key) {
+            return copy;
         }
         let func = self.func(f);
         let (name, params) = (func.name().to_string(), func.params().to_vec());
         let roles = func.param_roles().to_vec();
         let (exprs, out_roles) = (func.exprs(), func.output_roles().to_vec());
-        let bound: HashMap<SymbolId, ExprId> = binding.iter().copied().collect();
-        let done = crate::transform::substitute(self, &exprs, &bound);
-        let outputs = self.func(f).outputs_over(done);
-        let n_params = params.len();
-        let derivative_wrt_global = |r: &OutputRole| matches!(r, OutputRole::Derivative { wrt, .. } if *wrt as usize >= n_params);
-        let out_roles = out_roles.into_iter().map(|r| {
-            if derivative_wrt_global(&r) {
-                OutputRole::Plain
-            } else {
-                r
+        let bound: HashMap<SymbolId, ExprId> = key.1.iter().copied().collect();
+        let done = crate::transform::substitute_in(self, &exprs, &bound, specialize);
+        let mut kept_index = vec![None; params.len()];
+        let mut kept = 0u32;
+        for (k, p) in params.iter().enumerate() {
+            if !bound.contains_key(p) {
+                kept_index[k] = Some(kept);
+                kept += 1;
             }
+        }
+        let outputs = (self.func(f).outputs_over(done).into_iter()).map(|o| match o {
+            Output::Expr(e) => self.as_output(e),
+            o => o,
         });
-        let copy = self.define(
-            &name,
-            params,
-            &roles,
-            None,
-            outputs.into_iter().zip(out_roles),
-        );
-        self.rebound.insert((f, binding), copy);
-        Some(copy)
+        let out_roles = out_roles.into_iter().map(|r| match r {
+            OutputRole::Derivative { of, wrt } => match kept_index.get(wrt as usize) {
+                Some(&Some(wrt)) => OutputRole::Derivative { of, wrt },
+                _ => OutputRole::Plain,
+            },
+            r => r,
+        });
+        let outputs: Vec<(Output, OutputRole)> = outputs.zip(out_roles).collect();
+        let kept_roles: Vec<ParamRole> = (roles.iter().zip(&kept_index))
+            .filter_map(|(&r, k)| k.map(|_| r))
+            .collect();
+        let params = (params.iter().zip(&kept_index))
+            .filter_map(|(&p, k)| k.map(|_| p))
+            .collect();
+        let copy = self.define(&name, params, &kept_roles, None, outputs);
+        self.bound_copies.insert(key, copy);
+        copy
     }
 
     pub(crate) fn output_support(&self, f: FuncId, out: u32) -> Arc<[u32]> {
@@ -691,167 +714,68 @@ impl<K: Field> Graph<K> {
     }
 }
 
-type Specialized = HashMap<(FuncId, Vec<(u32, ExprId)>), FuncId>;
-
-fn specialize_calls_in<K: Field>(
-    g: &mut Graph<K>,
-    roots: &[ExprId],
-    made: &mut Specialized,
-) -> Vec<ExprId> {
-    let mut rule = Specialize {
-        g,
-        made,
-        kept_contexts: HashMap::default(),
-        contexts: Contexts::default(),
-    };
-    crate::transform::rewrite_sites(&mut rule, roots)
-}
-
-struct Specialize<'a, K: Field> {
-    g: &'a mut Graph<K>,
-    made: &'a mut Specialized,
-    kept_contexts: HashMap<(FuncId, u32), u32>,
-    contexts: Contexts,
-}
-
-impl<K: Field> Rule<K> for Specialize<'_, K> {
-    type V = ExprId;
-    fn source(&self) -> &Graph<K> {
-        self.g
-    }
-    fn node(&mut self, _: ExprId, node: Node, ops: &[ExprId]) -> ExprId {
-        self.g.build(node, ops)
-    }
-    fn calls(&mut self, call: &Call<ExprId>, outs: &[(ExprId, u32)], vals: &mut Vec<ExprId>) {
-        let g = &mut *self.g;
-        let ctx = self.contexts.of(g, call, call.f);
-        let full = call.params(g);
-        match specialize_instance(g, call.f, ctx, &full, self.made, &mut self.kept_contexts) {
-            Some((copy, ctx, rest)) => {
-                for &(_, k) in outs {
-                    vals.push(g.call_list_in(copy, k, ctx, rest));
-                }
-            }
-            None => g.calls_over(call.f, ctx, call, outs, vals),
-        }
-    }
-}
-
-impl<K: Field> Resite<K> for Specialize<'_, K> {
-    const IN_PLACE: bool = true;
-    fn target(&mut self) -> &mut Graph<K> {
-        self.g
-    }
-    fn resite(&mut self, call: &Call<ExprId>) -> Resited {
-        let g = &mut *self.g;
-        let ctx = self.contexts.of(g, call, call.f);
-        let full = call.params(g);
-        match specialize_instance(g, call.f, ctx, &full, self.made, &mut self.kept_contexts) {
-            Some((copy, ctx, rest)) => {
-                g.note_list_shape(ctx, rest);
-                Resited::SiteOver(copy, ctx, rest)
-            }
-            None => Resited::Site(call.f, ctx),
-        }
-    }
-}
-
-fn specialize_instance<K: Field>(
-    g: &mut Graph<K>,
-    f: FuncId,
-    ctx: u32,
-    full: &[ExprId],
-    made: &mut Specialized,
-    kept_contexts: &mut HashMap<(FuncId, u32), u32>,
-) -> Option<(FuncId, u32, ArgList)> {
-    let roles = g.func(f).param_roles();
-    let has_param_role = |k: usize| matches!(roles.get(k), Some(ParamRole::Param));
-    let consts: Vec<(u32, ExprId)> = full
-        .iter()
-        .enumerate()
-        .filter(|&(k, &a)| g.const_of(a).is_some() && !has_param_role(k))
-        .map(|(k, &a)| (k as u32, a))
-        .collect();
-    if consts.is_empty() || g.func(f).is_extern() {
-        return None;
-    }
-    let key = (f, consts);
-    let copy = match made.get(&key) {
-        Some(&c) => c,
-        None => {
-            let c = specialize_function(g, f, &key.1, made);
-            made.insert(key.clone(), c);
-            c
-        }
-    };
-    debug_assert!(
-        key.1.windows(2).all(|w| w[0].0 < w[1].0),
-        "the constants are in parameter order, which the merge below needs"
-    );
-    let mut bound_at = vec![false; full.len()];
-    if ctx != NO_CONTEXT {
-        g.contexts[ctx as usize]
-            .at
+impl<K: Field> Graph<K> {
+    // https://github.com/milanofthe/rsdag/issues/242
+    pub(crate) fn specialize_instance(
+        &mut self,
+        f: FuncId,
+        ctx: u32,
+        full: &[ExprId],
+        kept_contexts: &mut HashMap<(FuncId, u32), u32>,
+    ) -> Option<(FuncId, u32, ArgList)> {
+        let roles = self.func(f).param_roles();
+        let has_param_role = |k: usize| matches!(roles.get(k), Some(ParamRole::Param));
+        let consts: Vec<(u32, ExprId)> = full
             .iter()
-            .for_each(|&p| bound_at[p as usize] = true);
+            .enumerate()
+            .filter(|&(k, &a)| self.const_of(a).is_some() && !has_param_role(k))
+            .map(|(k, &a)| (k as u32, a))
+            .collect();
+        if consts.is_empty() || self.func(f).is_extern() {
+            return None;
+        }
+        let params = self.func(f).params();
+        let binding = consts
+            .iter()
+            .map(|&(k, c)| (params[k as usize], c))
+            .collect();
+        let copy = self.bound_copy(f, binding, true);
+        debug_assert!(
+            consts.windows(2).all(|w| w[0].0 < w[1].0),
+            "the constants are in parameter order, which the merge below needs"
+        );
+        let mut bound_at = vec![false; full.len()];
+        if ctx != NO_CONTEXT {
+            self.contexts[ctx as usize]
+                .at
+                .iter()
+                .for_each(|&p| bound_at[p as usize] = true);
+        }
+        let mut consts_at = consts.iter().map(|&(p, _)| p as usize).peekable();
+        let (mut rest, mut rebound): (Vec<ExprId>, Vec<(u32, ExprId)>) = (Vec::new(), Vec::new());
+        let known = kept_contexts.get(&(copy, ctx)).copied();
+        let mut j = 0u32;
+        for (k, &a) in full.iter().enumerate() {
+            if consts_at.next_if_eq(&k).is_some() {
+                continue;
+            }
+            if !bound_at[k] {
+                rest.push(a);
+            } else if known.is_none() {
+                rebound.push((j, a));
+            }
+            j += 1;
+        }
+        let ctx = match known {
+            Some(c) => c,
+            None => {
+                let c = self.bind(copy, &rebound).ctx;
+                kept_contexts.insert((copy, ctx), c);
+                c
+            }
+        };
+        Some((copy, ctx, self.intern_args(&rest)))
     }
-    let mut consts_at = key.1.iter().map(|&(p, _)| p as usize).peekable();
-    let (mut rest, mut rebound): (Vec<ExprId>, Vec<(u32, ExprId)>) = (Vec::new(), Vec::new());
-    let known = kept_contexts.get(&(copy, ctx)).copied();
-    let mut j = 0u32;
-    for (k, &a) in full.iter().enumerate() {
-        if consts_at.next_if_eq(&k).is_some() {
-            continue;
-        }
-        if !bound_at[k] {
-            rest.push(a);
-        } else if known.is_none() {
-            rebound.push((j, a));
-        }
-        j += 1;
-    }
-    let ctx = match known {
-        Some(c) => c,
-        None => {
-            let c = g.bind(copy, &rebound).ctx;
-            kept_contexts.insert((copy, ctx), c);
-            c
-        }
-    };
-    Some((copy, ctx, g.intern_args(&rest)))
-}
-
-fn specialize_function<K: Field>(
-    g: &mut Graph<K>,
-    f: FuncId,
-    consts: &[(u32, ExprId)],
-    made: &mut Specialized,
-) -> FuncId {
-    let func = g.func(f);
-    let (name, params) = (func.name().to_string(), func.params().to_vec());
-    let (roles, out_roles) = (func.param_roles().to_vec(), func.output_roles().to_vec());
-    let bound: HashMap<SymbolId, ExprId> = consts
-        .iter()
-        .map(|&(k, c)| (params[k as usize], c))
-        .collect();
-    let exprs = func.exprs();
-    let folded = crate::transform::substitute(g, &exprs, &bound);
-    let folded = specialize_calls_in(g, &folded, made);
-    let kept: Vec<usize> = (0..params.len())
-        .filter(|&k| !bound.contains_key(&params[k]))
-        .collect();
-    let outputs = (g.func(f).outputs_over(folded).into_iter()).map(|o| match o {
-        Output::Expr(e) if !g.is_zero(e) => o,
-        _ => Output::Zero,
-    });
-    let plain_roles = out_roles.into_iter().map(|r| match r {
-        OutputRole::Derivative { .. } => OutputRole::Plain,
-        r => r,
-    });
-    let outputs: Vec<(Output, OutputRole)> = outputs.zip(plain_roles).collect();
-    let kept_roles: Vec<ParamRole> = kept.iter().map(|&k| roles[k]).collect();
-    let params = kept.iter().map(|&k| params[k]).collect();
-    g.define(&name, params, &kept_roles, None, outputs)
 }
 
 struct Inline<'a, K: Field> {
