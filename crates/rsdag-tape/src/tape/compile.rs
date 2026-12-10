@@ -54,7 +54,7 @@ use rsdag_graph::graph::NO_CONTEXT;
 use rsdag_graph::node::{ArgList, ExprId, Node, SymbolId};
 
 type Site = (u32, ArgList);
-use crate::constants::{GEMV_MIN_ROWS, PIECE_OPS, PLACE_MIN_RUN, REGION_MIN_OPS};
+use crate::constants::{GEMV_MIN_ROWS, INLINE_MAX_OPS, PIECE_OPS, PLACE_MIN_RUN, REGION_MIN_OPS};
 use rsdag_graph::constants::{SOLVE_BATCH_MAX_K, SOLVE_BATCH_MAX_N};
 
 fn split_state(o: &[u32], stateful: bool) -> (&[u32], u32) {
@@ -1584,7 +1584,8 @@ impl Forest {
             .map(|&(f, _)| f)
             .filter(|&f| ctx.func(FuncId(f)).composite_in(ctx))
             .collect();
-        let groups = self.groups(ctx, &calls, &composite);
+        let inlined = small_leaves(ctx, &calls, &composite);
+        let groups = self.groups(ctx, &calls, &composite, &inlined);
         let order = self.unit_order(ctx, roots, &calls, &groups);
         let m = self.base.len();
         let mut lw = Lowering {
@@ -1645,7 +1646,7 @@ impl Forest {
                 Unit::Site(sid) => {
                     let (f, site) = calls.sites[sid as usize];
                     let set = calls.set_of[sid as usize];
-                    if !composite.contains(&f) {
+                    if !composite.contains(&f) && !inlined.contains(&f) {
                         self.lower_calls(ctx, &mut lw, &mut bodies, &calls, f, set, &[sid]);
                         continue;
                     }
@@ -1748,6 +1749,7 @@ impl Forest {
         ctx: &Graph<K>,
         calls: &CallSets,
         composite: &HashSet<u32>,
+        inlined: &HashSet<u32>,
     ) -> Groups {
         let base = &self.base;
         let m = base.len();
@@ -1756,6 +1758,9 @@ impl Forest {
             lists.entry(f).or_default().push(sid as u32);
         }
         lists.retain(|&f, g| {
+            if inlined.contains(&f) {
+                return false;
+            }
             let width = |&s: &u32| self.call_ops(ctx, f, calls.sites[s as usize].1).len();
             g.len() >= 2 && g.iter().all(|a| width(a) == width(&g[0]))
         });
@@ -2410,12 +2415,16 @@ impl Forest {
         let (scatter, sid_of) = (ctx.scatter_of(id), &calls.scatter_sites[&id]);
         let mut terms: Vec<Ref> = Vec::new();
         let mut starts: Vec<u32> = vec![0];
+        let mut summed: Vec<usize> = Vec::new();
         for &mi in members {
             let Node::Scatter(_, t) = *ctx.node(self.base[mi]) else {
                 unreachable!("the members of a scatter are its entries")
             };
+            let at = terms.len();
+            let mut inlined = true;
             for r in scatter.reads(t) {
                 let sid = sid_of[r.part as usize][r.site as usize];
+                inlined &= matches!(lw.site[sid as usize], SiteValue::Outputs(_));
                 let carried = match &lw.site[sid as usize] {
                     SiteValue::Block {
                         inst,
@@ -2437,14 +2446,30 @@ impl Forest {
                 };
                 terms.extend(carried);
             }
+            // https://github.com/milanofthe/rsdag/issues/279
+            if inlined {
+                let entry = terms.split_off(at);
+                let pure = self.pure[mi];
+                lw.value[mi] = Some(match entry.split_first() {
+                    None => lw.constant(0.0),
+                    Some((&first, rest)) => rest.iter().fold(first, |sum, &term| {
+                        Ref::Value(lw.push(Kind::Add, vec![sum, term], 1, pure), 0)
+                    }),
+                });
+                continue;
+            }
             starts.push(terms.len() as u32);
+            summed.push(mi);
         }
-        let pure = members.iter().all(|&mi| self.pure[mi]);
+        if summed.is_empty() {
+            return;
+        }
+        let pure = summed.iter().all(|&mi| self.pure[mi]);
         let kind = Kind::Sums {
             starts: starts.into(),
         };
-        let inst = lw.push(kind, terms, members.len() as u32, pure);
-        for (j, &mi) in members.iter().enumerate() {
+        let inst = lw.push(kind, terms, summed.len() as u32, pure);
+        for (j, &mi) in summed.iter().enumerate() {
             lw.value[mi] = Some(Ref::Value(inst, j as u32));
         }
     }
@@ -2501,6 +2526,48 @@ impl Forest {
         let inst = lw.push(kind, ins, 1, self.pure[i]);
         lw.value[i] = Some(Ref::Value(inst, 0));
     }
+}
+
+// https://github.com/milanofthe/rsdag/issues/279
+fn small_leaves<K: Field>(
+    ctx: &Graph<K>,
+    calls: &CallSets,
+    composite: &HashSet<u32>,
+) -> HashSet<u32> {
+    let candidates: HashSet<u32> = (calls.sites.iter())
+        .map(|&(f, _)| f)
+        .filter(|f| !composite.contains(f))
+        .collect();
+    (candidates.into_iter())
+        .filter(|&f| body_ops_at_most(ctx, FuncId(f), INLINE_MAX_OPS))
+        .collect()
+}
+
+fn body_ops_at_most<K: Field>(ctx: &Graph<K>, f: FuncId, limit: usize) -> bool {
+    let func = ctx.func(f);
+    if func.extern_body().is_some() {
+        return false;
+    }
+    let mut stack: Vec<ExprId> = (func.outputs().iter().zip(func.output_roles()))
+        .filter_map(|(o, r)| match (*o, r) {
+            (_, rsdag_graph::OutputRole::Derivative { .. }) => None,
+            (Output::Expr(e), _) => Some(e),
+            _ => None,
+        })
+        .collect();
+    let mut seen: HashSet<ExprId> = HashSet::default();
+    let mut ops = 0;
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) || matches!(ctx.node(e), Node::Symbol(_) | Node::Const(_)) {
+            continue;
+        }
+        ops += 1;
+        if ops > limit {
+            return false;
+        }
+        stack.extend(ctx.operands(e).iter().copied());
+    }
+    true
 }
 
 #[derive(Default)]

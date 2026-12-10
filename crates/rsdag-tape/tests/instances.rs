@@ -203,7 +203,13 @@ fn leaf_calls_with_the_same_operands_merge_into_one_instance() {
     let p = s.param("p", ParamRole::Param);
     let ep = s.exp(p);
     let sv = s.sin(v);
-    let o = s.mul(sv, ep);
+    let cv = s.cos(v);
+    let svv = s.mul(sv, cv);
+    let tv = s.tanh(v);
+    let u = s.mul(tv, svv);
+    let w = s.sin(u);
+    let wv = s.add(w, v);
+    let o = s.mul(wv, ep);
     let leaf = s.close([(o, OutputRole::Plain)]);
     let mut s = Scope::new(&mut g, "top");
     let v = s.param("v", ParamRole::State { id: 0 });

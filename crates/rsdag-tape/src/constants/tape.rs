@@ -39,6 +39,19 @@ const ORDER_MAINTENANCE_T: f64 = 1.5;
 /// is the same whatever the labels are.
 pub(crate) const ORDER_RELABEL_GROWTH: f64 = 2.0 / ORDER_MAINTENANCE_T;
 
+/// The most operations a leaf function's body may have, counted in the graph
+/// over its outputs other than derivatives, for its calls to be inlined into
+/// their callers instead of batched. A batched call gathers the arguments of
+/// each instance whatever its body, which costs more than a body of a few
+/// operations. Measured on a Ryzen 9 5950X with 10000 instances of a
+/// two-terminal body whose second output is the negated first, as the serial
+/// main evaluation batched against inlined: bodies of 4 to 8 operations run
+/// 5 to 9 times faster inlined in native code and 1.3 to 3.1 times faster in
+/// the interpreter. A body of 10 operations runs 5.7 times faster inlined in
+/// native code but 1.7 times slower in the interpreter, whose batched body
+/// runs the instances side by side in its lanes.
+pub(crate) const INLINE_MAX_OPS: usize = 8;
+
 /// The argument values that one block of a batched call holds. The host
 /// gathers the arguments of as many instances as fit (at least the
 /// instances that the bundle runs side by side) into scratch of the thread,

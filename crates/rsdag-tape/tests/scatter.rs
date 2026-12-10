@@ -1,7 +1,7 @@
 //! A scatter places the outputs of many instances at the entries of a
 //! vector. An entry is defined by its expansion, the sum of the calls of its
 //! terms folded from the left, and every pass gives for the entries what it
-//! gives for the expansion.
+//! gives for the expansion, whether the instances run batched or inlined.
 
 mod common;
 use common::{identical, outputs as run, sym};
@@ -33,7 +33,8 @@ fn device(g: &mut Graph<F64>) -> FuncId {
     let a2 = s.mul(a, a);
     let a2p1 = s.add(a2, one);
     let at_a = s.mul(w, a2p1);
-    let cosh = s.unary(rsdag_graph::UnaryOp::Cosh, b);
+    let cosh_b = s.unary(rsdag_graph::UnaryOp::Cosh, b);
+    let cosh = s.mul(cosh_b, b);
     s.close([
         (through, OutputRole::Plain),
         (at_a, OutputRole::Plain),
@@ -61,7 +62,26 @@ impl Net {
     }
 }
 
+fn small_device(g: &mut Graph<F64>) -> FuncId {
+    let mut s = Scope::new(g, "small");
+    let a = s.param("small.a", ParamRole::State { id: 0 });
+    let b = s.param("small.b", ParamRole::State { id: 1 });
+    let w = s.param("small.w", ParamRole::Param);
+    let d = s.sub(a, b);
+    let through = s.mul(w, d);
+    let back = s.neg(through);
+    s.close([
+        (through, OutputRole::Plain),
+        (back, OutputRole::Plain),
+        (w, OutputRole::Plain),
+    ])
+}
+
 fn net() -> Net {
+    net_of(device)
+}
+
+fn net_of(device: fn(&mut Graph<F64>) -> FuncId) -> Net {
     let mut g: Graph<F64> = Graph::new();
     let f = device(&mut g);
     let zero = g.zero();
@@ -188,6 +208,24 @@ fn an_entry_is_a_node_and_its_expansion_the_fold_of_its_calls() {
     );
     let one_by_one: Vec<ExprId> = n.entries.iter().map(|&e| n.g.expansion(e)).collect();
     assert_eq!(one_by_one, n.by_hand);
+}
+
+#[test]
+fn the_entries_of_small_instances_are_sums_of_their_inlined_bodies() {
+    let cache = rsdag_tape::Cache::new();
+    let n = net_of(small_device);
+    let at_expansion = rsdag_tape::eval(&n.g, &n.by_hand, &n.env);
+    let (syms, pure, at) = n.inputs();
+    for tape in [
+        Tape::compile(&n.g, &n.entries, &syms, &cache),
+        Tape::compile_split(&n.g, &n.entries, &syms, &pure, &cache),
+    ] {
+        let kernels = (tape.ops().iter())
+            .filter(|op| matches!(op, Op::Sums { .. } | Op::Call { .. }))
+            .count();
+        assert_eq!(kernels, 0, "neither sums nor calls:\n{}", tape.dump());
+        assert!(identical(&run(&tape, &at), &at_expansion));
+    }
 }
 
 #[test]
