@@ -13,10 +13,14 @@ fn an_interpreted_body_computes_only_the_outputs_called() {
     let cache = rsdag_tape::Cache::new();
     let mut g: Graph<F64> = Graph::new();
     let x = g.sym("x");
+    let ex = g.exp(x);
+    let x2 = g.mul(x, x);
+    let e2 = g.mul(ex, x2);
+    let e4 = g.mul(e2, x2);
+    let e = g.mul(e4, x2);
     let outs: Vec<ExprId> = (1..=5)
         .map(|k| {
             let c = g.konst_f64(k as f64);
-            let e = g.exp(x);
             g.mul(c, e)
         })
         .collect();
@@ -39,7 +43,7 @@ fn an_interpreted_body_computes_only_the_outputs_called() {
     assert_eq!(body.n_outputs(), 2);
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&[0.5], &mut w, &mut o);
-    let want = 6.0 * 0.5f64.exp();
+    let want = 6.0 * 0.5f64.exp() / 64.0;
     assert!((o[0] - want).abs() <= AGAINST_LIBM * want);
 }
 
@@ -133,7 +137,15 @@ fn programs_over_one_graph_share_a_body() {
     let mut s = rsdag_graph::Scope::new(&mut g, "f");
     let x = s.param("x", ParamRole::Free);
     let ex = s.exp(x);
-    let f = s.close([(ex, OutputRole::Plain)]);
+    let x2 = s.mul(x, x);
+    let x4 = s.mul(x2, x2);
+    let x8 = s.mul(x4, x4);
+    let sx = s.sin(x8);
+    let cx = s.cos(x4);
+    let p = s.mul(sx, cx);
+    let e = s.mul(ex, p);
+    let out = s.mul(e, x);
+    let f = s.close([(out, OutputRole::Plain)]);
     let y = g.sym("y");
     let ys = match *g.node(y) {
         Node::Symbol(s) => s,
