@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
-use rsdag_tape::parallel::{self, Lent};
 use rsdag_tape::Program;
 use rsdag_tape::Tape;
+use rspool::Lent;
 
 pub fn outputs(tape: &Tape, inputs: &[f64]) -> Vec<f64> {
     let (mut work, mut out) = (Vec::new(), Vec::new());
@@ -109,8 +109,8 @@ pub fn circuit(
 
 pub fn pool(threads: usize) -> Lent {
     Lent {
-        pool: Arc::new(parallel::Workers::new(threads).expect("the workers start")),
-        dispatch: parallel::Dispatch::free(threads),
+        pool: Arc::new(rspool::Workers::new(threads).expect("the workers start")),
+        dispatch: rspool::Dispatch::free(threads),
     }
 }
 

@@ -404,7 +404,7 @@ pub struct VariantBody {
     backend: BodyBackend,
     policy: VariantPolicy,
     backends: BackendCache,
-    rate: crate::parallel::Rate,
+    rate: rspool::Rate,
 }
 
 impl VariantBody {
@@ -450,7 +450,7 @@ impl VariantBody {
             backend,
             policy,
             backends: BackendCache::default(),
-            rate: crate::parallel::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
+            rate: rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
         };
         let _ = v.interp[FULL_BODY as usize].set(v.full.clone());
         let built = v.shared.bodies.read().unwrap().len().min(n);
@@ -706,7 +706,7 @@ impl ExternBundle for VariantBody {
     fn n_outputs(&self) -> usize {
         self.full.n_outputs()
     }
-    fn rate(&self) -> &crate::parallel::Rate {
+    fn rate(&self) -> &rspool::Rate {
         &self.rate
     }
     fn work_len(&self) -> usize {

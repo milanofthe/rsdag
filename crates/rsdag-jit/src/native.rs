@@ -51,8 +51,8 @@ use rsdag_graph::constants::FOLD_LANES;
 
 const F64_BYTES: usize = std::mem::size_of::<f64>();
 
-static NATIVE_REGION_OP_RATE: rsdag_tape::parallel::Rate =
-    rsdag_tape::parallel::Rate::new(rsdag_tape::constants::NATIVE_NS_PER_OP);
+static NATIVE_REGION_OP_RATE: rspool::Rate =
+    rspool::Rate::new(rsdag_tape::constants::NATIVE_NS_PER_OP);
 use crate::isa::{Arg, Arith, Base, IArg, Isa, Round};
 use crate::{Batch, JitError, Lanes, Options};
 
@@ -107,7 +107,7 @@ struct NativeBody {
     pure: Vec<bool>,
     rank_among_pure: Vec<Option<usize>>,
     batch: Batch,
-    rate: rsdag_tape::parallel::Rate,
+    rate: rspool::Rate,
 }
 
 impl NativeBody {
@@ -351,7 +351,7 @@ impl ExternBundle for NativeBody {
     fn n_outputs(&self) -> usize {
         self.n_out
     }
-    fn rate(&self) -> &rsdag_tape::parallel::Rate {
+    fn rate(&self) -> &rspool::Rate {
         &self.rate
     }
     fn work_len(&self) -> usize {
@@ -454,7 +454,7 @@ impl ExternBundle for NativeBody {
             });
             return;
         }
-        rspool::chunks_mut::<rspool::Here, _>(out, self.n_out, work, |g0, dst| {
+        rspool::chunks_mut(out, self.n_out, work, |g0, dst| {
             let g1 = g0 + dst.len() / self.n_out;
             let ins = &args[g0 * n_args..g1 * n_args];
             rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
@@ -515,7 +515,7 @@ fn native_body(
             })
             .collect(),
         batch: opts.batch,
-        rate: rsdag_tape::parallel::Rate::new(rsdag_tape::constants::NATIVE_NS_PER_OP),
+        rate: rspool::Rate::new(rsdag_tape::constants::NATIVE_NS_PER_OP),
     }))
 }
 
@@ -824,12 +824,8 @@ impl NativeTape {
                         let end = r.starts.get(k + 1).copied().unwrap_or(r.hi);
                         (r.starts[k]..end).for_each(chunk);
                     };
-                    rsdag_tape::parallel::run_rated(
-                        r.starts.len(),
-                        r.ops as f64,
-                        &NATIVE_REGION_OP_RATE,
-                        &piece,
-                    );
+                    rspool::Work::of(r.ops as f64, &NATIVE_REGION_OP_RATE)
+                        .run(r.starts.len(), &piece);
                     c = r.hi;
                     continue;
                 }
@@ -883,7 +879,7 @@ impl NativeTape {
         }
         let n_in = self.layout.n_inputs.max(stride);
         let work = rspool::Work::of((n * self.n_ops) as f64, &NATIVE_REGION_OP_RATE);
-        rspool::chunks_mut::<rspool::Here, _>(out, n_out, work, |i, dst| {
+        rspool::chunks_mut(out, n_out, work, |i, dst| {
             let ins = &inputs[i * stride..(i + dst.len() / n_out) * stride];
             rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
                 work.resize(self.layout.total, 0.0);

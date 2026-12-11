@@ -10,7 +10,7 @@ use rsdag_tape::Program;
 
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, F64};
 use rsdag_jit::{NativeTape, Options};
-use rsdag_tape::parallel::{self};
+
 use rsdag_tape::Tape;
 
 const N: usize = 96;
@@ -87,7 +87,7 @@ fn a_split_native_program_on_a_pool_is_the_serial_one() {
     assert_eq!(bits(&out), bits(&on), "native serial");
     for threads in [2, 5, 8] {
         let (mut wp, mut op) = (Vec::new(), Vec::new());
-        parallel::install_lent(pool(threads), || {
+        rspool::install_lent(pool(threads), || {
             native.eval_prolog(&x, &mut wp);
             for _ in 0..3 {
                 native.eval_main(&x, &mut wp, &mut op);
@@ -108,7 +108,7 @@ fn native_calls_without_state_on_a_pool_are_the_serial_ones() {
     let (mut w, mut serial) = (Vec::new(), Vec::new());
     tape.eval(&x, &mut w, &mut serial);
     let (mut wn, mut par) = (Vec::new(), Vec::new());
-    parallel::install_lent(pool(4), || native.eval(&x, &mut wn, &mut par));
+    rspool::install_lent(pool(4), || native.eval(&x, &mut wn, &mut par));
     assert_eq!(bits(&serial), bits(&par));
 }
 
@@ -135,7 +135,7 @@ fn a_stage_across_chunks_is_the_serial_one() {
         native.eval_main(&x, &mut wn, &mut on);
         assert_eq!(bits(&out), bits(&on), "chunks of {chunk}, serial");
         let (mut wp, mut op) = (Vec::new(), Vec::new());
-        parallel::install_lent(pool(4), || {
+        rspool::install_lent(pool(4), || {
             native.eval_prolog(&x, &mut wp);
             native.eval_main(&x, &mut wp, &mut op);
         });

@@ -101,13 +101,11 @@ fn instances_of_the_same_parameters_share_a_state_with_the_same_results() {
         }
     };
     run();
-    let pool = rsdag_tape::parallel::Lent {
-        pool: std::sync::Arc::new(
-            rsdag_tape::parallel::Workers::new(3).expect("the workers start"),
-        ),
-        dispatch: rsdag_tape::parallel::Dispatch::free(3),
+    let pool = rspool::Lent {
+        pool: std::sync::Arc::new(rspool::Workers::new(3).expect("the workers start")),
+        dispatch: rspool::Dispatch::free(3),
     };
-    rsdag_tape::parallel::install_lent(pool, run);
+    rspool::install_lent(pool, run);
 }
 
 fn wide(g: &mut Graph<F64>, params: usize) -> FuncId {

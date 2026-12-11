@@ -29,7 +29,7 @@ pub enum Batch {
     Serial,
     /// Split over the lent pool where that is worth it: the batch's ops at
     /// what an op of the body costs (a constant estimate) against what a
-    /// section costs the pool (its [`rsdag_tape::parallel::Dispatch`]); serially
+    /// section costs the pool (its [`rspool::Dispatch`]); serially
     /// below and where no pool is lent. The result is the serial loop's,
     /// bit for bit.
     Parallel,

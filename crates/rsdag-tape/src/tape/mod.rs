@@ -930,12 +930,8 @@ impl Tape {
                             };
                         })
                     };
-                    crate::parallel::run_rated(
-                        r.starts.len(),
-                        r.ops() as f64,
-                        &INTERPRETED_OP_RATE,
-                        &piece,
-                    );
+                    rspool::Work::of(r.ops() as f64, &INTERPRETED_OP_RATE)
+                        .run(r.starts.len(), &piece);
                     i = r.hi as usize;
                     continue;
                 }
@@ -1630,10 +1626,9 @@ impl Tape {
 
 use crate::constants::OUTPUT_BLOCK;
 
-static INTERPRETED_OP_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP);
-static OUTPUT_GATHER_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::OUTPUT_NS_PER_VALUE);
+static INTERPRETED_OP_RATE: rspool::Rate =
+    rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP);
+static OUTPUT_GATHER_RATE: rspool::Rate = rspool::Rate::new(crate::constants::OUTPUT_NS_PER_VALUE);
 
 /// The program's outputs, the operands `outputs` (slots of `work`, or
 /// tagged inputs), into `out`: in blocks on the installed pool
@@ -1659,7 +1654,7 @@ pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f
         // SAFETY: the pieces write disjoint outputs.
         block(unsafe { dst.slice_mut(lo, hi - lo) }, &outputs[lo..hi])
     };
-    crate::parallel::run_rated(pieces, n as f64, &OUTPUT_GATHER_RATE, &piece);
+    rspool::Work::of(n as f64, &OUTPUT_GATHER_RATE).run(pieces, &piece);
 }
 
 /// The sums of an [`Op::Sums`] into the slots from `dst` on: entry `j` adds
@@ -1690,7 +1685,7 @@ pub unsafe fn sums(terms: &[u32], counts: &[u32], dst: usize, slots: Shared, inp
         return block(0..n);
     }
     let piece = |p: usize| block(p * OUTPUT_BLOCK..((p + 1) * OUTPUT_BLOCK).min(n));
-    crate::parallel::run_rated(pieces, terms.len() as f64, &OUTPUT_GATHER_RATE, &piece);
+    rspool::Work::of(terms.len() as f64, &OUTPUT_GATHER_RATE).run(pieces, &piece);
 }
 
 /// The value of an operand: a slot, or an input when tagged (a missing

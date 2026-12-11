@@ -11,7 +11,7 @@ description = "Native code backend for rsdag programs"
 rsdag-graph.workspace = true
 rsdag-tape.workspace = true
 rustc-hash.workspace = true
-rspool = { workspace = true, features = ["rayon"] }
+rspool.workspace = true
 # Scopes of the compile and the background jobs; `--features rsprobe/on`
 # records them.
 rsprobe.workspace = true

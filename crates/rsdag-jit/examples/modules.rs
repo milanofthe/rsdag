@@ -93,8 +93,7 @@ fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
     (r, t.elapsed().as_secs_f64())
 }
 
-static POOLS: std::sync::OnceLock<Vec<(usize, Option<rsdag_tape::parallel::Lent>)>> =
-    std::sync::OnceLock::new();
+static POOLS: std::sync::OnceLock<Vec<(usize, Option<rspool::Lent>)>> = std::sync::OnceLock::new();
 
 static ROUNDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static NATIVE_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -104,9 +103,9 @@ static LANES: std::sync::OnceLock<Lanes> = std::sync::OnceLock::new();
 
 static VARIANTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-fn on_pool<R: Send>(pool: &Option<rsdag_tape::parallel::Lent>, f: impl FnOnce() -> R + Send) -> R {
+fn on_pool<R: Send>(pool: &Option<rspool::Lent>, f: impl FnOnce() -> R + Send) -> R {
     match pool.clone() {
-        Some(p) => rsdag_tape::parallel::install_lent(p, f),
+        Some(p) => rspool::install_lent(p, f),
         None => f(),
     }
 }
@@ -290,8 +289,8 @@ fn main() {
         .iter()
         .map(|&n| {
             let pool = (n > 1).then(|| {
-                rsdag_tape::parallel::Lent::new(std::sync::Arc::new(
-                    rsdag_tape::parallel::Workers::new(n).expect("the workers start"),
+                rspool::Lent::new(std::sync::Arc::new(
+                    rspool::Workers::new(n).expect("the workers start"),
                 ))
             });
             (n, pool)

@@ -406,7 +406,7 @@ unsafe fn run_gathered(
 
 /// A stage of `n` independent calls, the `k`th of them `call(k)`: on as
 /// many threads of the installed pool as its work is worth
-/// ([`crate::parallel::ranges`]; each call's ops at its bundle's
+/// ([`rspool::ranges`]; each call's ops at its bundle's
 /// [`rate`](ExternBundle::rate)), every range of instances a thread claims
 /// over scratch of its thread's, else one call after the other. Either way the results are
 /// the serial ones, and nothing is allocated.
@@ -442,27 +442,23 @@ pub unsafe fn run_stage<'a>(
             c.n_groups.div_ceil(lanes(&c))
         })
         .sum();
-    crate::parallel::ranges::<crate::parallel::Here>(
-        n_lane_groups,
-        crate::parallel::Work::ns(work),
-        |r| {
-            let mut first_lane_group_of_call = 0;
-            for k in 0..n {
-                let c = call(k);
-                let l = lanes(&c);
-                let lane_groups_of_call = c.n_groups.div_ceil(l);
-                let i0 = first_lane_group_of_call;
-                let (a, b) = (r.start.max(i0), r.end.min(i0 + lane_groups_of_call));
-                if a < b {
-                    run_groups(&c, (a - i0) * l..((b - i0) * l).min(c.n_groups));
-                }
-                first_lane_group_of_call += lane_groups_of_call;
-                if first_lane_group_of_call >= r.end {
-                    break;
-                }
+    rspool::ranges(n_lane_groups, rspool::Work::ns(work), |r| {
+        let mut first_lane_group_of_call = 0;
+        for k in 0..n {
+            let c = call(k);
+            let l = lanes(&c);
+            let lane_groups_of_call = c.n_groups.div_ceil(l);
+            let i0 = first_lane_group_of_call;
+            let (a, b) = (r.start.max(i0), r.end.min(i0 + lane_groups_of_call));
+            if a < b {
+                run_groups(&c, (a - i0) * l..((b - i0) * l).min(c.n_groups));
             }
-        },
-    );
+            first_lane_group_of_call += lane_groups_of_call;
+            if first_lane_group_of_call >= r.end {
+                break;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
