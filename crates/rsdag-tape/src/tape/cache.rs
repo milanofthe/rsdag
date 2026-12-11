@@ -187,7 +187,7 @@ pub(crate) struct InterpretedBody {
     n_out: usize,
     pure: Vec<bool>,
     pub(crate) backends: BackendCache,
-    rate: crate::parallel::Rate,
+    rate: rspool::Rate,
 }
 
 impl InterpretedBody {
@@ -197,7 +197,7 @@ impl InterpretedBody {
             n_out,
             pure,
             backends: Default::default(),
-            rate: crate::parallel::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
+            rate: rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
         }
     }
 }
@@ -206,7 +206,7 @@ impl ExternBundle for InterpretedBody {
     fn n_outputs(&self) -> usize {
         self.n_out
     }
-    fn rate(&self) -> &crate::parallel::Rate {
+    fn rate(&self) -> &rspool::Rate {
         &self.rate
     }
     fn batch_lanes(&self) -> usize {

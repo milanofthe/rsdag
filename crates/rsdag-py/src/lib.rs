@@ -972,21 +972,21 @@ fn solve(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<Tracer>> {
 }
 
 fn lent<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Send) -> PyResult<R> {
-    let pool = rsdag_tape::parallel::held(DEFAULT_THREADS)?;
-    Ok(py.detach(|| rsdag_tape::parallel::install(pool, f)))
+    let pool = rspool::held(DEFAULT_THREADS)?;
+    Ok(py.detach(|| rspool::install(pool, f)))
 }
 
 /// Set the number of worker threads every later evaluation runs on (`0`:
 /// one per logical core). The results do not depend on it.
 #[pyfunction]
 fn set_threads(threads: usize) -> PyResult<()> {
-    Ok(rsdag_tape::parallel::hold(threads)?)
+    Ok(rspool::hold(threads)?)
 }
 
 /// The number of worker threads the evaluations run on.
 #[pyfunction]
 fn threads() -> PyResult<usize> {
-    Ok(rsdag_tape::parallel::held(DEFAULT_THREADS)?.threads())
+    Ok(rspool::held(DEFAULT_THREADS)?.threads())
 }
 
 #[pymodule]

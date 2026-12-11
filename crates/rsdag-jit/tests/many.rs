@@ -23,7 +23,7 @@ fn eval_many_is_eval_per_instance() {
         let stride = case.rows[0].len();
         let flat: Vec<f64> = case.rows.iter().flatten().copied().collect();
         let mut many = Vec::new();
-        rsdag_tape::parallel::install_lent(pool(4), || native.eval_many(&flat, stride, &mut many));
+        rspool::install_lent(pool(4), || native.eval_many(&flat, stride, &mut many));
         let (mut w, mut o) = (Vec::new(), Vec::new());
         for (i, row) in case.rows.iter().enumerate() {
             native.eval(row, &mut w, &mut o);

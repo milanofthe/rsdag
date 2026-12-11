@@ -7,7 +7,6 @@ use common::{cells, pool, symbol_of};
 
 use rsdag_graph::{Graph, OutputRole, ParamRole, Scope, F64};
 use rsdag_synth::{build, inputs, Spec};
-use rsdag_tape::parallel;
 use rsdag_tape::{Adaptive, Policy, Program, Session, Tape};
 
 #[test]
@@ -98,7 +97,7 @@ fn the_phases_of_a_split_program_of_scatters_do_not_allocate_on_a_pool_or_withou
     };
     assert_eq!(phases(), [0; 4], "serial: prolog, main, whole, many");
     assert_eq!(
-        parallel::install_lent(pool(4), &mut phases),
+        rspool::install_lent(pool(4), &mut phases),
         [0; 4],
         "on a pool: prolog, main, whole, many"
     );

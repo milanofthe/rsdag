@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use rsdag_graph::node::CmpOp;
 use rsdag_graph::{ExprId, Graph, Node, ReduceOp, SymbolId, F64};
 use rsdag_jit::NativeTape;
-use rsdag_tape::parallel::{self};
+
 use rsdag_tape::tape::Op;
 use rsdag_tape::Tape;
 
@@ -134,7 +134,7 @@ fn a_region_on_a_pool_is_the_serial_one() {
         for threads in [2, 5, 12] {
             let (mut wp, mut op, mut wq, mut oq) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mut tp = Vec::<u8>::new();
-            parallel::install_lent(pool(threads), || {
+            rspool::install_lent(pool(threads), || {
                 for _ in 0..3 {
                     tape.eval(&x, &mut wp, &mut op);
                     native.eval(&x, &mut wq, &mut oq);

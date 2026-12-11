@@ -10,7 +10,7 @@ use common::{cells, pool, same};
 use rsdag_graph::{Graph, F64};
 use rsdag_jit::{Batch, NativeTape, Options};
 use rsdag_synth::{build, inputs, Spec, Vocabulary};
-use rsdag_tape::{parallel, Adaptive, Policy, Program, Tape};
+use rsdag_tape::{Adaptive, Policy, Program, Tape};
 
 #[test]
 fn both_backends_through_one_interface() {
@@ -84,7 +84,7 @@ fn native_phases_and_the_adaptive_program_do_not_allocate_once_warm() {
         };
         assert_eq!(phases(), [0; 2], "serial");
         assert_eq!(
-            parallel::install_lent(pool(4), &mut phases),
+            rspool::install_lent(pool(4), &mut phases),
             [0; 2],
             "on a pool"
         );

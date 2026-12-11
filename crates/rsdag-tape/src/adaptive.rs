@@ -31,7 +31,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rspool::Pending;
 use std::time::Duration;
 
 use rsprobe::Instant;
@@ -650,4 +649,39 @@ fn expected(tape: &Tape) -> (Duration, Duration) {
         ),
         ns(tape.n_ops() + bodies, crate::constants::COMPILE_NS_PER_OP),
     )
+}
+
+struct Pending<T> {
+    value: OnceLock<T>,
+    lock: Mutex<()>,
+    set: std::sync::Condvar,
+}
+
+impl<T> Pending<T> {
+    fn new() -> Self {
+        Pending {
+            value: OnceLock::new(),
+            lock: Mutex::new(()),
+            set: std::sync::Condvar::new(),
+        }
+    }
+
+    fn set(&self, value: T) -> bool {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let first = self.value.set(value).is_ok();
+        self.set.notify_all();
+        first
+    }
+
+    fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    fn wait(&self, timeout: Duration) -> Option<&T> {
+        let held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .set
+            .wait_timeout_while(held, timeout, |_| self.value.get().is_none());
+        self.value.get()
+    }
 }

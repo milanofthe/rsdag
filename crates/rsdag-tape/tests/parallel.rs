@@ -8,7 +8,7 @@ use common::{bits, outputs as eval, pool, sym};
 use rsdag_tape::Program;
 
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, F64};
-use rsdag_tape::parallel::{self};
+
 use rsdag_tape::Tape;
 
 const N: usize = 64;
@@ -89,7 +89,7 @@ fn a_split_program_on_a_pool_is_the_serial_one() {
     tape.eval_main(&x, &mut w, &mut out);
     for threads in [2, 3, 8] {
         let (mut wp, mut op) = (Vec::new(), Vec::new());
-        parallel::install_lent(pool(threads), || {
+        rspool::install_lent(pool(threads), || {
             tape.eval_prolog(&x, &mut wp);
             tape.eval_main(&x, &mut wp, &mut op);
         });
@@ -110,7 +110,7 @@ fn calls_without_state_on_a_pool_are_the_serial_ones() {
     assert!(!tape.stages().is_empty());
     let x = inputs();
     let serial = eval(&tape, &x);
-    let par = parallel::install_lent(pool(4), || eval(&tape, &x));
+    let par = rspool::install_lent(pool(4), || eval(&tape, &x));
     assert_eq!(bits(&serial), bits(&par));
 }
 
@@ -120,11 +120,11 @@ fn small_stages_stay_serial_and_nothing_is_installed_outside() {
     let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
     let x = inputs();
     let mut p = pool(4);
-    p.dispatch = parallel::Dispatch::never();
-    let r = parallel::install_lent(p, || {
-        assert!(parallel::current().is_some());
+    p.dispatch = rspool::Dispatch::never();
+    let r = rspool::install_lent(p, || {
+        assert!(rspool::current().is_some());
         eval(&tape, &x)
     });
-    assert!(parallel::current().is_none());
+    assert!(rspool::current().is_none());
     assert_eq!(bits(&r), bits(&eval(&tape, &x)));
 }
