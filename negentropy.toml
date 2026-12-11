@@ -1,3 +1,22 @@
 [allow]
 environment = ['^crates/rsdag-graph/src/simd\.rs: .*"RSDAG_SSE2"']
 duplicate = ['^crates/rsdag-graph/src/graph/calls\.rs: .*fn node\(&mut self, _: ExprId, node: Node, ops: &\[ExprId\]\) -> ExprId']
+unwrap = [
+    '^crates/rsdag-jit/src/host\.rs: .*expect\("a kernel.s first operand"\)',
+    '^crates/rsdag-jit/src/native\.rs: .*expect\("a call of the tape names its operands"\)',
+    '^crates/rsdag-jit/src/native\.rs: .*unreachable!\("an op pins fewer than \{n\} registers"\)',
+    '^crates/rsdag-jit/src/x86_64\.rs: .*expect\("work array offset fits i32"\)',
+    '^crates/rsdag-graph/src/autodiff\.rs: .*expect\("root differentiated"\)',
+    '^crates/rsdag-graph/src/autodiff\.rs: .*expect\("operand differentiated"\)',
+    '^crates/rsdag-graph/src/autodiff\.rs: .*expect\("in the cone"\)',
+    '^crates/rsdag-graph/src/dot\.rs: .*expect\("drawn"\)',
+    '^crates/rsdag-graph/src/dot\.rs: .*expect\("one per body"\)',
+    '^crates/rsdag-graph/src/graph/flow\.rs: .*expect\("a node of the cone"\)',
+    '^crates/rsdag-tape/src/tape/calls\.rs: .*expect\("a prolog names the arguments its instances own"\)',
+    '^crates/rsdag-tape/src/tape/compile\.rs: .*expect\("a lowered root"\)',
+    '^crates/rsdag-tape/src/tape/compile\.rs: .*expect\("a state"\)',
+    '^crates/rsdag-tape/src/tape/compile\.rs: .*expect\("an argument not read is pure"\)',
+    '^crates/rsdag-tape/src/tape/compile\.rs: .*expect\("an operand"\)',
+    '^crates/rsdag-tape/src/tape/compile\.rs: .*expect\("an operand precedes its consumer"\)',
+    '^crates/rsdag-tape/src/tape/compile\.rs: .*expect\("one per expression"\)',
+]
