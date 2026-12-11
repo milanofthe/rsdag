@@ -218,29 +218,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsdag"
-version = "5.0.0"
+name = "rsdag-graph"
+version = "6.0.0"
 dependencies = [
  "libm",
  "num-bigint",
  "num-rational",
  "num-traits",
- "rsdag",
- "rsdag-synth",
+ "rsdag-graph",
  "rspool",
  "rsprobe",
  "rustc-hash",
  "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "rsdag-jit"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "libc",
- "rsdag",
+ "rsdag-graph",
  "rsdag-synth",
+ "rsdag-tape",
  "rspool",
  "rsprobe",
  "rustc-hash",
@@ -249,24 +248,40 @@ dependencies = [
 
 [[package]]
 name = "rsdag-py"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "pyo3",
- "rsdag",
+ "rsdag-graph",
  "rsdag-jit",
+ "rsdag-tape",
 ]
 
 [[package]]
 name = "rsdag-synth"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
- "rsdag",
+ "rsdag-graph",
+ "rsdag-tape",
+]
+
+[[package]]
+name = "rsdag-tape"
+version = "6.0.0"
+dependencies = [
+ "num-rational",
+ "num-traits",
+ "rsdag-graph",
+ "rsdag-synth",
+ "rspool",
+ "rsprobe",
+ "rustc-hash",
+ "serde_json",
 ]
 
 [[package]]
 name = "rspool"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rspool?rev=a7fa824#a7fa824edb568ca7d16ad4830de4b28c39678bdb"
+source = "git+https://github.com/milanofthe/rspool?rev=29b2349#29b2349016261d7f94ef8bed3d53e01bd665566e"
 dependencies = [
  "rayon",
  "rsprobe",
@@ -275,7 +290,7 @@ dependencies = [
 [[package]]
 name = "rsprobe"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rsprobe?rev=581b769#581b76942de56cba2ee0a77fc4470b9bb9f6ddc6"
+source = "git+https://github.com/milanofthe/rsprobe?rev=ac2e3e9#ac2e3e914e68dce5aa21761d81529940573fb750"
 
 [[package]]
 name = "rustc-hash"
