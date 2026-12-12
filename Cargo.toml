@@ -17,7 +17,7 @@ num-rational = "0.4"
 num-traits = "0.2"
 rustc-hash = "2"
 libm = "0.2"
-rspool = { git = "https://github.com/milanofthe/rspool", rev = "2a55ad0", version = "0.1.0" }
+rspool = { git = "https://github.com/milanofthe/rspool", rev = "4c1c39a", version = "0.1.0" }
 # The revision rspool pins, so the build has one copy.
 rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "2d1266b", version = "0.1.0" }
 
