@@ -50,6 +50,7 @@ pub trait Compiler: Send + Sync {
 }
 
 type Native = Arc<dyn Program>;
+type Job = Box<dyn FnOnce() + Send>;
 
 /// When to compile and when to specialize. The defaults are what a circuit
 /// simulator's Newton loop measured best with.
@@ -233,10 +234,14 @@ impl Adaptive {
     // https://github.com/milanofthe/rsdag/issues/242
     fn eval_rung(&self, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
         if let Some(cache) = &self.spec {
-            if let Ok(mut st) = cache.try_lock() {
-                if self.eval_spec(&mut st, cache, inputs, work, out) {
-                    return;
-                }
+            let mut compile = None;
+            let served = match cache.try_lock() {
+                Ok(mut st) => self.eval_spec(&mut st, cache, (inputs, work, out), &mut compile),
+                Err(_) => false,
+            };
+            self.submit(compile);
+            if served {
+                return;
             }
         }
         self.eval_full(inputs, work, out);
@@ -259,9 +264,8 @@ impl Adaptive {
         &self,
         st: &mut Spec,
         cache: &Arc<Mutex<Spec>>,
-        inputs: &[f64],
-        work: &mut Vec<f64>,
-        out: &mut Vec<f64>,
+        (inputs, work, out): (&[f64], &mut Vec<f64>, &mut Vec<f64>),
+        compile: &mut Option<Job>,
     ) -> bool {
         st.learned.ran(1);
         let Some((ver, sp, native)) = st.current() else {
@@ -278,7 +282,7 @@ impl Adaptive {
                 sp.check_outputs(out)
             }
             None if !self.interpreted_serves(&sp) => {
-                self.maybe_compile_spec(st, cache);
+                *compile = self.maybe_compile_spec(st, cache);
                 return false;
             }
             None => {
@@ -288,7 +292,7 @@ impl Adaptive {
         };
         if held {
             st.learned.held(ver, 1);
-            self.maybe_compile_spec(st, cache);
+            *compile = self.maybe_compile_spec(st, cache);
         } else {
             self.on_flip(st, ver, inputs, work, out);
         }
@@ -401,11 +405,12 @@ impl Adaptive {
                 rsprobe::add!("evals specialized", 1);
                 if sp.eval_main_checked(inputs, work, out) {
                     if let Some(cache) = &self.spec {
-                        if let Ok(mut st) = cache.try_lock() {
+                        let compile = cache.try_lock().ok().and_then(|mut st| {
                             st.learned.ran(1);
                             st.learned.held(*ver, 1);
-                            self.maybe_compile_spec(&mut st, cache);
-                        }
+                            self.maybe_compile_spec(&mut st, cache)
+                        });
+                        self.submit(compile);
                     }
                     return;
                 }
@@ -467,19 +472,20 @@ impl Adaptive {
         }
     }
 
-    fn maybe_compile_spec(&self, st: &mut Spec, cache: &Arc<Mutex<Spec>>) {
-        let Some(compiler) = self.compiler.clone().filter(|_| self.policy.jit) else {
-            return;
-        };
-        let Some((at, sp, native)) = st.current() else {
-            return;
-        };
+    fn submit(&self, job: Option<Job>) {
+        if let (Some(compiler), Some(job)) = (&self.compiler, job) {
+            compiler.submit(job);
+        }
+    }
+
+    // https://github.com/milanofthe/rspool/pull/39
+    fn maybe_compile_spec(&self, st: &mut Spec, cache: &Arc<Mutex<Spec>>) -> Option<Job> {
+        let c = self.compiler.clone().filter(|_| self.policy.jit)?;
+        let (at, sp, native) = st.current()?;
         let (have, serves) = (native.map(|_| at), self.interpreted_serves(&sp));
-        let Some(ver) = st.learned.compile_due(&self.policy.choices, have, serves) else {
-            return;
-        };
-        let (cache, c) = (cache.clone(), compiler.clone());
-        compiler.submit(Box::new(move || {
+        let ver = st.learned.compile_due(&self.policy.choices, have, serves)?;
+        let cache = cache.clone();
+        Some(Box::new(move || {
             let materialized_guard_slots: Vec<u32> =
                 sp.prolog_guards().iter().map(|&(s, _)| s).collect();
             let compiled = c.compile(sp.tape(), &materialized_guard_slots);
@@ -490,7 +496,7 @@ impl Adaptive {
                     *native = Some(Arc::from(compiled));
                 }
             }
-        }));
+        }))
     }
 
     fn pass(&self) -> Duration {
