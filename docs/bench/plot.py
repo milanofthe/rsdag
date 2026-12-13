@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,13 +98,14 @@ def ops():
 def dense():
     r = rows("dense.csv")
     fig, a = plt.subplots(1, 1, figsize=(4.6, 3.2))
-    for kernel, color in (("gemv", BLUE), ("gemm", ORANGE), ("solve", GREEN)):
+    kernels = (("gemv", BLUE), ("gemm", ORANGE), ("solve", GREEN))
+    for kernel, color in kernels:
         sel = [x for x in r if x["kernel"] == kernel]
-        a.plot([int(x["n"]) for x in sel], [float(x["gflops"]) for x in sel], "o-", color=color, ms=4, label=kernel)
+        a.plot([int(x["n"]) for x in sel], [float(x["gflops"]) for x in sel], "o-", color=color, ms=4)
     a.set_xscale("log")
     a.set_xlabel("n (n by n)"); a.set_ylabel("GF/s, one core")
     a.set_title("Dense kernels")
-    a.legend(fontsize=8, frameon=False)
+    key(fig, kernels, ())
     save(fig, "dense")
 
 
@@ -143,6 +145,7 @@ def hierarchy():
         ms = [sum(float(x[c]) for c in cols) for x in r]
         a.plot(n, ms, "o-", color=color, ms=4, label=label)
     a.set_xscale("log"); a.set_yscale("log")
+    a.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     a.set_xlabel("circuit nodes in the body (one instance)"); a.set_ylabel("ms")
     a.set_title("A wide body, called once")
     a.legend(fontsize=8, frameon=False)

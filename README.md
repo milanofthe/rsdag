@@ -301,10 +301,15 @@ and the native code on them bit for bit.
 
 ## Benchmarks
 
-Measured on one core of an AMD Ryzen 9 9900X (Windows 11) by `scripts/bench.sh`.
+The first four figures were measured at 479d389 with the examples that
+`scripts/bench.sh` runs, on an AMD Ryzen Threadripper 9980X (Linux) with no
+other job on the machine. Each example ran three times, pinned to one core
+that held 5.4 GHz, and the figures show the median of the three runs per
+value.
 
 Evaluation cost per op, interpreter and native, and compile cost per op,
-tape and native, over program size and op vocabulary:
+tape and native, over program size and op vocabulary. Each compile is the
+best of five on the calling thread:
 
 ![Evaluation and compile cost per op](docs/bench/ops.svg)
 
@@ -328,7 +333,7 @@ nodes (a ring of n devices, a capacitor per node, every node's current an
 output) called once, its calls (`calls`), the
 Jacobian through it, the residual specialized to `x' = 0` and the program
 compiled from it (`Tape::compile`). Each grows linearly with the body, not
-with the body times its outputs (`rsdag/examples/hierarchy.rs`).
+with the body times its outputs (`rsdag-tape/examples/hierarchy.rs`).
 
 ![A wide body, called once](docs/bench/hierarchy.svg)
 
@@ -346,7 +351,8 @@ devices); CasADi and JAX get them composed into one function by rsdag
 first, so all three start from the same expressions. CasADi builds SX
 functions and runs through its buffer interface, JAX maps each device body
 over its instances with `vmap` and builds the Jacobian dense; it compiles
-neither the PSP103 nor the BSIM4 Jacobians within a minute.
+neither the PSP103 nor the BSIM4 Jacobians within a minute. The circuits
+were measured at 8d5ac4b on one core of an AMD Ryzen 9 9900X (Windows 11).
 
 ![Against CasADi and JAX](docs/bench/modules.svg)
 
