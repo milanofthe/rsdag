@@ -42,8 +42,7 @@ use std::sync::Arc;
 use crate::constants::{
     CODE_ALIGN_BYTES, FLOAT_REG_NUMBERS, FORCED_LANES_SCALAR_COST, HOST_GATHER_MIN_ARGS,
     KERNEL_OPERANDS_A_XB_ACCUMULATOR, LANE_HOST_CALL_COST_OPS, LANE_HOST_CALL_VALUES,
-    LANE_MOVE_COST_OPS, MAX_LANES, OPTIONS_KEY_BACKGROUND_BIT, OPTIONS_KEY_CHUNK_OPS_SHIFT,
-    OPTIONS_KEY_LANES_SHIFT,
+    LANE_MOVE_COST_OPS, MAX_LANES,
 };
 use crate::host::{self, Bundles};
 use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness};
@@ -519,6 +518,7 @@ fn native_body(
     }))
 }
 
+// https://github.com/milanofthe/rsdag/issues/246
 fn options_key(opts: &Options) -> u64 {
     let batch = match opts.batch {
         Batch::Serial => 0,
@@ -530,9 +530,16 @@ fn options_key(opts: &Options) -> u64 {
         Lanes::Always => 1,
         Lanes::Never => 2,
     };
-    ((opts.chunk_ops as u64) << OPTIONS_KEY_CHUNK_OPS_SHIFT)
-        ^ batch
-        ^ (lanes << OPTIONS_KEY_LANES_SHIFT)
+    let fields_and_widths = [
+        (u64::from(opts.background), 1),
+        (lanes, 2),
+        (batch, 2),
+        (u64::from(opts.chunk_ops), u32::BITS),
+    ];
+    (fields_and_widths.into_iter()).fold(0, |key, (field, bits)| {
+        debug_assert!(field >> bits == 0);
+        (key << bits) | field
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -602,7 +609,7 @@ impl NativeTape {
         live: &[u32],
     ) -> Result<NativeTape, JitError> {
         let _s = rsprobe::scope!("native");
-        let chunk_ops = opts.chunk_ops;
+        let chunk_ops = opts.chunk_ops as usize;
         if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
             return Err(JitError::Unsupported);
         }
@@ -623,11 +630,12 @@ impl NativeTape {
             return Err(JitError::Unsupported);
         }
         let o = *opts;
+        let key = options_key(opts);
         let backend = rsdag_tape::BodyBackend {
             compile: Some(Arc::new(move |t: &Tape, pure: &[bool], n_out: usize| {
                 native_body(t, pure, n_out, &o).ok()
             })),
-            key: options_key(opts),
+            key,
             submit: opts
                 .background
                 .then(|| -> rsdag_tape::Submit { Arc::new(crate::submit) }),
@@ -648,8 +656,6 @@ impl NativeTape {
                         }
                         native_body(body.body(), body.pure_args(), body.n_outputs(), opts)
                     };
-                    let key = options_key(opts)
-                        ^ (u64::from(opts.background) << OPTIONS_KEY_BACKGROUND_BIT);
                     body.backend_cache().get_or_try_insert(key, make)
                 })
                 .collect()
@@ -2066,6 +2072,26 @@ mod tests {
                         want.to_bits(),
                         "{l} lanes: {name}({x:e}) = {got:e}, the reference {want:e}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn options_that_differ_in_any_field_have_different_keys() {
+        let mut keys = std::collections::HashSet::new();
+        for chunk_ops in [0, 1, crate::CHUNK_OPS, 1 << 29, 1 << 30, 1 << 31, u32::MAX] {
+            for batch in [Batch::Serial, Batch::Parallel, Batch::Always] {
+                for lanes in [Lanes::Auto, Lanes::Always, Lanes::Never] {
+                    for background in [false, true] {
+                        let opts = Options {
+                            chunk_ops,
+                            batch,
+                            lanes,
+                            background,
+                        };
+                        assert!(keys.insert(options_key(&opts)), "{opts:?}");
+                    }
                 }
             }
         }

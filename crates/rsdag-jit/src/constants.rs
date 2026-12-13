@@ -64,21 +64,6 @@ pub(crate) const LANE_HOST_CALL_VALUES: usize = 3;
 /// headroom for the multiples of the lane count.
 pub(crate) const FORCED_LANES_SCALAR_COST: usize = usize::MAX / 16;
 
-/// The bit at which the chunk size starts in the options key of a bundle's
-/// native form (`options_key`). The key holds the chunk size, the batch
-/// mode in the low bits, and the lane mode.
-pub(crate) const OPTIONS_KEY_CHUNK_OPS_SHIFT: u32 = 32;
-
-/// The bit at which the lane mode starts in the options key, see
-/// [`OPTIONS_KEY_CHUNK_OPS_SHIFT`].
-pub(crate) const OPTIONS_KEY_LANES_SHIFT: u32 = 62;
-
-/// A bit of the options key that `options_key` leaves free. It holds
-/// whether the work goes to the background, so that the form of a bundle
-/// that the program runs is keyed by its code options and by where its work
-/// goes.
-pub(crate) const OPTIONS_KEY_BACKGROUND_BIT: u32 = 61;
-
 /// AArch64 code prefetches the code ahead (`prfm plil2keep`) every this
 /// many bytes emitted. A large program streams through the front end once,
 /// so the prefetch takes a third off a 7M-op program and nothing off a

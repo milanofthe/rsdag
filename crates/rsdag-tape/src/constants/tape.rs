@@ -8,12 +8,12 @@ pub(crate) const GEMV_MIN_ROWS: usize = 2;
 /// Ops per function a native backend emits (`rsdag-jit` re-exports it as
 /// its `CHUNK_OPS`). A chunk boundary costs nothing but the call, so the
 /// size is a matter of parallel build granularity.
-pub const CHUNK_OPS: usize = 1024;
+pub const CHUNK_OPS: u32 = 1024;
 
 /// The ops that a piece of a region takes on, approximately. A piece is a
 /// set of whole connected parts of the run, and its size is that of a
 /// native chunk.
-pub(crate) const PIECE_OPS: usize = CHUNK_OPS;
+pub(crate) const PIECE_OPS: usize = CHUNK_OPS as usize;
 
 /// A run of ops without a call becomes a region (see
 /// [`Region`](crate::Region)) from this many ops on, which is two pieces.
