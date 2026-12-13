@@ -15,7 +15,6 @@
 //! through the buffer protocol and evaluates on per-thread buffers without
 //! leaving Rust.
 
-use rsdag_tape::Program as _;
 mod constants;
 
 use std::cell::RefCell;
@@ -820,8 +819,8 @@ impl Program {
     }
     /// Evaluate `len(inputs) / n_inputs` input vectors laid back to back;
     /// their outputs back to back go into `out` or a new list, as in
-    /// [`Self::eval`]. Natively the instances run in parallel; the GIL is
-    /// released throughout.
+    /// [`Self::eval`]. The instances run in parallel on either backend; the
+    /// GIL is released throughout.
     #[pyo3(signature = (inputs, out = None))]
     pub fn eval_many<'py>(
         &self,
@@ -841,16 +840,8 @@ impl Program {
             )));
         }
         let all = lent(py, || {
-            let mut all = vec![0.0; ins.len() / n_in * self.n_out];
-            match self.native.get() {
-                Some(n) => n.eval_many(&ins, n_in, &mut all),
-                None => {
-                    let mut work = vec![0.0; self.tape.work_len()];
-                    rsdag_tape::Program::eval_many_into(
-                        &self.tape, &ins, n_in, &mut work, &mut all,
-                    );
-                }
-            }
+            let mut all = Vec::new();
+            self.backend().eval_many(&ins, n_in, &mut all);
             all
         });
         emit(py, &all?, out)

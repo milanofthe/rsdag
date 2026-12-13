@@ -88,18 +88,24 @@ fn the_phases_of_a_split_program_of_scatters_do_not_allocate_on_a_pool_or_withou
     let mut work = vec![0.0; tape.work_len()];
     let mut out = vec![0.0; tape.out_len()];
     let mut outs = vec![0.0; 3 * tape.out_len()];
+    let mut grown = Vec::new();
     let mut phases = || {
         let prolog = after_a_warm_up(5, || tape.eval_prolog_into(&ins, &mut work));
         let main = after_a_warm_up(5, || tape.eval_main_into(&ins, &mut work, &mut out));
         let whole = after_a_warm_up(5, || tape.eval_into(&ins, &mut work, &mut out));
-        let many = after_a_warm_up(5, || tape.eval_many_into(&many, n, &mut work, &mut outs));
-        [prolog, main, whole, many]
+        let into = after_a_warm_up(5, || tape.eval_many_into(&many, n, &mut work, &mut outs));
+        let pooled = after_a_warm_up(5, || tape.eval_many(&many, n, &mut grown));
+        [prolog, main, whole, into, pooled]
     };
-    assert_eq!(phases(), [0; 4], "serial: prolog, main, whole, many");
+    assert_eq!(
+        phases(),
+        [0; 5],
+        "serial: prolog, main, whole, eval_many_into, eval_many"
+    );
     assert_eq!(
         rspool::install_lent(pool(4), &mut phases),
-        [0; 4],
-        "on a pool: prolog, main, whole, many"
+        [0; 5],
+        "on a pool: prolog, main, whole, eval_many_into, eval_many"
     );
 }
 

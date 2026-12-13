@@ -578,6 +578,10 @@ pub trait Program: Send + Sync {
     fn eval_prolog_into(&self, inputs: &[f64], work: &mut [f64]);
     /// The main phase over a `work` whose state a prolog left.
     fn eval_main_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]);
+    /// What one [`eval_into`](Program::eval_into) costs: the program's ops
+    /// at its backend's rate, what a section of evaluations is worth on a
+    /// lent pool ([`eval_many`](Self::eval_many)).
+    fn cost(&self) -> rspool::Work<'_>;
     /// [`eval_into`](Program::eval_into) over `Vec`s: `work` grown to
     /// [`work_len`](Self::work_len) (never shrunk or cleared, so a state a
     /// prolog left stays) and `out` sized to [`out_len`](Self::out_len).
@@ -600,10 +604,10 @@ pub trait Program: Send + Sync {
         grow_work_and_size_out(self.work_len(), work, Some((self.out_len(), &mut *out)));
         self.eval_main_into(inputs, work, out);
     }
-    /// Instances of `stride` inputs back to back (`stride` at least
-    /// [`n_inputs`](Self::n_inputs)), their outputs back to back into `out`,
-    /// one after the other over one `work`. Running parts of a batch in
-    /// parallel is the caller's choice: split `inputs` and `out` alike.
+    /// Instances of `stride` inputs back to back, their outputs back to back
+    /// into `out`, one after the other over one `work`. An instance's inputs
+    /// past `stride` read as `NaN`. [`eval_many`](Self::eval_many) runs the
+    /// instances on the lent pool.
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         let n_out = self.out_len();
         if stride == 0 || n_out == 0 {
@@ -617,6 +621,30 @@ pub trait Program: Send + Sync {
         for (ins, dst) in inputs.chunks_exact(stride).zip(out.chunks_exact_mut(n_out)) {
             self.eval_into(ins, work, dst);
         }
+    }
+    /// [`eval_many_into`](Self::eval_many_into) of the `inputs.len() /
+    /// stride` instances, `out` sized to their outputs: instances share
+    /// nothing, so ranges of them run on as many threads of the lent pool as
+    /// their [`cost`](Self::cost) is worth, each over a work buffer of its
+    /// thread's, and serially on the calling thread where none is lent. The
+    /// outputs are those of the serial form, bit for bit, at any width. A
+    /// batch of identical devices, a parameter sweep or an ensemble is this.
+    /// Once `out` and the threads' buffers have their size, nothing is
+    /// allocated.
+    fn eval_many(&self, inputs: &[f64], stride: usize, out: &mut Vec<f64>) {
+        let n = inputs.len().checked_div(stride).unwrap_or(0);
+        let n_out = self.out_len();
+        out.resize(n * n_out, 0.0);
+        if n == 0 || n_out == 0 {
+            return;
+        }
+        let work = rspool::Work::ns(n as f64 * self.cost().time());
+        rspool::chunks_mut(out, n_out, work, |i, dst| {
+            let ins = &inputs[i * stride..(i + dst.len() / n_out) * stride];
+            rsdag_graph::scratch::with_len(self.work_len(), 0.0, |work| {
+                self.eval_many_into(ins, stride, work, dst)
+            });
+        });
     }
 }
 
@@ -658,6 +686,9 @@ impl Program for Tape {
     fn eval_main_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
         let _s = rsprobe::scope!(DEBUG, "main");
         self.eval_main_with(inputs, work, out, &mut NoTrace)
+    }
+    fn cost(&self) -> rspool::Work<'_> {
+        rspool::Work::of(self.n_ops() as f64, &INTERPRETED_OP_RATE)
     }
 }
 

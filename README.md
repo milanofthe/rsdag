@@ -36,11 +36,12 @@ NOTICE); for a commercial license contact info@milanrother.com.
   through templates, choice specialization, instance batching, `Gemv`,
   `Gemm` and dense `Solve` kernels, prolog/main split), `Cache` (the
   compiled bodies of a graph's functions, which its tapes share),
-  `Adaptive`, `parallel` (a program's independent calls on the lent pool).
+  `Adaptive`, `parallel` (a program's independent calls on the lent pool),
+  `Program` (what every backend implements; `eval_many` runs many input
+  sets on the lent pool).
 - `rsdag-jit`: `NativeTape`, machine code for AArch64 and x86-64 on Linux,
   macOS and Windows; function bodies compiled once and batched over
-  instances, on x86-64 in vector lanes; `eval_many` over many input sets in
-  parallel (`Program::eval_many_into` serially, on either backend).
+  instances, on x86-64 in vector lanes.
   `rsdag_jit::compiler()` is the native `Compiler` for `Adaptive`.
 - `rsdag-py`: Python package `rsdag` (`trace`, `jit`, `jacobian`, `grad`,
   `where`, `matmul`, `solve`; traced programs compose), built with maturin.

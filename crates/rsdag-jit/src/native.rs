@@ -866,41 +866,6 @@ impl NativeTape {
             }
         })
     }
-
-    /// Evaluate many instances in parallel: `inputs` holds `n` input
-    /// vectors of `stride` values back to back (NaN-padded when shorter
-    /// than the program's), `out` receives the `n` output vectors back to
-    /// back. Instances share nothing, so ranges of them run on as many
-    /// threads of the lent pool as their ops are worth, serially where
-    /// none is lent, each over a work buffer of its thread's; this is what a batch of identical
-    /// devices, a parameter sweep or an ensemble amounts to. The serial
-    /// form is [`Program::eval_many_into`](rsdag_tape::Program::eval_many_into).
-    pub fn eval_many(&self, inputs: &[f64], stride: usize, out: &mut Vec<f64>) {
-        let n = inputs.len().checked_div(stride).unwrap_or(0);
-        let n_out = self.outputs.len();
-        out.clear();
-        out.resize(n * n_out, 0.0);
-        if n == 0 || n_out == 0 {
-            return;
-        }
-        let n_in = self.layout.n_inputs.max(stride);
-        let work = rspool::Work::of((n * self.n_ops) as f64, &NATIVE_REGION_OP_RATE);
-        rspool::chunks_mut(out, n_out, work, |i, dst| {
-            let ins = &inputs[i * stride..(i + dst.len() / n_out) * stride];
-            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
-                work.resize(self.layout.total, 0.0);
-                if n_in == stride {
-                    self.eval_many_into(ins, stride, work, dst);
-                    return;
-                }
-                let mut padded = vec![f64::NAN; ins.len() / stride * n_in];
-                for (p, i) in padded.chunks_exact_mut(n_in).zip(ins.chunks_exact(stride)) {
-                    p[..stride].copy_from_slice(i);
-                }
-                self.eval_many_into(&padded, n_in, work, dst);
-            });
-        });
-    }
 }
 
 struct Emitter<'a, I: Isa> {
@@ -1986,6 +1951,9 @@ impl rsdag_tape::Program for NativeTape {
             work,
             Some(out),
         );
+    }
+    fn cost(&self) -> rspool::Work<'_> {
+        rspool::Work::of(self.n_ops as f64, &NATIVE_REGION_OP_RATE)
     }
 }
 
