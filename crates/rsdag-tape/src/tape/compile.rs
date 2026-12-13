@@ -669,24 +669,35 @@ impl Program {
     }
 
     pub(super) fn compact(&mut self, dead: &[bool], resolve: impl Fn(Ref) -> Ref) {
-        let mut renumber = vec![u32::MAX; self.insts.len()];
-        let mut next = 0u32;
-        for (i, &d) in dead.iter().enumerate() {
-            if !d {
-                renumber[i] = next;
-                next += 1;
-            }
+        let live: Vec<u32> = (0..self.insts.len() as u32)
+            .filter(|&i| !dead[i as usize])
+            .collect();
+        self.renumber(&live, resolve);
+    }
+
+    fn renumber(&mut self, order: &[u32], resolve: impl Fn(Ref) -> Ref) {
+        let mut new_index = vec![u32::MAX; self.insts.len()];
+        for (k, &i) in order.iter().enumerate() {
+            new_index[i as usize] = k as u32;
         }
         let map = |r: Ref| -> Ref {
             match resolve(r) {
-                Ref::Value(i, c) => Ref::Value(renumber[i as usize], c),
+                Ref::Value(i, c) => Ref::Value(new_index[i as usize], c),
                 r => r,
             }
         };
         let old_pool = std::mem::take(&mut self.pool);
-        let old = std::mem::take(&mut self.insts);
+        let mut old = std::mem::take(&mut self.insts);
         self.pool.reserve(old_pool.len());
-        for (mut inst, _) in old.into_iter().zip(dead).filter(|(_, &d)| !d) {
+        self.insts.reserve(order.len());
+        for &i in order {
+            let taken = Inst {
+                kind: Kind::Add,
+                ins: (0, 0),
+                n_out: 0,
+                pure: true,
+            };
+            let mut inst = std::mem::replace(&mut old[i as usize], taken);
             let (s, l) = inst.ins;
             let start = self.pool.len() as u32;
             self.pool.extend(
@@ -702,16 +713,43 @@ impl Program {
         }
         self.placeholder = self
             .placeholder
-            .filter(|&i| !dead[i as usize])
-            .map(|i| renumber[i as usize]);
+            .map(|i| new_index[i as usize])
+            .filter(|&i| i != u32::MAX);
         if let Some((at, _)) = &mut self.state {
-            *at = at
-                .iter()
-                .zip(dead)
-                .filter(|(_, &d)| !d)
-                .map(|(&a, _)| a)
-                .collect();
+            *at = order.iter().map(|&i| at[i as usize]).collect();
         }
+    }
+
+    // https://github.com/milanofthe/rsdag/issues/286
+    fn operands_first(&self, dead: &[bool], resolve: impl Fn(Ref) -> Ref) -> Vec<u32> {
+        let mut placed = dead.to_vec();
+        let mut order: Vec<u32> = Vec::with_capacity(self.insts.len());
+        let mut stack: Vec<(u32, u32)> = Vec::new();
+        for i in 0..self.insts.len() as u32 {
+            if placed[i as usize] {
+                continue;
+            }
+            stack.push((i, 0));
+            while let Some(&(j, next)) = stack.last() {
+                match self.ins(j as usize).get(next as usize) {
+                    Some(&r) => {
+                        let top = stack.len() - 1;
+                        stack[top].1 += 1;
+                        if let Ref::Value(o, _) = resolve(r) {
+                            if !placed[o as usize] {
+                                stack.push((o, 0));
+                            }
+                        }
+                    }
+                    None => {
+                        placed[j as usize] = true;
+                        order.push(j);
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        order
     }
 
     // https://github.com/milanofthe/rsdag/issues/241
@@ -887,13 +925,15 @@ impl Program {
             }
         }
         dead.resize(self.insts.len(), false);
-        self.compact(&dead, |r| match r {
+        let resolve = |r: Ref| match r {
             Ref::Value(i, o) => match moved.get(&i) {
                 Some(&(at, ref map, w)) => Ref::Value(at, map[(o / w) as usize] * w + o % w),
                 None => r,
             },
             r => r,
-        });
+        };
+        let order = self.operands_first(&dead, resolve);
+        self.renumber(&order, resolve);
     }
 
     fn push(&mut self, kind: Kind, ins: Vec<Ref>, n_out: u32, pure: bool) -> u32 {
