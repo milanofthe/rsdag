@@ -11,13 +11,11 @@ use rsdag_jit::NativeTape;
 use rsdag_synth::{cases, Spec, Vocabulary};
 use rsdag_tape::{Program, Tape};
 
-/// `f` on the interpreter and on the native code of `tape`.
 fn on_both(tape: &Tape, mut f: impl FnMut(&str, &dyn Program)) {
     f("interpreter", tape);
     f("native", &NativeTape::compile(tape).expect("compile"));
 }
 
-/// The outputs of `rows` evaluated one by one, back to back.
 fn one_by_one(p: &dyn Program, rows: impl Iterator<Item = Vec<f64>>) -> Vec<f64> {
     let (mut w, mut o, mut all) = (Vec::new(), Vec::new(), Vec::new());
     for row in rows {
