@@ -1,14 +1,14 @@
 //! Per-binding variants natively: the variants compiled like the full body,
 //! bit for bit the interpreter through bindings that flip the branches,
 //! built in the background or by the prolog that needs them, taken up by
-//! an episode already running, and a state one backend's prolog left read
-//! alike by the other's main phase.
+//! an episode already running, a state one backend's prolog left read alike
+//! by the other's main phase, and a form of the body per set of options.
 
 use rsdag_tape::Program;
 #[path = "../../rsdag-tape/tests/param_variants.rs"]
 mod variants;
 
-use rsdag_jit::{NativeTape, Options};
+use rsdag_jit::{Batch, Lanes, NativeTape, Options, CHUNK_OPS};
 use rsdag_tape::{Adaptive, Policy, Tape};
 use variants::common::identical;
 use variants::{circuit, inputs, main_phase_allocations, variant_of};
@@ -104,6 +104,58 @@ fn a_native_prolog_builds_its_variant_without_the_background() {
         tape.eval(&ins, &mut w, &mut want);
         native.eval_main(&ins, &mut nw, &mut got);
         assert!(identical(&got, &want), "at {binding:#x}");
+    }
+}
+
+#[test]
+fn programs_compiled_with_other_options_run_other_forms_of_a_body() {
+    let c = circuit(1);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let base = Options::default();
+    let options = [
+        base,
+        Options {
+            chunk_ops: CHUNK_OPS | 1 << 29,
+            background: false,
+            ..base
+        },
+        Options {
+            chunk_ops: CHUNK_OPS | 1 << 30,
+            ..base
+        },
+        Options {
+            batch: Batch::Parallel,
+            ..base
+        },
+        Options {
+            lanes: Lanes::Always,
+            ..base
+        },
+        Options {
+            lanes: Lanes::Never,
+            ..base
+        },
+        Options {
+            background: false,
+            ..base
+        },
+    ];
+    let form = |opts: &Options| {
+        let native = NativeTape::compile_opts(&tape, opts, &[]).expect("native");
+        native.bundles()[0].clone()
+    };
+    let forms: Vec<_> = options.iter().map(|o| (o, form(o))).collect();
+    assert!(
+        std::sync::Arc::ptr_eq(&forms[0].1, &form(&base)),
+        "the same options find the same form"
+    );
+    for (k, (a, fa)) in forms.iter().enumerate() {
+        for (b, fb) in &forms[k + 1..] {
+            assert!(
+                !std::sync::Arc::ptr_eq(fa, fb),
+                "{a:?} and {b:?} share a form"
+            );
+        }
     }
 }
 

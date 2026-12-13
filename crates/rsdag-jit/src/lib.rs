@@ -57,7 +57,7 @@ pub enum Lanes {
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Ops per emitted function.
-    pub chunk_ops: usize,
+    pub chunk_ops: u32,
     /// How the function bodies it calls run their batches.
     pub batch: Batch,
     /// Lane code for the function bodies.
