@@ -344,7 +344,7 @@ struct Forest {
     base: Vec<ExprId>,
     tables: Scratch,
     pure: Vec<bool>,
-    fused_into: Vec<Option<usize>>,
+    fused_into: Vec<Option<u32>>,
     pure_inputs: Option<Vec<bool>>,
     extended_call_operands: HashMap<(u32, Site), Vec<ExprId>>,
 }
@@ -1585,10 +1585,10 @@ impl Forest {
             }
         }
         // https://github.com/milanofthe/rsdag/issues/241
-        let mut fused_into: Vec<Option<usize>> = vec![None; m];
+        let mut fused_into: Vec<Option<u32>> = vec![None; m];
         for (i, id) in base.iter().enumerate() {
             if let Node::Add(a, b) = ctx.node(*id) {
-                let single_use_mul_or_neg = |x: &ExprId, fused: &[Option<usize>]| {
+                let single_use_mul_or_neg = |x: &ExprId, fused: &[Option<u32>]| {
                     let px = bp(*x);
                     !is_root[px]
                         && uses[px] == 1
@@ -1596,9 +1596,9 @@ impl Forest {
                         && matches!(ctx.node(*x), Node::Mul(..) | Node::Neg(..))
                 };
                 if single_use_mul_or_neg(a, &fused_into) {
-                    fused_into[bp(*a)] = Some(i);
+                    fused_into[bp(*a)] = Some(i as u32);
                 } else if single_use_mul_or_neg(b, &fused_into) {
-                    fused_into[bp(*b)] = Some(i);
+                    fused_into[bp(*b)] = Some(i as u32);
                 }
             }
         }
@@ -1938,7 +1938,7 @@ impl Forest {
         self.merge_gemm(ctx, &mut groups);
         self.merge_solves(ctx, &mut groups, &depth);
         self.merge_solve_batches(ctx, &mut groups, &depth);
-        let mut kernel_of: Vec<Option<usize>> = vec![None; m];
+        let mut kernel_of: Vec<Option<u32>> = vec![None; m];
         for (g, (key, members)) in groups.iter().enumerate() {
             let is_kernel = match key {
                 GroupKey::Gemv { .. } => members.len() >= GEMV_MIN_ROWS,
@@ -1951,7 +1951,7 @@ impl Forest {
             };
             if is_kernel {
                 for &i in members {
-                    kernel_of[i] = Some(g);
+                    kernel_of[i] = Some(g as u32);
                 }
             } else {
                 for &sid in &sites[g] {
@@ -2150,17 +2150,17 @@ impl Forest {
             None => m + n_groups + sid as usize,
         };
         let unit_of = |i: usize| match (groups.kernel_of[i], calls.site_of_node[i]) {
-            (Some(g), _) => m + g,
+            (Some(g), _) => m + g as usize,
             (None, NO_SITE) => i,
             (None, sid) => unit_of_site(sid),
         };
         // https://github.com/milanofthe/rsdag/issues/241
-        let mut last_unit_listing: Vec<usize> = vec![usize::MAX; n_units];
+        let mut last_unit_listing: Vec<u32> = vec![u32::MAX; n_units];
         let mut deps_of_unit = |u: usize, deps: &mut Vec<usize>| {
             deps.clear();
             let mut dep = |d: usize| {
-                if last_unit_listing[d] != u {
-                    last_unit_listing[d] = u;
+                if last_unit_listing[d] != u as u32 {
+                    last_unit_listing[d] = u as u32;
                     deps.push(d);
                 }
             };
@@ -2173,7 +2173,7 @@ impl Forest {
             let of_node = |i: usize, dep: &mut dyn FnMut(usize)| {
                 for &a in ctx.operands(self.base[i]).iter() {
                     let pa = self.pos(a);
-                    if self.fused_into[pa] == Some(i) {
+                    if self.fused_into[pa] == Some(i as u32) {
                         for &x in ctx.operands(a).iter() {
                             dep(unit_of(self.pos(x)));
                         }
@@ -2536,7 +2536,7 @@ impl Forest {
                 return;
             }
             Node::Add(a, b) => {
-                let fused = |x: ExprId| self.fused_into[self.pos(x)] == Some(i);
+                let fused = |x: ExprId| self.fused_into[self.pos(x)] == Some(i as u32);
                 match (fused(a), fused(b)) {
                     (false, false) => (Kind::Add, vec![val(lw, a), val(lw, b)]),
                     (fa, _) => {
@@ -2714,7 +2714,7 @@ type System = (Vec<ExprId>, Vec<ArgList>);
 struct Groups {
     groups: Vec<(GroupKey, Vec<usize>)>,
     sites: Vec<Vec<u32>>,
-    kernel_of: Vec<Option<usize>>,
+    kernel_of: Vec<Option<u32>>,
     batch_of_site: Vec<Option<usize>>,
 }
 
@@ -3578,42 +3578,42 @@ impl Program {
         };
         let (order, regions) = self.regions(order, prolog_ops);
         let order = &order[..];
-        let mut pos = vec![0usize; m];
+        let mut pos = vec![0u32; m];
         for (k, &i) in order.iter().enumerate() {
-            pos[i as usize] = k;
+            pos[i as usize] = k as u32;
         }
         debug_assert!(
             order.iter().enumerate().all(|(k, &i)| {
                 self.ins(i as usize).iter().all(|r| match *r {
-                    Ref::Value(j, _) => pos[j as usize] < k,
+                    Ref::Value(j, _) => (pos[j as usize] as usize) < k,
                     Ref::Input(_) => true,
                 })
             }),
             "the regions keep a topological order"
         );
-        let mut last = vec![0usize; m];
+        let mut last = vec![0u32; m];
         let mut pinned = vec![false; m];
-        for (k, &i) in order.iter().enumerate() {
-            for r in self.ins(i as usize) {
+        for i in 0..m {
+            for r in self.ins(i) {
                 if let Ref::Value(j, _) = *r {
-                    last[j as usize] = last[j as usize].max(k);
+                    last[j as usize] = last[j as usize].max(pos[i]);
                 }
             }
         }
         for r in &self.roots {
             if let Ref::Value(j, _) = *r {
                 pinned[j as usize] = true;
-                last[j as usize] = usize::MAX;
+                last[j as usize] = u32::MAX;
             }
         }
         if split {
             for i in 0..m {
-                if pos[i] < prolog_ops
-                    && last[i] >= prolog_ops
+                if (pos[i] as usize) < prolog_ops
+                    && last[i] as usize >= prolog_ops
                     && self.placeholder != Some(i as u32)
                 {
                     pinned[i] = true;
-                    last[i] = usize::MAX;
+                    last[i] = u32::MAX;
                 }
             }
         }
@@ -3624,11 +3624,14 @@ impl Program {
             Some((at, len)) => {
                 for i in 0..m {
                     if at[i] != u32::MAX {
-                        assert!(pos[i] < prolog_ops, "a kept state value is the prolog's");
-                        (state_base[i], pinned[i], last[i]) = (at[i], true, usize::MAX);
+                        assert!(
+                            (pos[i] as usize) < prolog_ops,
+                            "a kept state value is the prolog's"
+                        );
+                        (state_base[i], pinned[i], last[i]) = (at[i], true, u32::MAX);
                     } else {
                         assert!(
-                            !(pinned[i] && pos[i] < prolog_ops && split),
+                            !(pinned[i] && (pos[i] as usize) < prolog_ops && split),
                             "the main phase reads a value the kept state does not hold"
                         );
                     }
@@ -3758,7 +3761,7 @@ impl Program {
             dying.clear();
             dying.extend(ins.iter().filter_map(|r| match *r {
                 Ref::Value(j, _)
-                    if last[j as usize] == k
+                    if last[j as usize] == k as u32
                         && !pinned[j as usize]
                         && reserved_in_kernel_run[j as usize] == u32::MAX =>
                 {
