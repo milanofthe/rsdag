@@ -301,7 +301,7 @@ impl Interp {
 
 #[inline(always)]
 fn live_lanes<const B: usize>(live: usize, mut lane: impl FnMut(usize) -> f64) -> [f64; B] {
-    match live == B {
+    match B == 1 || live == B {
         true => std::array::from_fn(lane),
         false => {
             let mut v = [0.0; B];

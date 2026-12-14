@@ -70,11 +70,35 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 
 /// The instances that a batched call of an interpreted body runs side by
 /// side in the lanes of one pass over its ops (`Tape::main_batch`). The
-/// call runs blocks of sixteen while more than eight instances are left,
-/// and the spare lanes of the last such block stay idle. Fewer instances
-/// run in a block of eight, four or two, and a single one runs alone. A
-/// pass costs the dispatch of each op once for the whole block, and the
-/// narrower blocks keep the slots of the lanes in the near caches.
+/// call runs blocks of sixteen while more than eight instances are left.
+/// Fewer instances run in a block of eight, four or two, and a single one
+/// runs alone. A pass costs the dispatch of each op once for the whole
+/// block, and the narrower blocks keep the slots of the lanes in the near
+/// caches. In a block that is not full, the ops whose lanes vectorise run
+/// over all lanes, and a function call, an integer power, a reduction and
+/// a dot product run over the instances only.
+///
+/// The rule rests on the cost of a pass, measured on a Threadripper 9980X
+/// pinned to a preferred core at 4.65 to 5.3 GHz, three rounds. Per op, a
+/// pass costs a part that does not depend on the block size (0.6 to 0.7 ns
+/// on chains of additions and multiplications) and a part per lane: 0.22 to
+/// 0.25 ns for an addition or a multiplication, 1.1 for an exponential, 1.3
+/// for a logarithm, which vectorise, and 6.7 for a sine, 5.0 for a
+/// hyperbolic tangent, 6.9 for a sum of four and 3.4 for a dot product of
+/// two, which run lane by lane. Moving an instance's values in and out of a
+/// block takes about 0.6 ns per value. A spare lane of a lane-by-lane op
+/// therefore costs about as much as the op once more in a second pass, and
+/// a spare lane of a vectorised op a fraction of it. Relative to blocks of
+/// the next size whose spare lanes compute every op, exact blocks of
+/// sixteen, eight, four, two and one take a median of 1.91 times as long
+/// (up to 3.5) on the PSP103, BSIM4 and BJT bodies at three to fifteen
+/// odd instances, where the last instance runs alone at the full cost of a
+/// pass, but 0.56 to 0.88 times on programs dominated by sums and dot
+/// products at nine and eleven instances. Blocks of the next size whose
+/// spare lanes skip the lane-by-lane ops take a median of 1.00 times the
+/// better of the two over 741 rows of 57 programs from two to twenty-four
+/// instances (10 to 90 percent of the rows 0.90 to 1.08, which is the
+/// spread of full blocks, where the code is the same).
 /// Measured on a Ryzen 9 9900X as the time per instance in the main phases
 /// relative to one instance at a time, a PSP103 body of nine instances
 /// takes 0.15 in one block of sixteen, a BSIM4 body of four instances takes
