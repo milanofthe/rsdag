@@ -81,12 +81,12 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 /// 0.17 in a block of four, and of two instances 0.31 in a block of two. A
 /// block of sixty-four is slower than a block of sixteen. `eval_many` of a
 /// tape without a call or a kernel runs its instances in the same blocks.
-/// Measured on a Ryzen 9 5950X on one thread with 1024 instances of the
-/// `rsdag_synth` programs of 123 to 61208 ops and of a device body of 115
-/// ops, the blocks take 0.31 to 0.69 of the time per instance of one
-/// instance at a time. Fixed blocks of thirty-two take 0.95 to 1.03 of the
-/// time of blocks of sixteen, and blocks of sixty-four take 0.83 to 0.93 on
-/// the synthetic programs but 1.52 on the device body.
+/// Measured on an EPYC-Milan virtual machine on one thread with 1024
+/// instances of the `rsdag_synth` programs of 123 to 61208 ops and of a
+/// device body of 115 ops, the blocks take 0.25 to 0.81 of the time per
+/// instance of one instance at a time. Fixed blocks of thirty-two take 0.91
+/// to 1.06 of the time of blocks of sixteen, and blocks of sixty-four take
+/// 0.78 to 0.91 on the synthetic programs but 1.28 on the device body.
 pub(crate) const LANES_WIDE: usize = 16;
 /// See [`LANES_WIDE`].
 pub(crate) const LANES_MID: usize = 8;
