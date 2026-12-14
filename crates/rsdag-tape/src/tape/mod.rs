@@ -299,6 +299,20 @@ impl Interp {
     }
 }
 
+#[inline(always)]
+fn live_lanes<const B: usize>(live: usize, mut lane: impl FnMut(usize) -> f64) -> [f64; B] {
+    match live == B {
+        true => std::array::from_fn(lane),
+        false => {
+            let mut v = [0.0; B];
+            for (l, x) in v.iter_mut().enumerate().take(live) {
+                *x = lane(l);
+            }
+            v
+        }
+    }
+}
+
 pub(crate) struct Lane<'a> {
     slots: &'a mut [f64],
     inputs: &'a mut [f64],
@@ -1151,20 +1165,6 @@ impl Tape {
         };
         let get = |k: u32| unsafe { *at(k) };
         let list = |start: u32, len: u32| &self.arg_pool[start as usize..(start + len) as usize];
-        macro_rules! live_lanes {
-            (|$l:ident| $e:expr) => {
-                match live == B {
-                    true => from_fn(|$l| $e),
-                    false => {
-                        let mut v = [0.0; B];
-                        for $l in 0..live {
-                            v[$l] = $e;
-                        }
-                        v
-                    }
-                }
-            };
-        }
         let (start, end) = (ops.start, ops.end);
         for (j, x) in self.interp.ins[start..end].iter().enumerate() {
             let v: [f64; B] = match x.code {
@@ -1192,18 +1192,18 @@ impl Tape {
                 Code::Neg => get(x.a).map(|a| -a),
                 Code::Powi => {
                     let a = get(x.a);
-                    live_lanes!(|l| powi_f64(a[l], x.b as i32))
+                    live_lanes(live, |l| powi_f64(a[l], x.b as i32))
                 }
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
                 Code::Unary(f) => {
                     let a = get(x.a);
-                    live_lanes!(|l| unary_f64(f, a[l]))
+                    live_lanes(live, |l| unary_f64(f, a[l]))
                 }
                 Code::Binary(f) => {
                     let (a, b) = (get(x.a), get(x.b));
-                    live_lanes!(|l| binary_f64(f, a[l], b[l]))
+                    live_lanes(live, |l| binary_f64(f, a[l], b[l]))
                 }
                 Code::Cmp(f) => {
                     let (a, b) = (get(x.a), get(x.b));
@@ -1223,7 +1223,7 @@ impl Tape {
                 }
                 Code::Reduce(f) => {
                     let ks = list(x.a, x.b);
-                    live_lanes!(|l| {
+                    live_lanes(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1232,7 +1232,7 @@ impl Tape {
                 }
                 Code::Dot => {
                     let (ks, n) = (list(x.a, 2 * x.b), x.b as usize);
-                    live_lanes!(|l| {
+                    live_lanes(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
