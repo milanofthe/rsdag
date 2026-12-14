@@ -1399,6 +1399,14 @@ impl Tape {
                 };
                 fill(k0 + l, &mut lane);
             }
+            // https://github.com/milanofthe/rsdag/issues/241
+            if live < B {
+                let states = slots[..self.state_len * B].chunks_exact_mut(B);
+                for row in inputs.chunks_exact_mut(B).chain(states) {
+                    let last = row[live - 1];
+                    row[live..].fill(last);
+                }
+            }
             if B == 1 {
                 self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
             } else {
