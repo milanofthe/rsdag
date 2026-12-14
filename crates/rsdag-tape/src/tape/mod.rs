@@ -1193,10 +1193,7 @@ impl Tape {
                     from_fn(|l| a[l] - b[l])
                 }
                 Code::Neg => get(x.a).map(|a| -a),
-                Code::Powi => {
-                    let a = get(x.a);
-                    live_lanes::<B, FULL>(live, |l| powi_f64(a[l], x.b as i32))
-                }
+                Code::Powi => get(x.a).map(|a| powi_f64(a, x.b as i32)),
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
