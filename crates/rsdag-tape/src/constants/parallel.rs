@@ -1,4 +1,4 @@
-//! Parallel execution ([`crate::parallel`], on [`rspool`]): what an op of
+//! Parallel execution (on [`rspool`]): what an op of
 //! rsdag's code costs. Time only: a stage computes the same bits on any
 //! number of threads.
 

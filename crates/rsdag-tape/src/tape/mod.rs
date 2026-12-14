@@ -340,7 +340,7 @@ pub use specialize::{Guards, ParamSelects, SpecializedTape};
 
 /// Consecutive calls of a tape that read nothing another of them writes:
 /// every instance of every call in it is a piece of work of its own, run
-/// together on the installed pool ([`crate::parallel`]).
+/// together on the installed pool ([`rspool`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage {
     /// The calls are ops `lo..hi`.
@@ -356,7 +356,7 @@ pub struct Stage {
 /// (a min or max), in pieces that read nothing another piece writes and
 /// write no slot another one reads or writes: each piece runs on its own,
 /// in order, and the pieces together on the installed pool
-/// ([`crate::parallel`]), as the stages run their calls. What a program
+/// ([`rspool`]), as the stages run their calls. What a program
 /// assembles from its calls' results (the sums of a circuit's Jacobian
 /// entries, its rows) comes in many small parts no other part reads, and
 /// runs so alongside.
@@ -1663,7 +1663,7 @@ static OUTPUT_GATHER_RATE: rspool::Rate = rspool::Rate::new(crate::constants::OU
 
 /// The program's outputs, the operands `outputs` (slots of `work`, or
 /// tagged inputs), into `out`: in blocks on the installed pool
-/// ([`crate::parallel`]) when there are enough of them (a circuit's
+/// ([`rspool`]) when there are enough of them (a circuit's
 /// Jacobian entries, gathered from all over the slots), one after the other
 /// otherwise. Every backend writes its outputs so.
 #[inline]
@@ -1691,7 +1691,7 @@ pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f
 /// The sums of an [`Op::Sums`] into the slots from `dst` on: entry `j` adds
 /// the operands `terms[counts[j] .. counts[j+1]]` from the left, one after
 /// the other, and is zero where it has none. In blocks of entries on the
-/// installed pool ([`crate::parallel`]) when there are enough of them; an
+/// installed pool ([`rspool`]) when there are enough of them; an
 /// entry is the same sum either way. Every backend computes the entries so.
 ///
 /// # Safety
