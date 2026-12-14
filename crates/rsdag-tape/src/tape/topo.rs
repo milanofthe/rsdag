@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap as HashMap;
 
-use super::compile::{Kind, Program, Ref};
+use super::compile::{Program, Ref};
 use crate::constants::ORDER_RELABEL_GROWTH;
 
 const STAMPS_PER_SEARCH: u32 = 2;
@@ -29,6 +29,7 @@ impl Topo {
     // https://github.com/milanofthe/rsdag/issues/241
     pub(super) fn new(
         p: &Program,
+        is_kernel: &[bool],
         hints: &[(u32, u32)],
         k: u32,
         taken_before_order: &[u32],
@@ -65,7 +66,7 @@ impl Topo {
             readers[fill[j as usize] as usize] = i;
             fill[j as usize] += 1;
         });
-        let kernel = |i: usize| matches!(p.insts[i].kind, Kind::Gemv { .. } | Kind::Gemm { .. });
+        let kernel = |i: usize| is_kernel[i];
         let mut pending = vec![0u32; m];
         for &r in &readers {
             pending[r as usize] += 1;
