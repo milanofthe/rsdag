@@ -611,7 +611,18 @@ impl<K: Field> Graph<K> {
         self.pow_i(a, -1)
     }
 
+    /// `a * b^-1`. Two constants fold to their quotient, in a floating
+    /// field rounded once, as a tape divides.
     pub fn div(&mut self, a: ExprId, b: ExprId) -> ExprId {
+        if !K::is_exact() {
+            if let (Some(x), Some(y)) = (self.const_of(a), self.const_of(b)) {
+                if !y.is_zero() {
+                    if let Some(v) = K::from_f64(x.to_f64() / y.to_f64()) {
+                        return self.konst(v);
+                    }
+                }
+            }
+        }
         let rb = self.recip(b);
         self.mul(a, rb)
     }

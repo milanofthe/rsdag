@@ -67,8 +67,8 @@ impl Rng {
 /// rsdag can lower.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Vocabulary {
-    /// Ring, integer powers, comparisons, selects, reductions and dots:
-    /// every backend must reproduce these bit for bit.
+    /// Ring, integer powers, quotients, comparisons, selects, reductions
+    /// and dots: every backend must reproduce these bit for bit.
     Ring,
     /// The ring plus the elementary functions (`exp`, `ln`, `sqrt`, the
     /// trigonometric and hyperbolic ones, `floor`, `abs`).
@@ -194,7 +194,7 @@ enum Form {
 }
 
 const RING_SMOOTH: usize = 8;
-const RING_ALL: usize = 12;
+const RING_ALL: usize = 13;
 
 const ELEMENTARY: &[UnaryOp] = &[
     UnaryOp::Exp,
@@ -372,7 +372,9 @@ fn ring_op<K: Field>(
         8 => g.cmp(cmp, a, b),
         9 => g.select(a, b, c),
         10 => g.reduce(ReduceOp::Min, vec![a, b]),
-        _ => g.reduce(ReduceOp::Max, vec![a, b, c]),
+        11 => g.reduce(ReduceOp::Max, vec![a, b, c]),
+        _ if g.is_zero(b) => a,
+        _ => g.div(a, b),
     }
 }
 
