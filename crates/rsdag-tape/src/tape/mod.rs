@@ -299,6 +299,48 @@ impl Interp {
     }
 }
 
+trait LiveLanes: Copy {
+    const ALL: bool;
+    fn count(self) -> usize;
+}
+
+#[derive(Clone, Copy)]
+struct AllLanes;
+
+impl LiveLanes for AllLanes {
+    const ALL: bool = true;
+    fn count(self) -> usize {
+        unreachable!("all lanes are live")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FirstLanes(usize);
+
+impl LiveLanes for FirstLanes {
+    const ALL: bool = false;
+    fn count(self) -> usize {
+        self.0
+    }
+}
+
+#[inline(always)]
+fn live_lanes<const B: usize, L: LiveLanes>(
+    live: L,
+    mut lane: impl FnMut(usize) -> f64,
+) -> [f64; B] {
+    match L::ALL {
+        true => std::array::from_fn(lane),
+        false => {
+            let mut v = [0.0; B];
+            for (l, x) in v.iter_mut().enumerate().take(live.count()) {
+                *x = lane(l);
+            }
+            v
+        }
+    }
+}
+
 pub(crate) struct Lane<'a> {
     slots: &'a mut [f64],
     inputs: &'a mut [f64],
@@ -605,22 +647,16 @@ pub trait Program: Send + Sync {
         self.eval_main_into(inputs, work, out);
     }
     /// Instances of `stride` inputs back to back, their outputs back to back
-    /// into `out`, one after the other over one `work`. An instance's inputs
-    /// past `stride` read as `NaN`. [`eval_many`](Self::eval_many) runs the
-    /// instances on the lent pool.
+    /// into `out`, each instance's as [`eval_into`](Program::eval_into)
+    /// computes them, bit for bit (a `NaN` up to its sign and payload). An
+    /// instance's inputs past `stride` read as `NaN`. The instances run one
+    /// after the other over `work`; a [`Tape`] without a call or a kernel,
+    /// whose ops outnumber the inputs it reads and the outputs it writes,
+    /// runs two or more side by side in blocks ([`Tape::batch_lanes`]) over
+    /// buffers of its thread.
+    /// [`eval_many`](Self::eval_many) runs the instances on the lent pool.
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
-        let n_out = self.out_len();
-        if stride == 0 || n_out == 0 {
-            return;
-        }
-        assert_eq!(
-            out.len() / n_out,
-            inputs.len() / stride,
-            "one output vector per input vector"
-        );
-        for (ins, dst) in inputs.chunks_exact(stride).zip(out.chunks_exact_mut(n_out)) {
-            self.eval_into(ins, work, dst);
-        }
+        one_after_another(self, inputs, stride, work, out)
     }
     /// [`eval_many_into`](Self::eval_many_into) of the `inputs.len() /
     /// stride` instances, `out` sized to their outputs: instances share
@@ -645,6 +681,33 @@ pub trait Program: Send + Sync {
                 self.eval_many_into(ins, stride, work, dst)
             });
         });
+    }
+}
+
+fn instance_count(inputs: &[f64], stride: usize, n_out: usize, out: &[f64]) -> usize {
+    if stride == 0 || n_out == 0 {
+        return 0;
+    }
+    let n = inputs.len() / stride;
+    assert_eq!(out.len() / n_out, n, "one output vector per input vector");
+    n
+}
+
+// https://github.com/milanofthe/rsdag/issues/241
+#[inline(never)]
+fn one_after_another<P: Program + ?Sized>(
+    p: &P,
+    inputs: &[f64],
+    stride: usize,
+    work: &mut [f64],
+    out: &mut [f64],
+) {
+    let n_out = p.out_len();
+    if instance_count(inputs, stride, n_out, out) == 0 {
+        return;
+    }
+    for (ins, dst) in inputs.chunks_exact(stride).zip(out.chunks_exact_mut(n_out)) {
+        p.eval_into(ins, work, dst);
     }
 }
 
@@ -689,6 +752,19 @@ impl Program for Tape {
     }
     fn cost(&self) -> rspool::Work<'_> {
         rspool::Work::of(self.n_ops() as f64, &INTERPRETED_OP_RATE)
+    }
+    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+        let n_out = self.out_len();
+        // https://github.com/milanofthe/rsdag/issues/241
+        let values_moved_per_instance = self.interp.inputs_read_len + n_out;
+        let ops_outnumber_values_moved = self.n_ops() > values_moved_per_instance;
+        match instance_count(inputs, stride, n_out, out) {
+            n if n > 1 && self.batch_lanes() > 1 && ops_outnumber_values_moved => {
+                let at = Instances::first(n, stride, 0);
+                self.outputs_batch::<true>(0..self.ops.len(), inputs, None, out, n_out, &at)
+            }
+            _ => one_after_another(self, inputs, stride, work, out),
+        }
     }
 }
 
@@ -956,8 +1032,15 @@ impl Tape {
                             // write slots no other piece reads or writes
                             // (`emit`); the inputs reach `inputs_read_len`.
                             unsafe {
-                                let p = slots.ptr();
-                                self.lanes::<NoTrace, 1>(ops, p, inputs.as_ptr(), s, &mut NoTrace)
+                                let (p, ins) = (slots.ptr(), inputs.as_ptr());
+                                self.lanes::<NoTrace, 1, AllLanes>(
+                                    ops,
+                                    p,
+                                    ins,
+                                    s,
+                                    &mut NoTrace,
+                                    AllLanes,
+                                )
                             };
                         })
                     };
@@ -992,8 +1075,15 @@ impl Tape {
                     .fold(hi, usize::min);
                 // SAFETY: `work` holds the slots, the inputs reach `inputs_read_len`.
                 i = unsafe {
-                    let p = work.as_mut_ptr();
-                    self.lanes::<S, 1>(i..next_region_or_stage, p, inputs.as_ptr(), scratch, sink)
+                    let (p, ins) = (work.as_mut_ptr(), inputs.as_ptr());
+                    self.lanes::<S, 1, AllLanes>(
+                        i..next_region_or_stage,
+                        p,
+                        ins,
+                        scratch,
+                        sink,
+                        AllLanes,
+                    )
                 };
                 continue;
             }
@@ -1093,19 +1183,21 @@ impl Tape {
         }
     }
 
+    // https://github.com/milanofthe/rsdag/issues/241
     // SAFETY: the caller ensures that `slots` holds `n_slots() * B` values and
     // `inputs` `inputs_read_len * B`, that nothing else accesses the slots the
     // ops write while this runs, and that nothing writes those they read.
-    unsafe fn lanes<S: TraceSink, const B: usize>(
+    unsafe fn lanes<S: TraceSink, const B: usize, L: LiveLanes>(
         &self,
         ops: std::ops::Range<usize>,
         slots: *mut f64,
         inputs: *const f64,
         scratch: &mut [f64],
         sink: &mut S,
+        live: L,
     ) -> usize {
         use rsdag_graph::semantics::{
-            binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64,
+            binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64, unary_is_arithmetic,
         };
         use std::array::from_fn;
         // SAFETY: `Interp::new` checked every operand against the slots and
@@ -1147,10 +1239,16 @@ impl Tape {
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
-                Code::Unary(f) => get(x.a).map(|a| unary_f64(f, a)),
+                Code::Unary(f) if L::ALL || unary_is_arithmetic(f) => {
+                    get(x.a).map(|a| unary_f64(f, a))
+                }
+                Code::Unary(f) => {
+                    let a = get(x.a);
+                    live_lanes::<B, L>(live, |l| unary_f64(f, a[l]))
+                }
                 Code::Binary(f) => {
                     let (a, b) = (get(x.a), get(x.b));
-                    from_fn(|l| binary_f64(f, a[l], b[l]))
+                    live_lanes::<B, L>(live, |l| binary_f64(f, a[l], b[l]))
                 }
                 Code::Cmp(f) => {
                     let (a, b) = (get(x.a), get(x.b));
@@ -1170,7 +1268,7 @@ impl Tape {
                 }
                 Code::Reduce(f) => {
                     let ks = list(x.a, x.b);
-                    from_fn(|l| {
+                    live_lanes::<B, L>(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1179,7 +1277,7 @@ impl Tape {
                 }
                 Code::Dot => {
                     let (ks, n) = (list(x.a, 2 * x.b), x.b as usize);
-                    from_fn(|l| {
+                    live_lanes::<B, L>(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1197,7 +1295,7 @@ impl Tape {
     /// [`eval_into`](Program::eval_into) computes them, bit for bit, in blocks
     /// of instances side by side.
     pub fn eval_batch(&self, args: &[f64], out: &mut [f64], n_out: usize, at: &Instances) {
-        self.outputs_batch(0..self.ops.len(), args, None, out, n_out, at);
+        self.outputs_batch::<false>(0..self.ops.len(), args, None, out, n_out, at);
     }
 
     /// The prolog for the instances `at`, their pure arguments in `pure`
@@ -1220,7 +1318,7 @@ impl Tape {
                 lane.set_input(i, v);
             }
         };
-        self.instances(at.len(), 0..self.prolog_ops, fill, |k, lane| {
+        self.instances::<false>(at.len(), 0..self.prolog_ops, fill, |k, lane| {
             let r = at.row(at.at(k));
             for j in 0..sl {
                 states[r * st + j] = lane.slot(j);
@@ -1242,10 +1340,10 @@ impl Tape {
         at: &Instances,
     ) {
         let ops = self.prolog_ops..self.ops.len();
-        self.outputs_batch(ops, args, Some(states), out, n_out, at);
+        self.outputs_batch::<false>(ops, args, Some(states), out, n_out, at);
     }
 
-    fn outputs_batch(
+    fn outputs_batch<const BOUND: bool>(
         &self,
         ops: std::ops::Range<usize>,
         args: &[f64],
@@ -1272,7 +1370,7 @@ impl Tape {
                 false => (0..lane.inputs.len() / lane.b).for_each(|i| lane.set_input(i, arg(i))),
             }
         };
-        self.instances(at.len(), ops, fill, |k, lane| {
+        self.instances::<BOUND>(at.len(), ops, fill, |k, lane| {
             let g = at.at(k);
             for (j, &o) in self.outputs[..n_out].iter().enumerate() {
                 out[g * n_out + j] = lane.get(o);
@@ -1281,7 +1379,10 @@ impl Tape {
     }
 
     /// The instances a batch runs side by side in one pass of its widest
-    /// block: one where the tape has a kernel.
+    /// block: one where the tape has a call or a dense kernel (a `Gemv`,
+    /// `Gemm`, `Solve` or `Sums`), whose instances
+    /// [`eval_many_into`](Program::eval_many_into) then runs one after the
+    /// other.
     pub fn batch_lanes(&self) -> usize {
         match self.interp.has_kernel {
             true => 1,
@@ -1289,7 +1390,8 @@ impl Tape {
         }
     }
 
-    fn instances(
+    // https://github.com/milanofthe/rsdag/issues/241
+    fn instances<const BOUND: bool>(
         &self,
         n: usize,
         ops: std::ops::Range<usize>,
@@ -1301,19 +1403,27 @@ impl Tape {
         while k < n {
             let (r, f, d) = (ops.clone(), &fill, &mut drain);
             k += match n - k {
-                _ if self.interp.has_kernel => self.block::<1>(k, 1, r, f, d),
+                _ if self.interp.has_kernel => self.block::<1, BOUND>(k, 1, r, f, d),
                 left if left > LANES_MID => {
-                    self.block::<LANES_WIDE>(k, left.min(LANES_WIDE), r, f, d)
+                    self.block::<LANES_WIDE, BOUND>(k, left.min(LANES_WIDE), r, f, d)
                 }
-                left if left > LANES_NARROW => self.block::<LANES_MID>(k, left, r, f, d),
-                left if left > LANES_PAIR => self.block::<LANES_NARROW>(k, left, r, f, d),
-                left if left > 1 => self.block::<LANES_PAIR>(k, left, r, f, d),
-                _ => self.block::<1>(k, 1, r, f, d),
+                left if left > LANES_NARROW => self.block::<LANES_MID, BOUND>(k, left, r, f, d),
+                left if left > LANES_PAIR => self.block::<LANES_NARROW, BOUND>(k, left, r, f, d),
+                left if left > 1 => self.block::<LANES_PAIR, BOUND>(k, left, r, f, d),
+                _ => self.block::<1, BOUND>(k, 1, r, f, d),
             };
         }
     }
 
-    fn block<const B: usize>(
+    #[inline(never)]
+    fn spread_last_lane<const B: usize>(live: usize, inputs: &mut [f64]) {
+        for row in inputs.as_chunks_mut::<B>().0 {
+            let last = row[live - 1];
+            *row = std::array::from_fn(|l| if l < live { row[l] } else { last });
+        }
+    }
+
+    fn block<const B: usize, const BOUND: bool>(
         &self,
         k0: usize,
         live: usize,
@@ -1334,7 +1444,8 @@ impl Tape {
         };
         rsdag_graph::scratch::with_len(n_slots + n_inputs, 0.0, |buf| {
             let (slots, inputs) = buf.split_at_mut(n_slots);
-            for l in 0..B {
+            let bounded = BOUND && live < B;
+            for l in 0..if bounded { live } else { B } {
                 let mut lane = Lane {
                     slots,
                     inputs,
@@ -1344,6 +1455,9 @@ impl Tape {
                 let instance_or_last_for_spare_lane = l.min(live - 1);
                 fill(k0 + instance_or_last_for_spare_lane, &mut lane);
             }
+            if bounded {
+                Self::spread_last_lane::<B>(live, inputs);
+            }
             if B == 1 {
                 self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
             } else {
@@ -1352,7 +1466,24 @@ impl Tape {
                 // the inputs up to `inputs_read_len`; the tape has no kernel.
                 unsafe {
                     let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
-                    self.lanes::<NoTrace, B>(ops, p, i, scratch, &mut NoTrace)
+                    match bounded {
+                        false => self.lanes::<NoTrace, B, AllLanes>(
+                            ops,
+                            p,
+                            i,
+                            scratch,
+                            &mut NoTrace,
+                            AllLanes,
+                        ),
+                        true => self.lanes::<NoTrace, B, FirstLanes>(
+                            ops,
+                            p,
+                            i,
+                            scratch,
+                            &mut NoTrace,
+                            FirstLanes(live),
+                        ),
+                    }
                 };
             }
             for l in 0..live {
