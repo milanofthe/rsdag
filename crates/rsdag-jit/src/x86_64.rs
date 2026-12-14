@@ -30,6 +30,8 @@
 
 use crate::constants::CODE_ALIGN_BYTES;
 use crate::isa::*;
+use crate::seq::{Opd, Prim};
+use rsdag_graph::prim::{IOp, Table};
 use rsdag_graph::node::{CmpOp, ReduceOp};
 use rsdag_graph::semantics::exp_ln::*;
 
@@ -763,136 +765,6 @@ impl<const L: usize> X64<L> {
         }
     }
 
-    fn exp_inline(&mut self, d: u8, x: u8, [a, b, c, e, f]: [u8; 5]) {
-        use Arith::*;
-        use Operand::{C, R};
-        let s = XMM1;
-        let t = a;
-        self.madd(t, x, C(EXP_INV_LN2_N), C(MAGIC));
-        let kd = b;
-        self.fc(Sub, kd, t, MAGIC);
-        let r = c;
-        self.madd(r, kd, C(-EXP_LN2_HI_N), R(x));
-        self.madd(r, kd, C(-EXP_LN2_LO_N), R(r));
-        let row = e;
-        self.int_c(Int::And, row, t, EXP_INDEX_MASK);
-        self.shift(true, row, row, EXP_ROW_SHIFT);
-        let ki_into_exponent = b;
-        self.shift(true, ki_into_exponent, t, EXP_SHIFT);
-        let (tail, scale) = (f, d);
-        self.rows(EXP_TABLE.as_ptr().cast(), row, &[tail, scale], row);
-        self.int(Int::Add, scale, scale, ki_into_exponent);
-        let [c2, c3, c4, c5] = EXP_POLY;
-        let r2 = a;
-        self.f(Mul, r2, r, r);
-        let p23 = b;
-        self.madd(p23, r, C(c3), C(c2));
-        let p45 = e;
-        self.madd(p45, r, C(c5), C(c4));
-        let p = f;
-        self.f(Add, p, tail, r);
-        self.madd(p, r2, R(p23), R(p));
-        let r4 = a;
-        self.f(Mul, r4, r2, r2);
-        self.madd(p, r4, R(p45), R(p));
-        self.madd(d, scale, R(p), R(scale));
-        self.fc(Mul, d, d, EXP_UNBIAS);
-        let zero = s;
-        self.zero(zero);
-        self.cmp_c(x, EXP_UNDERFLOW, LT_OQ);
-        self.keep_clobbering_t(d, zero);
-        self.cmp_mask_into_xmm0(x, x, UNORD_Q);
-        self.keep_preserving_x(d, x);
-        let linear_tail = s;
-        self.fc(Sub, linear_tail, x, EXP_LIMIT);
-        self.fc(Add, linear_tail, linear_tail, 1.0);
-        self.fc(Mul, linear_tail, linear_tail, EXP_AT_LIMIT);
-        self.cmp_c(x, EXP_LIMIT, GT_OQ);
-        self.keep_clobbering_t(d, linear_tail);
-    }
-
-    fn ln_inline(&mut self, d: u8, x: u8, [a, b, c, e, f]: [u8; 5]) {
-        use Arith::*;
-        use Operand::{C, R};
-        let s = XMM1;
-        let table = LN_TABLE.as_ptr().cast();
-        let (kd, z) = (b, e);
-        let (invc, c_row, logc_hi, logc_lo) = (a, c, f, d);
-        if L == 1 {
-            let [tmp, k, ix] = [INDEX_GPRS[0], INDEX_GPRS[1], INDEX_GPRS[2]];
-            self.lane_to_gpr(ix, x);
-            self.mov_imm(k, LN_OFF);
-            self.gpr_rr(GPR_MOV, tmp, ix);
-            self.gpr_rr(GPR_SUB, tmp, k);
-            self.gpr_rr(GPR_MOV, k, tmp);
-            self.gpr_shift(GPR_SAR, k, F64_FRAC_BITS);
-            self.zero(kd);
-            self.int_to_float(kd, k);
-            self.gpr_shift(GPR_SHL, k, F64_FRAC_BITS);
-            self.gpr_rr(GPR_SUB, ix, k);
-            self.gpr_to_lane(z, ix);
-            let row = tmp;
-            self.gpr_shift(GPR_SHR, row, LN_SHIFT - LN_ROW_SHIFT);
-            self.gpr_and(row, LN_ROW_MASK);
-            self.rows_from(table, &[invc, c_row, logc_hi, logc_lo], s);
-        } else {
-            let tmp = a;
-            self.int_c(Int::Sub, tmp, x, LN_OFF);
-            self.shift(false, kd, tmp, F64_FRAC_BITS);
-            self.int_c(Int::Xor, kd, kd, LN_K_OFFSET);
-            self.int_c(Int::Add, kd, kd, MAGIC.to_bits());
-            self.fc(Sub, kd, kd, LN_K_MAGIC);
-            let exponent_bits = c;
-            self.int_c(Int::And, exponent_bits, tmp, LN_EXP_MASK);
-            self.int(Int::Sub, z, x, exponent_bits);
-            let row = c;
-            self.shift(false, row, tmp, LN_SHIFT - LN_ROW_SHIFT);
-            self.int_c(Int::And, row, row, LN_INDEX_MASK << LN_ROW_SHIFT);
-            self.rows(table, row, &[invc, c_row, logc_hi, logc_lo], s);
-        }
-        let r = e;
-        self.f(Sub, r, z, c_row);
-        self.f(Mul, r, r, invc);
-        let w = a;
-        self.madd(w, kd, C(LN_LN2_HI), R(logc_hi));
-        let hi = c;
-        self.f(Add, hi, w, r);
-        let lo = a;
-        self.f(Sub, lo, w, hi);
-        self.f(Add, lo, lo, r);
-        let k_ln2_lo_plus_logc_lo = f;
-        self.madd(k_ln2_lo_plus_logc_lo, kd, C(LN_LN2_LO), R(logc_lo));
-        self.f(Add, lo, lo, k_ln2_lo_plus_logc_lo);
-        let p = LN_POLY;
-        let r2 = s;
-        self.f(Mul, r2, r, r);
-        let q01 = b;
-        self.madd(q01, r, C(p[1]), C(p[0]));
-        let q23 = d;
-        self.madd(q23, r, C(p[3]), C(p[2]));
-        let q03 = b;
-        self.madd(q03, r2, R(q23), R(q01));
-        let q45 = d;
-        self.madd(q45, r, C(p[5]), C(p[4]));
-        let q46 = d;
-        self.madd(q46, r2, C(p[6]), R(q45));
-        let r4 = f;
-        self.f(Mul, r4, r2, r2);
-        let poly = b;
-        self.madd(poly, r4, R(q46), R(q03));
-        let t = a;
-        self.madd(t, r2, C(-0.5), R(lo));
-        let r3 = s;
-        self.f(Mul, r3, r2, r);
-        self.madd(t, r3, R(poly), R(t));
-        self.f(Add, d, t, hi);
-        self.cmp_c(x, f64::INFINITY, NLT_UQ);
-        self.keep_preserving_x(d, x);
-        let at_floor = s;
-        self.fconst(at_floor, LN_AT_FLOOR);
-        self.cmp_c(x, LN_FLOOR, LE_OQ);
-        self.keep_clobbering_t(d, at_floor);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1189,19 +1061,6 @@ impl<const L: usize> Isa for X64<L> {
         self.cmp_mask_into_xmm0(x, y, pred);
         self.blend_by_xmm0_mask(t, e, d);
     }
-    fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8) {
-        self.zero(XMM1);
-        self.cmp_mask_into_xmm0(c, XMM1, CMP_NEQ_UQ);
-        self.blend_by_xmm0_mask(t, e, d);
-    }
-    fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]) {
-        if ln {
-            self.ln_inline(d, x, t);
-        } else {
-            self.exp_inline(d, x, t);
-        }
-    }
-
     fn call(&mut self, addr: *const (), args: &[Arg]) {
         let counts_floats_and_ints_together = WIN;
         let stacked = if counts_floats_and_ints_together {
@@ -1257,6 +1116,126 @@ impl<const L: usize> Isa for X64<L> {
         }
         if frame > 0 {
             self.move_rsp(frame);
+        }
+    }
+}
+
+impl<const L: usize> X64<L> {
+    fn operand(v: Opd) -> Operand {
+        match v {
+            Opd::R(r) => Operand::R(r),
+            Opd::K(c) => Operand::C(c),
+            Opd::KI(b) => Operand::C(f64::from_bits(b)),
+        }
+    }
+    /// `XMM0 = a op b` as a mask, every comparison with a NaN false except
+    /// `Ne`.
+    fn mask(&mut self, op: CmpOp, a: Opd, b: Opd) {
+        let (x, y, pred) = match op {
+            CmpOp::Gt => (b, a, CMP_LT_OS),
+            CmpOp::Ge => (b, a, CMP_LE_OS),
+            CmpOp::Lt => (a, b, CMP_LT_OS),
+            CmpOp::Le => (a, b, CMP_LE_OS),
+            CmpOp::Eq => (a, b, CMP_EQ_OQ),
+            CmpOp::Ne => (a, b, CMP_NEQ_UQ),
+        };
+        match (x, y) {
+            (Opd::R(x), Opd::R(y)) => self.cmp_mask_into_xmm0(x, y, pred),
+            (Opd::R(x), Opd::K(c)) => {
+                if self.avx {
+                    self.vex(Self::PP, VEX_MAP_0F, XMM0, x, 0);
+                } else {
+                    self.mov(XMM0, x);
+                    self.b(Self::PFX);
+                    self.b(ESCAPE_0F);
+                }
+                self.b(CMPSD_CMPPD);
+                self.modrm_const_imm(XMM0, c.to_bits(), 1);
+                self.b(pred);
+            }
+            (Opd::K(c), Opd::R(y)) => {
+                self.fconst(XMM0, c);
+                self.cmp_mask_into_xmm0(XMM0, y, pred);
+            }
+            _ => unreachable!("a comparison of a register"),
+        }
+    }
+}
+
+impl<const L: usize> Prim for X64<L> {
+    fn p_f(&mut self, op: Arith, d: u8, a: Opd, b: Opd) {
+        match (a, b) {
+            (Opd::R(a), Opd::R(b)) => self.arith(op, d, a, b),
+            (Opd::R(a), Opd::K(c)) => self.fc(op, d, a, c),
+            (Opd::K(c), Opd::R(b)) => {
+                self.fconst(XMM1, c);
+                self.arith(op, d, XMM1, b);
+            }
+            _ => unreachable!("an operation on a register"),
+        }
+    }
+    fn p_fma(&mut self, d: u8, a: u8, b: Opd, c: Opd) {
+        self.madd(d, a, Self::operand(b), Self::operand(c));
+    }
+    fn p_i(&mut self, op: IOp, d: u8, a: u8, b: Opd) {
+        let op = match op {
+            IOp::Add => Int::Add,
+            IOp::Sub => Int::Sub,
+            IOp::And => Int::And,
+            IOp::Xor => Int::Xor,
+        };
+        match b {
+            Opd::R(b) => self.int(op, d, a, b),
+            Opd::KI(c) => self.int_c(op, d, a, c),
+            Opd::K(c) => self.int_c(op, d, a, c.to_bits()),
+        }
+    }
+    fn p_shl(&mut self, d: u8, a: u8, n: u32) {
+        self.shift(true, d, a, n);
+    }
+    fn p_field(&mut self, d: u8, a: u8, lsb: u32, width: u32) {
+        let src = if lsb > 0 {
+            self.shift(false, d, a, lsb);
+            d
+        } else {
+            a
+        };
+        if lsb + width < u64::BITS {
+            self.int_c(Int::And, d, src, u64::MAX >> (u64::BITS - width));
+        }
+    }
+    fn p_rows(&mut self, t: Table, row: u8, d: &[u8]) {
+        let row_shift = (t.cols() * F64_BYTES).trailing_zeros();
+        self.shift(true, XMM1, row, row_shift);
+        self.rows(t.addr(), XMM1, d, XMM1);
+    }
+    fn p_sel(&mut self, op: CmpOp, d: u8, a: Opd, b: Opd, t: Opd, e: Opd) {
+        self.mask(op, a, b);
+        let t = match t {
+            Opd::R(t) => t,
+            Opd::K(c) => {
+                self.fconst(XMM1, c);
+                XMM1
+            }
+            Opd::KI(_) => unreachable!("a float"),
+        };
+        let e = match e {
+            Opd::R(e) => e,
+            Opd::K(c) => {
+                debug_assert_ne!(d, t);
+                self.fconst(d, c);
+                d
+            }
+            Opd::KI(_) => unreachable!("a float"),
+        };
+        if e == d && !self.avx {
+            if t == XMM1 {
+                self.keep_clobbering_t(d, XMM1);
+            } else {
+                self.keep_preserving_x(d, t);
+            }
+        } else {
+            self.blend_by_xmm0_mask(t, e, d);
         }
     }
 }

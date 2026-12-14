@@ -14,6 +14,7 @@ pub mod func;
 pub mod graph;
 pub mod module;
 pub mod node;
+pub mod prim;
 pub mod nonlinearity;
 pub mod role;
 pub mod scope;

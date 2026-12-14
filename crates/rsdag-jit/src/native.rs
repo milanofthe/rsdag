@@ -1275,18 +1275,12 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 );
             }
             Op::Cmp(cop, a, b) => {
-                let (x, y) = (self.get(a), self.get(b));
-                let one = self.fconst(1.0);
-                let zero = self.fconst(0.0);
-                let r = self.fresh_for(dst);
-                self.isa.cmp_select(cop, x, y, one, zero, r);
-                self.put(dst, r);
+                let args = [self.get(a), self.get(b)];
+                self.replay(dst, rsdag_graph::prim::cmp_seq(cop), &args);
             }
             Op::Select(c, a, b) => {
-                let (cv, tv, ev) = (self.get(c), self.get(a), self.get(b));
-                let r = self.fresh_for(dst);
-                self.isa.select_nz(cv, tv, ev, r);
-                self.put(dst, r);
+                let args = [self.get(c), self.get(a), self.get(b)];
+                self.replay(dst, rsdag_graph::prim::select_seq(), &args);
             }
             Op::Reduce(rop, start, len) => {
                 let inline = minmax_inline::<I>(&op);
@@ -1606,6 +1600,15 @@ impl<'a, I: Isa> Emitter<'a, I> {
         );
     }
 
+    fn replay(&mut self, dst: u32, seq: &rsdag_graph::prim::Seq, args: &[u8]) {
+        let r = self.fresh_for(dst);
+        let t: Vec<u8> = (0..crate::seq::temps::<I>(seq))
+            .map(|_| self.fresh())
+            .collect();
+        crate::seq::emit(&mut self.isa, seq, args, r, &t);
+        self.put(dst, r);
+    }
+
     fn neg(&mut self, dst: u32, a: u32) {
         let x = self.get(a);
         let r = self.fresh_for(dst);
@@ -1661,21 +1664,14 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 self.isa.abs(r, x);
                 Some(r)
             }
-            UnaryOp::Exp | UnaryOp::Ln => {
-                let r = self.fresh_for(dst);
-                let t = std::array::from_fn(|_| self.fresh());
-                self.isa.exp_ln(uop == UnaryOp::Ln, r, x, t);
-                Some(r)
-            }
-            UnaryOp::Sign => {
-                let r = self.fresh_for(dst);
-                let zero = self.fconst(0.0);
-                let one = self.fconst(1.0);
-                let minus = self.fconst(-1.0);
-                let t = self.fresh();
-                self.isa.cmp_select(CmpOp::Lt, x, zero, minus, x, t);
-                self.isa.cmp_select(CmpOp::Gt, x, zero, one, t, r);
-                Some(r)
+            UnaryOp::Exp | UnaryOp::Ln | UnaryOp::Sign => {
+                let seq = match uop {
+                    UnaryOp::Exp => rsdag_graph::prim::exp_seq(),
+                    UnaryOp::Ln => rsdag_graph::prim::ln_seq(),
+                    _ => rsdag_graph::prim::sign_seq(),
+                };
+                self.replay(dst, seq, &[x]);
+                return;
             }
             _ => None,
         };

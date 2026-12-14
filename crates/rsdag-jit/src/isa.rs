@@ -41,13 +41,7 @@ pub(crate) enum Arg {
     I(IArg),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Arith {
-    Add,
-    Sub,
-    Mul,
-    Div,
-}
+pub(crate) use rsdag_graph::prim::FOp as Arith;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Round {
@@ -56,7 +50,7 @@ pub(crate) enum Round {
     Trunc,
 }
 
-pub(crate) trait Isa {
+pub(crate) trait Isa: crate::seq::Prim {
     /// Values per register: `1` for scalar code, more for code that runs
     /// that many instances side by side, one per lane (a slot is then
     /// `LANES` consecutive values in the work array, an input likewise).
@@ -115,14 +109,6 @@ pub(crate) trait Isa {
 
     /// `d = (a op b) ? t : e`, every comparison with a NaN false except `Ne`.
     fn cmp_select(&mut self, op: CmpOp, a: u8, b: u8, t: u8, e: u8, d: u8);
-    /// `d = (c != 0) ? t : e` (a NaN condition selects `t`).
-    fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8);
-
-    /// `d = exp(x)`, or `ln(x)` with `ln`, as the reference's guarded
-    /// functions compute them, bit for bit, in the code itself: no call, so
-    /// the cache keeps its values. `t` are five scratch registers, none of
-    /// them `d` or `x`.
-    fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]);
 
     /// Call `addr` with `args` in signature order; an f64 result is in
     /// `RESULT`.

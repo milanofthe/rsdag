@@ -256,131 +256,83 @@ pub const LN_SHIFT: u32 = F64_FRAC_BITS - LN_TABLE_BITS;
 /// The sign and exponent bits of an `f64`.
 pub const LN_EXP_MASK: u64 = u64::MAX << F64_FRAC_BITS;
 
-/// `exp(x)` for `x <= EXP_LIMIT` (and NaN), multiply-adds by `M`: `x = k
-/// ln 2 / N + r`, `exp(x) = 2^(k / N) exp(r)`. Zero below the subnormals.
+/// `exp(x)` for `x <= EXP_LIMIT` (and NaN), multiply-adds by `M`
+/// ([`crate::prim::exp_core`]).
 #[inline(always)]
 pub fn exp_with<M: MulAdd>(x: f64) -> f64 {
-    let t = M::mul_add(x, EXP_INV_LN2_N, MAGIC);
-    let kd = t - MAGIC;
-    let ki = t.to_bits();
-    let r = M::mul_add(kd, -EXP_LN2_HI_N, x);
-    let r = M::mul_add(kd, -EXP_LN2_LO_N, r);
-    let j = (ki & EXP_INDEX_MASK) as usize;
-    let tail = f64::from_bits(EXP_TABLE[2 * j]);
-    let scale = f64::from_bits(EXP_TABLE[2 * j + 1].wrapping_add(ki << EXP_SHIFT));
-    let [c2, c3, c4, c5] = EXP_POLY;
-    let r2 = r * r;
-    let p23 = M::mul_add(r, c3, c2);
-    let p45 = M::mul_add(r, c5, c4);
-    let p = M::mul_add(r2, p23, tail + r);
-    let p = M::mul_add(r2 * r2, p45, p);
-    let v = M::mul_add(scale, p, scale) * EXP_UNBIAS;
-    let v = if x < EXP_UNDERFLOW { 0.0 } else { v };
-    if x.is_nan() {
-        x
-    } else {
-        v
-    }
+    crate::prim::exp_core(&crate::prim::Eval::<M>::new(), x)
 }
 
-/// `ln(x)` for normal `x > 0` (and `+inf`, NaN), multiply-adds by `M`: `x
-/// = 2^k z`, `log x = k ln 2 + logc + log1p(r)` with `r = (z - c) invc`.
+/// `ln(x)` for normal `x > 0` (and `+inf`, NaN), multiply-adds by `M`
+/// ([`crate::prim::ln_core`]).
 #[inline(always)]
 pub fn ln_with<M: MulAdd>(x: f64) -> f64 {
-    let ix = x.to_bits();
-    let tmp = ix.wrapping_sub(LN_OFF);
-    let i = ((tmp >> LN_SHIFT) & LN_INDEX_MASK) as usize;
-    let kd = ((tmp as i64) >> F64_FRAC_BITS) as f64;
-    let z = f64::from_bits(ix.wrapping_sub(tmp & LN_EXP_MASK));
-    let [invc, c, logc_hi, logc_lo] = LN_TABLE[i];
-    let r = (z - c) * invc;
-    let w = M::mul_add(kd, LN_LN2_HI, logc_hi);
-    let hi = w + r;
-    let lo = (w - hi) + r;
-    let lo = lo + M::mul_add(kd, LN_LN2_LO, logc_lo);
-    let a = LN_POLY;
-    let r2 = r * r;
-    let q01 = M::mul_add(r, a[1], a[0]);
-    let q23 = M::mul_add(r, a[3], a[2]);
-    let q45 = M::mul_add(r, a[5], a[4]);
-    let q03 = M::mul_add(r2, q23, q01);
-    let q46 = M::mul_add(r2, a[6], q45);
-    let p = M::mul_add(r2 * r2, q46, q03);
-    let t = M::mul_add(r2, -0.5, lo);
-    let t = M::mul_add(r2 * r, p, t);
-    let v = t + hi;
-    if x.is_nan() || x == f64::INFINITY {
-        x
-    } else {
-        v
-    }
+    crate::prim::ln_core(&crate::prim::Eval::<M>::new(), x)
 }
 
 #[cfg(target_arch = "x86_64")]
 mod fma {
     use super::{exp_with, ln_with, Fused};
+    use crate::prim::{exp, ln, Eval};
 
     #[target_feature(enable = "fma")]
-    pub(super) unsafe fn exp(x: f64) -> f64 {
+    pub(super) unsafe fn exp_core(x: f64) -> f64 {
         exp_with::<Fused>(x)
     }
     #[target_feature(enable = "fma")]
-    pub(super) unsafe fn ln(x: f64) -> f64 {
+    pub(super) unsafe fn ln_core(x: f64) -> f64 {
         ln_with::<Fused>(x)
     }
-}
-
-/// [`exp_with`] in this machine's rounding ([`fused`]).
-#[inline]
-pub fn exp_core(x: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if fused() {
-        // SAFETY: `fused` holds only where the CPU has FMA.
-        return unsafe { fma::exp(x) };
+    #[target_feature(enable = "fma")]
+    pub(super) unsafe fn exp_guarded(x: f64) -> f64 {
+        exp(&Eval::<Fused>::new(), x)
     }
-    #[cfg(target_arch = "aarch64")]
-    if fused() {
-        return exp_with::<Fused>(x);
-    }
-    exp_with::<Split>(x)
-}
-
-/// [`ln_with`] in this machine's rounding ([`fused`]).
-#[inline]
-pub fn ln_core(x: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if fused() {
-        // SAFETY: `fused` holds only where the CPU has FMA.
-        return unsafe { fma::ln(x) };
-    }
-    #[cfg(target_arch = "aarch64")]
-    if fused() {
-        return ln_with::<Fused>(x);
-    }
-    ln_with::<Split>(x)
-}
-
-/// The guarded exponential of [`unary_f64`]: linear above [`EXP_LIMIT`].
-#[inline(always)]
-pub fn exp_guarded(x: f64) -> f64 {
-    let tail = EXP_AT_LIMIT * (1.0 + (x - EXP_LIMIT));
-    if x > EXP_LIMIT {
-        tail
-    } else {
-        exp_core(x)
+    #[target_feature(enable = "fma")]
+    pub(super) unsafe fn ln_guarded(x: f64) -> f64 {
+        ln(&Eval::<Fused>::new(), x)
     }
 }
 
-/// The guarded logarithm of [`unary_f64`]: `ln(LN_FLOOR)` at or below
-/// [`LN_FLOOR`], a NaN argument staying NaN.
-#[inline(always)]
-pub fn ln_guarded(x: f64) -> f64 {
-    if x <= LN_FLOOR {
-        LN_AT_FLOOR
-    } else {
-        ln_core(x)
-    }
+macro_rules! in_machine_rounding {
+    ($(#[$doc:meta])* $name:ident, $generic:expr) => {
+        $(#[$doc])*
+        #[inline]
+        pub fn $name(x: f64) -> f64 {
+            #[cfg(target_arch = "x86_64")]
+            if fused() {
+                // SAFETY: `fused` holds only where the CPU has FMA.
+                return unsafe { fma::$name(x) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if fused() {
+                return $generic(&crate::prim::Eval::<Fused>::new(), x);
+            }
+            $generic(&crate::prim::Eval::<Split>::new(), x)
+        }
+    };
 }
+
+in_machine_rounding!(
+    /// [`exp_with`] in this machine's rounding ([`fused`]).
+    exp_core,
+    crate::prim::exp_core
+);
+in_machine_rounding!(
+    /// [`ln_with`] in this machine's rounding ([`fused`]).
+    ln_core,
+    crate::prim::ln_core
+);
+in_machine_rounding!(
+    /// The guarded exponential of [`unary_f64`]: linear above [`EXP_LIMIT`].
+    exp_guarded,
+    crate::prim::exp
+);
+in_machine_rounding!(
+    /// The guarded logarithm of [`unary_f64`]: `ln(LN_FLOOR)` at or below
+    /// [`LN_FLOOR`], a NaN argument staying NaN.
+    ln_guarded,
+    crate::prim::ln
+);
 
 /// `x^n` for an integer `n`, the reference every evaluator takes: square
 /// and multiply over `|n|` from the low bit, then one division for a

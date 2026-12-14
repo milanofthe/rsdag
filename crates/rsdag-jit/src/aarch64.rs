@@ -17,8 +17,9 @@
 
 use crate::constants::{PREFETCH_AHEAD_BYTES, PREFETCH_EVERY_BYTES};
 use crate::isa::*;
+use crate::seq::{Opd, Prim};
+use rsdag_graph::prim::{IOp, Table};
 use rsdag_graph::node::{CmpOp, ReduceOp};
-use rsdag_graph::semantics::exp_ln::*;
 
 const WORK: u32 = 19;
 const INPUTS: u32 = 20;
@@ -112,6 +113,10 @@ pub(crate) struct A64 {
     code: Vec<u32>,
     window_base_in_caller_saved_x9: Option<usize>,
     hot: Vec<*const ()>,
+    k_held: [Option<u64>; K_REGS],
+    k_next: usize,
+    pool: Vec<u64>,
+    fixups: Vec<(usize, usize)>,
 }
 
 impl A64 {
@@ -222,198 +227,157 @@ impl A64 {
         );
     }
 
-    fn exp_inline(&mut self, d: u32, x: u32, [a, b, c, e, f]: [u32; 5]) {
-        use Arith::*;
-        let k = |i: usize| i * F64_BYTES;
-        self.mov_imm(CONSTS, EXP_K.as_ptr() as u64);
-        let (inv_ln2_n, magic) = (D0, D1);
-        self.ldp(inv_ln2_n, magic, CONSTS, k(EXP_K_INV));
-        let t = a;
-        self.fmadd(t, x, inv_ln2_n, magic);
-        let kd = b;
-        self.fop(Sub, kd, t, magic);
-        let (minus_ln2_hi_n, minus_ln2_lo_n) = (D0, D1);
-        self.ldp(minus_ln2_hi_n, minus_ln2_lo_n, CONSTS, k(EXP_K_HI));
-        let r = c;
-        self.fmadd(r, kd, minus_ln2_hi_n, x);
-        self.fmadd(r, kd, minus_ln2_lo_n, r);
-        let ki = G0;
-        self.bits_of(ki, t);
-        let row = G1;
-        self.ubfx(row, ki, 0, EXP_TABLE_BITS);
-        self.mov_imm(G2, EXP_TABLE.as_ptr() as u64);
-        self.add_lsl(row, G2, row, EXP_ROW_SHIFT);
-        let (tail, scale) = (e, f);
-        self.ldp(tail, scale, row, 0);
-        self.lsl(ki, ki, EXP_SHIFT);
-        self.bits_of(G2, scale);
-        self.add_lsl(G2, G2, ki, 0);
-        self.float_of(scale, G2);
-        let (c2, c3, c4, c5) = (D0, D1, D2, D3);
-        self.ldp(c2, c3, CONSTS, k(EXP_K_POLY));
-        self.ldp(c4, c5, CONSTS, k(EXP_K_POLY + 2));
-        let r2 = a;
-        self.fop(Mul, r2, r, r);
-        let p23 = b;
-        self.fmadd(p23, r, c3, c2);
-        let p45 = D2;
-        self.fmadd(p45, r, c5, c4);
-        let p = e;
-        self.fop(Add, p, tail, r);
-        self.fmadd(p, r2, p23, p);
-        let r4 = a;
-        self.fop(Mul, r4, r2, r2);
-        self.fmadd(p, r4, p45, p);
-        self.fmadd(d, scale, p, scale);
-        let unbias = D0;
-        self.ldr(unbias, CONSTS, k(EXP_K_UNBIAS));
-        self.fop(Mul, d, d, unbias);
-        let (underflow, limit, at_limit, one) = (D0, D1, D2, D3);
-        self.ldp(underflow, limit, CONSTS, k(EXP_K_GUARDS));
-        self.ldp(at_limit, one, CONSTS, k(EXP_K_GUARDS + 2));
-        let zero = D4;
-        self.float_of(zero, XZR);
-        self.fcmp(x, underflow);
-        self.fcsel(d, zero, d, COND_MI_LT);
-        self.fcmp(x, x);
-        self.fcsel(d, x, d, COND_VS_UNORDERED);
-        let linear_tail = D4;
-        self.fop(Sub, linear_tail, x, limit);
-        self.fop(Add, linear_tail, linear_tail, one);
-        self.fop(Mul, linear_tail, linear_tail, at_limit);
-        self.fcmp(x, limit);
-        self.fcsel(d, linear_tail, d, COND_GT);
-    }
-
-    fn ln_inline(&mut self, d: u32, x: u32, [a, b, c, e, f]: [u32; 5]) {
-        use Arith::*;
-        let k = |i: usize| i * F64_BYTES;
-        let ix = G0;
-        self.bits_of(ix, x);
-        let tmp = G1;
-        self.mov_imm(tmp, LN_OFF);
-        self.sub_x(tmp, ix, tmp);
-        let k_int = G2;
-        self.bfm(true, k_int, tmp, F64_FRAC_BITS, u64::BITS - 1);
-        let kd = b;
-        self.w(SCVTF_D_FROM_X | (k_int << 5) | kd);
-        self.lsl(G2, k_int, F64_FRAC_BITS);
-        self.sub_x(G2, ix, G2);
-        let z = e;
-        self.float_of(z, G2);
-        let row = G2;
-        self.ubfx(row, tmp, LN_SHIFT, LN_TABLE_BITS);
-        self.mov_imm(G3, LN_TABLE.as_ptr() as u64);
-        self.add_lsl(row, G3, row, LN_ROW_SHIFT);
-        let (invc, c_row, logc_hi, logc_lo) = (a, c, f, d);
-        self.ldp(invc, c_row, row, 0);
-        self.ldp(logc_hi, logc_lo, row, 2 * F64_BYTES);
-        let r = e;
-        self.fop(Sub, r, z, c_row);
-        self.fop(Mul, r, r, invc);
-        self.mov_imm(CONSTS, LN_K.as_ptr() as u64);
-        let (ln2_hi, ln2_lo) = (D0, D1);
-        self.ldp(ln2_hi, ln2_lo, CONSTS, k(LN_K_LN2));
-        let w = a;
-        self.fmadd(w, kd, ln2_hi, logc_hi);
-        let hi = c;
-        self.fop(Add, hi, w, r);
-        let lo = a;
-        self.fop(Sub, lo, w, hi);
-        self.fop(Add, lo, lo, r);
-        let k_ln2_lo_plus_logc_lo = f;
-        self.fmadd(k_ln2_lo_plus_logc_lo, kd, ln2_lo, logc_lo);
-        self.fop(Add, lo, lo, k_ln2_lo_plus_logc_lo);
-        let poly_and_minus_half = [D0, D2, D4, D6];
-        for (i, r) in poly_and_minus_half.into_iter().enumerate() {
-            self.ldp(r, r + 1, CONSTS, k(LN_K_POLY + 2 * i));
+    /// A float constant in one of the scratch registers `d0` to `d7`: kept
+    /// from an earlier load where it still is, else `fmov` of its 8-bit
+    /// immediate or of zero, else a load from the chunk's literal pool.
+    fn konst(&mut self, v: f64, busy: &mut u8) -> u32 {
+        let bits = v.to_bits();
+        if let Some(r) = (0..K_REGS).find(|&r| self.k_held[r] == Some(bits)) {
+            *busy |= 1 << r;
+            return r as u32;
         }
-        let [a0, a1, a2, a3, a4, a5, a6, minus_half] = [D0, D1, D2, D3, D4, D5, D6, D7];
-        let r2 = f;
-        self.fop(Mul, r2, r, r);
-        let q01 = b;
-        self.fmadd(q01, r, a1, a0);
-        let q23 = d;
-        self.fmadd(q23, r, a3, a2);
-        let q03 = b;
-        self.fmadd(q03, r2, q23, q01);
-        let q45 = d;
-        self.fmadd(q45, r, a5, a4);
-        let q46 = d;
-        self.fmadd(q46, r2, a6, q45);
-        let r4 = D0;
-        self.fop(Mul, r4, r2, r2);
-        let poly = b;
-        self.fmadd(poly, r4, q46, q03);
-        let t = a;
-        self.fmadd(t, r2, minus_half, lo);
-        let r3 = f;
-        self.fop(Mul, r3, r2, r);
-        self.fmadd(t, r3, poly, t);
-        self.fop(Add, d, t, hi);
-        let (floor, at_floor, infinity) = (D0, D1, D2);
-        self.ldp(floor, at_floor, CONSTS, k(LN_K_GUARDS));
-        self.ldr(infinity, CONSTS, k(LN_K_GUARDS + 2));
-        self.fcmp(x, infinity);
-        self.fcsel(d, x, d, COND_PL_NOT_LT);
-
-        self.fcmp(x, floor);
-        self.fcsel(d, at_floor, d, COND_LS_LE);
+        let r = (0..K_REGS)
+            .map(|k| (self.k_next + k) % K_REGS)
+            .find(|&r| *busy & (1 << r) == 0)
+            .expect("a free constant register");
+        self.k_next = (r + 1) % K_REGS;
+        *busy |= 1 << r;
+        self.k_held[r] = Some(bits);
+        let rd = r as u32;
+        if bits == 0 {
+            self.float_of(rd, XZR);
+        } else if let Some(imm8) = fmov_imm8(v) {
+            self.w(FMOV_D_IMM | (imm8 << 13) | rd);
+        } else {
+            let k = match self.pool.iter().position(|&c| c == bits) {
+                Some(k) => k,
+                None => {
+                    self.pool.push(bits);
+                    self.pool.len() - 1
+                }
+            };
+            self.fixups.push((self.code.len(), k));
+            self.w(LDR_D_LITERAL | rd);
+        }
+        rd
+    }
+    fn fopd(&mut self, v: Opd, busy: &mut u8) -> u32 {
+        match v {
+            Opd::R(r) => r as u32,
+            Opd::K(c) => self.konst(c, busy),
+            Opd::KI(b) => self.konst(f64::from_bits(b), busy),
+        }
     }
 }
 
-const CONSTS: u32 = 11;
+const K_REGS: usize = 8;
+const FMOV_D_IMM: u32 = 0x1E60_1000;
+const LDR_D_LITERAL: u32 = 0x5C00_0000;
+const NOP: u32 = 0xD503_201F;
+const AND_X_REG: u32 = 0x8A00_0000;
+const EOR_X_REG: u32 = 0xCA00_0000;
+
+/// The 8-bit immediate of `fmov` that stands for `v`, if there is one.
+fn fmov_imm8(v: f64) -> Option<u32> {
+    (0..256u32).find(|&imm8| {
+        let sign = imm8 >> 7;
+        let exp = (imm8 >> 4) & 7;
+        let frac = imm8 & 15;
+        let e = if exp & 4 == 0 { exp as i32 + 1 } else { exp as i32 - 7 };
+        let x = (16 + frac) as f64 / 16.0 * 2f64.powi(e);
+        let x = if sign == 1 { -x } else { x };
+        x.to_bits() == v.to_bits()
+    })
+}
+
+impl Prim for A64 {
+    const INT_REGS: &'static [u8] = &[G0 as u8, G1 as u8, G2 as u8, G3 as u8];
+    const SAR_F64: bool = true;
+    fn p_f(&mut self, op: Arith, d: u8, a: Opd, b: Opd) {
+        let mut busy = 0;
+        let (a, b) = (self.fopd(a, &mut busy), self.fopd(b, &mut busy));
+        self.arith(op, d, a as u8, b as u8);
+    }
+    fn p_fma(&mut self, d: u8, a: u8, b: Opd, c: Opd) {
+        let mut busy = 0;
+        let (b, c) = (self.fopd(b, &mut busy), self.fopd(c, &mut busy));
+        self.fmadd(d as u32, a as u32, b, c);
+    }
+    fn p_i(&mut self, op: IOp, d: u8, a: u8, b: Opd) {
+        let b = match b {
+            Opd::R(b) => b as u32,
+            Opd::KI(c) => {
+                self.mov_imm(SCRATCH_X10, c);
+                SCRATCH_X10
+            }
+            Opd::K(c) => {
+                self.mov_imm(SCRATCH_X10, c.to_bits());
+                SCRATCH_X10
+            }
+        };
+        let (d, a) = (d as u32, a as u32);
+        match op {
+            IOp::Add => self.add_lsl(d, a, b, 0),
+            IOp::Sub => self.sub_x(d, a, b),
+            IOp::And => self.w(AND_X_REG | (b << 16) | (a << 5) | d),
+            IOp::Xor => self.w(EOR_X_REG | (b << 16) | (a << 5) | d),
+        }
+    }
+    fn p_shl(&mut self, d: u8, a: u8, n: u32) {
+        self.lsl(d as u32, a as u32, n);
+    }
+    fn p_field(&mut self, d: u8, a: u8, lsb: u32, width: u32) {
+        self.ubfx(d as u32, a as u32, lsb, width);
+    }
+    fn p_sar_f64(&mut self, d: u8, a: u8, n: u32) {
+        self.bfm(true, SCRATCH_X10, a as u32, n, u64::BITS - 1);
+        self.w(SCVTF_D_FROM_X | (SCRATCH_X10 << 5) | d as u32);
+    }
+    fn p_bits(&mut self, d: u8, a: u8) {
+        self.bits_of(d as u32, a as u32);
+    }
+    fn p_float(&mut self, d: u8, a: u8) {
+        self.float_of(d as u32, a as u32);
+    }
+    fn p_rows(&mut self, t: Table, row: u8, d: &[u8]) {
+        let row_shift = (t.cols() * F64_BYTES).trailing_zeros();
+        self.mov_imm(SCRATCH_X10, t.addr() as u64);
+        self.add_lsl(SCRATCH_X10, SCRATCH_X10, row as u32, row_shift);
+        for (p, pair) in d.chunks(2).enumerate() {
+            self.ldp(pair[0] as u32, pair[1] as u32, SCRATCH_X10, 2 * p * F64_BYTES);
+        }
+    }
+    fn p_sel(&mut self, op: CmpOp, d: u8, a: Opd, b: Opd, t: Opd, e: Opd) {
+        let mut busy = 0;
+        let a = self.fopd(a, &mut busy);
+        match b {
+            Opd::K(c) if c.to_bits() == 0 => self.w(FCMP_D_ZERO | (a << 5)),
+            _ => {
+                let b = self.fopd(b, &mut busy);
+                self.fcmp(a, b);
+            }
+        }
+        let (t, e) = (self.fopd(t, &mut busy), self.fopd(e, &mut busy));
+        self.fcsel(d as u32, t, e, cond_of(op));
+    }
+}
+
+fn cond_of(op: CmpOp) -> u32 {
+    match op {
+        CmpOp::Gt => COND_GT,
+        CmpOp::Ge => COND_GE,
+        CmpOp::Lt => COND_MI_LT,
+        CmpOp::Le => COND_LS_LE,
+        CmpOp::Eq => COND_EQ,
+        CmpOp::Ne => COND_NE_TRUE_ON_NAN,
+    }
+}
+
 const G0: u32 = 12;
 const G1: u32 = 13;
 const G2: u32 = 14;
 const G3: u32 = 15;
 const F64_BYTES: usize = std::mem::size_of::<f64>();
-const EXP_ROW_VALUES: usize = 2;
-const LN_ROW_VALUES: usize = 4;
-const EXP_ROW_SHIFT: u32 = (EXP_ROW_VALUES * F64_BYTES).trailing_zeros();
-const LN_ROW_SHIFT: u32 = (LN_ROW_VALUES * F64_BYTES).trailing_zeros();
-
-static EXP_K: [f64; 14] = [
-    EXP_INV_LN2_N,
-    MAGIC,
-    -EXP_LN2_HI_N,
-    -EXP_LN2_LO_N,
-    EXP_POLY[0],
-    EXP_POLY[1],
-    EXP_POLY[2],
-    EXP_POLY[3],
-    EXP_UNBIAS,
-    0.0,
-    EXP_UNDERFLOW,
-    EXP_LIMIT,
-    EXP_AT_LIMIT,
-    1.0,
-];
-const EXP_K_INV: usize = 0;
-const EXP_K_HI: usize = 2;
-const EXP_K_POLY: usize = 4;
-const EXP_K_UNBIAS: usize = 8;
-const EXP_K_GUARDS: usize = 10;
-
-static LN_K: [f64; 14] = [
-    LN_LN2_HI,
-    LN_LN2_LO,
-    LN_POLY[0],
-    LN_POLY[1],
-    LN_POLY[2],
-    LN_POLY[3],
-    LN_POLY[4],
-    LN_POLY[5],
-    LN_POLY[6],
-    -0.5,
-    LN_FLOOR,
-    LN_AT_FLOOR,
-    f64::INFINITY,
-    0.0,
-];
-const LN_K_LN2: usize = 0;
-const LN_K_POLY: usize = 2;
-const LN_K_GUARDS: usize = 10;
 
 impl Isa for A64 {
     const LANES: usize = 1;
@@ -429,9 +393,27 @@ impl Isa for A64 {
             code: Vec::with_capacity(4096),
             window_base_in_caller_saved_x9: None,
             hot: hot.iter().copied().take(HOT_REGS).collect(),
+            k_held: [None; K_REGS],
+            k_next: 0,
+            pool: Vec::new(),
+            fixups: Vec::new(),
         }
     }
-    fn finish(self) -> Result<Vec<u8>, crate::JitError> {
+    fn finish(mut self) -> Result<Vec<u8>, crate::JitError> {
+        if !self.pool.is_empty() {
+            if self.code.len() % 2 == 1 {
+                self.code.push(NOP);
+            }
+            let base = self.code.len();
+            for c in &self.pool {
+                self.code.extend([*c as u32, (*c >> 32) as u32]);
+            }
+            for &(at, k) in &self.fixups {
+                let words = (base + 2 * k - at) as u32;
+                debug_assert!(words < 1 << 18, "a literal within 1 MB");
+                self.code[at] |= words << 5;
+            }
+        }
         Ok(self.code.iter().flat_map(|w| w.to_le_bytes()).collect())
     }
 
@@ -554,19 +536,6 @@ impl Isa for A64 {
         };
         self.fcsel(d as u32, t as u32, e as u32, cond);
     }
-    fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8) {
-        self.w(FCMP_D_ZERO | ((c as u32) << 5));
-        self.fcsel(d as u32, t as u32, e as u32, COND_NE_TRUE_ON_NAN);
-    }
-    fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]) {
-        let t = t.map(u32::from);
-        if ln {
-            self.ln_inline(d as u32, x as u32, t);
-        } else {
-            self.exp_inline(d as u32, x as u32, t);
-        }
-    }
-
     fn call(&mut self, addr: *const (), args: &[Arg]) {
         let (mut next_float_reg, mut next_int_reg) = (0u8, 0u32);
         for arg in args {
@@ -607,5 +576,6 @@ impl Isa for A64 {
             }
         }
         self.window_base_in_caller_saved_x9 = None;
+        self.k_held = [None; K_REGS];
     }
 }

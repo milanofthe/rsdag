@@ -107,6 +107,7 @@ mod host;
 mod isa;
 mod native;
 mod ops;
+mod seq;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
