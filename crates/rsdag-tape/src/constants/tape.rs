@@ -104,13 +104,20 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 /// takes 0.15 in one block of sixteen, a BSIM4 body of four instances takes
 /// 0.17 in a block of four, and of two instances 0.31 in a block of two. A
 /// block of sixty-four is slower than a block of sixteen. `eval_many` of a
-/// tape without a call or a kernel runs its instances in the same blocks.
-/// Measured on an EPYC-Milan virtual machine on one thread with 1024
-/// instances of the `rsdag_synth` programs of 123 to 61208 ops and of a
-/// device body of 115 ops, the blocks take 0.25 to 0.81 of the time per
-/// instance of one instance at a time. Fixed blocks of thirty-two take 0.91
-/// to 1.06 of the time of blocks of sixteen, and blocks of sixty-four take
-/// 0.78 to 0.91 on the synthetic programs but 1.28 on the device body.
+/// tape without a call or a kernel runs its instances in the same blocks
+/// where its ops outnumber the inputs it reads and the outputs it writes.
+/// On one thread of the Threadripper (seven interleaved rounds, a byte copy
+/// of the binary at 0.92 to 1.15 in the median of a row), the blocks take
+/// 0.69 to 0.88 of the time per instance of one instance at a time at two
+/// to 1024 instances of the `rsdag_synth` programs of 123 to 558 ops, 0.27
+/// to 0.87 from 2913 ops on, and 0.13 to 0.55 on the BJT,
+/// BSIM4 and PSP103 bodies of SANE's circuits. A program of 7 ops that
+/// reads 8 inputs and writes 4 outputs took 1.21 and 1.10 in blocks at two
+/// and three instances and runs one instance at a time; one of 17 ops took
+/// 0.96. On an EPYC-Milan virtual machine with 1024 instances, fixed blocks
+/// of thirty-two take 0.91 to 1.06 of the time of blocks of sixteen, and
+/// blocks of sixty-four take 0.78 to 0.91 on the synthetic programs but
+/// 1.28 on a device body.
 pub(crate) const LANES_WIDE: usize = 16;
 /// See [`LANES_WIDE`].
 pub(crate) const LANES_MID: usize = 8;
