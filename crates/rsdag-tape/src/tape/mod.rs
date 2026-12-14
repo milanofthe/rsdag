@@ -1155,7 +1155,7 @@ impl Tape {
         live: usize,
     ) -> usize {
         use rsdag_graph::semantics::{
-            binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64,
+            binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64, unary_is_arithmetic,
         };
         use std::array::from_fn;
         // SAFETY: `Interp::new` checked every operand against the slots and
@@ -1197,6 +1197,7 @@ impl Tape {
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
+                Code::Unary(f) if unary_is_arithmetic(f) => get(x.a).map(|a| unary_f64(f, a)),
                 Code::Unary(f) => {
                     let a = get(x.a);
                     live_lanes::<B, FULL>(live, |l| unary_f64(f, a[l]))
