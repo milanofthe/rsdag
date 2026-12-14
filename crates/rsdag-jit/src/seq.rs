@@ -499,7 +499,7 @@ mod tests {
         v
     }
 
-    fn check<const SHARED: bool, M: MulAdd>(
+    fn check<const SHARED: bool, M: MulAdd + 'static>(
         name: &str,
         seq: &Seq,
         want: impl Fn(&[f64]) -> f64,
@@ -523,7 +523,7 @@ mod tests {
         }
     }
 
-    fn every_op<const SHARED: bool, M: MulAdd>() {
+    fn every_op<const SHARED: bool, M: MulAdd + 'static>() {
         let e = Eval::<M>::new();
         check::<SHARED, M>("exp", prim::exp_seq(), |a| prim::exp(&e, a[0]));
         check::<SHARED, M>("ln", prim::ln_seq(), |a| prim::ln(&e, a[0]));
