@@ -1,10 +1,9 @@
-//! A block that is not full leaves its spare lanes as the thread's scratch
-//! held them: whatever they hold, the instances' outputs are the same.
+//! Whatever the thread's scratch held before a block that is not full, the
+//! instances' outputs are the same, bit for bit.
 
 mod common;
 use common::{circuit, exp_ln_device, same};
 
-use rsdag_graph::Instances;
 use rsdag_synth::{cases, inputs, Spec, Vocabulary};
 use rsdag_tape::{Cache, Program, Tape};
 
@@ -49,12 +48,11 @@ fn spare_lanes_holding_any_value_leave_the_instances_bit_for_bit() {
         let scratch_len = 64 * (tape.work_len() + stride);
         for n in [3, 5, 7, 9, 12, 15] {
             let flat = &rows[..n * stride];
-            let at = Instances::first(n, stride, 0);
             let mut clean = vec![0.0; n * n_out];
-            fill_this_threads_scratch(scratch_len, 0.0);
-            tape.eval_batch(flat, &mut clean, n_out, &at);
-            let mut one = vec![0.0; n_out];
             let mut work = vec![0.0; tape.work_len()];
+            fill_this_threads_scratch(scratch_len, 0.0);
+            tape.eval_many_into(flat, stride, &mut work, &mut clean);
+            let mut one = vec![0.0; n_out];
             for (k, ins) in flat.chunks_exact(stride).enumerate() {
                 tape.eval_into(ins, &mut work, &mut one);
                 let got = &clean[k * n_out..(k + 1) * n_out];
@@ -63,7 +61,7 @@ fn spare_lanes_holding_any_value_leave_the_instances_bit_for_bit() {
             for v in POISONS {
                 let mut out = vec![0.0; n * n_out];
                 fill_this_threads_scratch(scratch_len, v);
-                tape.eval_batch(flat, &mut out, n_out, &at);
+                tape.eval_many_into(flat, stride, &mut work, &mut out);
                 let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(
                     bits(&out),

@@ -167,10 +167,10 @@ phase, a cost estimate decides whether lanes pay and how a batch splits
 into blocks of each width and single instances; `rsdag_jit::Options::lanes`
 forces or disables them. The interpreter runs a batch in blocks of up
 to sixteen instances: one pass over the body's ops per block, each op
-over the block's lanes, bit for bit the instances one by one. In a block
-that is not full, an op that calls a function per lane runs over the
-instances only. `Program::eval_many` runs the instances of a program
-without calls or dense kernels in the same blocks.
+over the block's lanes, bit for bit the instances one by one.
+`Program::eval_many` runs the instances of a program without calls or
+dense kernels in the same blocks; in a block that is not full there, an
+op that calls a function per lane runs over the instances only.
 
 Parameters with the `Param` role are a body's pure arguments; its tape is
 split over them. A caller compiled with `compile_split` whose prolog has

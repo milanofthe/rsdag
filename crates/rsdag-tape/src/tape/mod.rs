@@ -733,7 +733,8 @@ impl Program for Tape {
         let ops_outnumber_values_moved = self.n_ops() > values_moved_per_instance;
         match instance_count(inputs, stride, n_out, out) {
             n if n > 1 && self.batch_lanes() > 1 && ops_outnumber_values_moved => {
-                self.eval_batch(inputs, out, n_out, &Instances::first(n, stride, 0))
+                let at = Instances::first(n, stride, 0);
+                self.outputs_batch::<true>(0..self.ops.len(), inputs, None, out, n_out, &at)
             }
             _ => one_after_another(self, inputs, stride, work, out),
         }
@@ -1197,7 +1198,9 @@ impl Tape {
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
-                Code::Unary(f) if unary_is_arithmetic(f) => get(x.a).map(|a| unary_f64(f, a)),
+                Code::Unary(f) if FULL || unary_is_arithmetic(f) => {
+                    get(x.a).map(|a| unary_f64(f, a))
+                }
                 Code::Unary(f) => {
                     let a = get(x.a);
                     live_lanes::<B, FULL>(live, |l| unary_f64(f, a[l]))
@@ -1251,7 +1254,7 @@ impl Tape {
     /// [`eval_into`](Program::eval_into) computes them, bit for bit, in blocks
     /// of instances side by side.
     pub fn eval_batch(&self, args: &[f64], out: &mut [f64], n_out: usize, at: &Instances) {
-        self.outputs_batch(0..self.ops.len(), args, None, out, n_out, at);
+        self.outputs_batch::<false>(0..self.ops.len(), args, None, out, n_out, at);
     }
 
     /// The prolog for the instances `at`, their pure arguments in `pure`
@@ -1274,7 +1277,7 @@ impl Tape {
                 lane.set_input(i, v);
             }
         };
-        self.instances(at.len(), 0..self.prolog_ops, fill, |k, lane| {
+        self.instances::<false>(at.len(), 0..self.prolog_ops, fill, |k, lane| {
             let r = at.row(at.at(k));
             for j in 0..sl {
                 states[r * st + j] = lane.slot(j);
@@ -1296,10 +1299,10 @@ impl Tape {
         at: &Instances,
     ) {
         let ops = self.prolog_ops..self.ops.len();
-        self.outputs_batch(ops, args, Some(states), out, n_out, at);
+        self.outputs_batch::<false>(ops, args, Some(states), out, n_out, at);
     }
 
-    fn outputs_batch(
+    fn outputs_batch<const BOUND: bool>(
         &self,
         ops: std::ops::Range<usize>,
         args: &[f64],
@@ -1326,7 +1329,7 @@ impl Tape {
                 false => (0..lane.inputs.len() / lane.b).for_each(|i| lane.set_input(i, arg(i))),
             }
         };
-        self.instances(at.len(), ops, fill, |k, lane| {
+        self.instances::<BOUND>(at.len(), ops, fill, |k, lane| {
             let g = at.at(k);
             for (j, &o) in self.outputs[..n_out].iter().enumerate() {
                 out[g * n_out + j] = lane.get(o);
@@ -1346,7 +1349,8 @@ impl Tape {
         }
     }
 
-    fn instances(
+    // https://github.com/milanofthe/rsdag/issues/241
+    fn instances<const BOUND: bool>(
         &self,
         n: usize,
         ops: std::ops::Range<usize>,
@@ -1358,44 +1362,27 @@ impl Tape {
         while k < n {
             let (r, f, d) = (ops.clone(), &fill, &mut drain);
             k += match n - k {
-                _ if self.interp.has_kernel => self.block::<1>(k, 1, r, f, d),
+                _ if self.interp.has_kernel => self.block::<1, BOUND>(k, 1, r, f, d),
                 left if left > LANES_MID => {
-                    self.block::<LANES_WIDE>(k, left.min(LANES_WIDE), r, f, d)
+                    self.block::<LANES_WIDE, BOUND>(k, left.min(LANES_WIDE), r, f, d)
                 }
-                left if left > LANES_NARROW => self.block::<LANES_MID>(k, left, r, f, d),
-                left if left > LANES_PAIR => self.block::<LANES_NARROW>(k, left, r, f, d),
-                left if left > 1 => self.block::<LANES_PAIR>(k, left, r, f, d),
-                _ => self.block::<1>(k, 1, r, f, d),
+                left if left > LANES_NARROW => self.block::<LANES_MID, BOUND>(k, left, r, f, d),
+                left if left > LANES_PAIR => self.block::<LANES_NARROW, BOUND>(k, left, r, f, d),
+                left if left > 1 => self.block::<LANES_PAIR, BOUND>(k, left, r, f, d),
+                _ => self.block::<1, BOUND>(k, 1, r, f, d),
             };
         }
     }
 
     #[inline(never)]
-    fn spread_last_lane<const B: usize>(
-        &self,
-        live: usize,
-        main_phase: bool,
-        inputs: &mut [f64],
-        slots: &mut [f64],
-    ) {
-        let spread_last = |row: &mut [f64; B]| {
+    fn spread_last_lane<const B: usize>(live: usize, inputs: &mut [f64]) {
+        for row in inputs.as_chunks_mut::<B>().0 {
             let last = row[live - 1];
-            row[live..].fill(last);
-        };
-        let (input_rows, _) = inputs.as_chunks_mut::<B>();
-        match main_phase {
-            true => {
-                for &i in &self.interp.main_reads {
-                    spread_last(&mut input_rows[i as usize]);
-                }
-                let (state_rows, _) = slots[..self.state_len * B].as_chunks_mut::<B>();
-                state_rows.iter_mut().for_each(spread_last);
-            }
-            false => input_rows.iter_mut().for_each(spread_last),
+            *row = std::array::from_fn(|l| if l < live { row[l] } else { last });
         }
     }
 
-    fn block<const B: usize>(
+    fn block<const B: usize, const BOUND: bool>(
         &self,
         k0: usize,
         live: usize,
@@ -1416,18 +1403,19 @@ impl Tape {
         };
         rsdag_graph::scratch::with_len(n_slots + n_inputs, 0.0, |buf| {
             let (slots, inputs) = buf.split_at_mut(n_slots);
-            for l in 0..live {
+            let bounded = BOUND && live < B;
+            for l in 0..if bounded { live } else { B } {
                 let mut lane = Lane {
                     slots,
                     inputs,
                     l,
                     b: B,
                 };
-                fill(k0 + l, &mut lane);
+                let instance_or_last_for_spare_lane = l.min(live - 1);
+                fill(k0 + instance_or_last_for_spare_lane, &mut lane);
             }
-            // https://github.com/milanofthe/rsdag/issues/241
-            if live < B {
-                self.spread_last_lane::<B>(live, ops.start > 0, inputs, slots);
+            if bounded {
+                Self::spread_last_lane::<B>(live, inputs);
             }
             if B == 1 {
                 self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
@@ -1437,9 +1425,11 @@ impl Tape {
                 // the inputs up to `inputs_read_len`; the tape has no kernel.
                 unsafe {
                     let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
-                    match live == B {
-                        true => self.lanes::<NoTrace, B, true>(ops, p, i, scratch, &mut NoTrace, B),
+                    match bounded {
                         false => {
+                            self.lanes::<NoTrace, B, true>(ops, p, i, scratch, &mut NoTrace, B)
+                        }
+                        true => {
                             self.lanes::<NoTrace, B, false>(ops, p, i, scratch, &mut NoTrace, live)
                         }
                     }
