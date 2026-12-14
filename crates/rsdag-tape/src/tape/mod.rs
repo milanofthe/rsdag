@@ -608,7 +608,7 @@ pub trait Program: Send + Sync {
     /// into `out`, each instance's as [`eval_into`](Program::eval_into)
     /// computes them, bit for bit. An instance's inputs past `stride` read as
     /// `NaN`. The instances run one after the other over `work`; a [`Tape`]
-    /// without a call or a kernel runs them side by side in blocks
+    /// without a call or a kernel runs two or more side by side in blocks
     /// ([`Tape::batch_lanes`]) over buffers of its thread.
     /// [`eval_many`](Self::eval_many) runs the instances on the lent pool.
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
@@ -708,13 +708,12 @@ impl Program for Tape {
         rspool::Work::of(self.n_ops() as f64, &INTERPRETED_OP_RATE)
     }
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
-        if self.batch_lanes() == 1 {
-            return one_after_another(self, inputs, stride, work, out);
-        }
         let n_out = self.out_len();
-        let n = instance_count(inputs, stride, n_out, out);
-        if n > 0 {
-            self.eval_batch(inputs, out, n_out, &Instances::first(n, stride, 0));
+        match instance_count(inputs, stride, n_out, out) {
+            n if n > 1 && self.batch_lanes() > 1 => {
+                self.eval_batch(inputs, out, n_out, &Instances::first(n, stride, 0))
+            }
+            _ => one_after_another(self, inputs, stride, work, out),
         }
     }
 }
