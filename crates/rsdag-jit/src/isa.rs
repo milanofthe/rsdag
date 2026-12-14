@@ -50,7 +50,7 @@ pub(crate) enum Round {
     Trunc,
 }
 
-pub(crate) trait Isa: crate::seq::Prim {
+pub(crate) trait Isa: crate::seq::Prim + 'static {
     /// Values per register: `1` for scalar code, more for code that runs
     /// that many instances side by side, one per lane (a slot is then
     /// `LANES` consecutive values in the work array, an input likewise).

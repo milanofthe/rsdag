@@ -277,17 +277,20 @@ const NOP: u32 = 0xD503_201F;
 const AND_X_REG: u32 = 0x8A00_0000;
 const EOR_X_REG: u32 = 0xCA00_0000;
 
-/// The 8-bit immediate of `fmov` that stands for `v`, if there is one.
+/// The 8-bit immediate of `fmov` that stands for `v`, if there is one:
+/// the sign, then bits 54 to 48, where the low 48 bits are zero, bits 61 to
+/// 54 are equal and bit 62 is their complement (`VFPExpandImm`).
 fn fmov_imm8(v: f64) -> Option<u32> {
-    (0..256u32).find(|&imm8| {
-        let sign = imm8 >> 7;
-        let exp = (imm8 >> 4) & 7;
-        let frac = imm8 & 15;
-        let e = if exp & 4 == 0 { exp as i32 + 1 } else { exp as i32 - 7 };
-        let x = (16 + frac) as f64 / 16.0 * 2f64.powi(e);
-        let x = if sign == 1 { -x } else { x };
-        x.to_bits() == v.to_bits()
-    })
+    const LOW_ZERO_BITS: u32 = 48;
+    const REPLICATED: u32 = 8;
+    let bits = v.to_bits();
+    let low_zero = bits & ((1 << LOW_ZERO_BITS) - 1) == 0;
+    let b = (bits >> 54) & 1;
+    let replicated = (bits >> 54) & ((1 << REPLICATED) - 1);
+    let replicated_ok = replicated == if b == 1 { (1 << REPLICATED) - 1 } else { 0 };
+    let bit62_ok = (bits >> 62) & 1 == 1 - b;
+    (low_zero && replicated_ok && bit62_ok)
+        .then(|| (((bits >> 56) & 0x80) | ((bits >> LOW_ZERO_BITS) & 0x7F)) as u32)
 }
 
 impl Prim for A64 {

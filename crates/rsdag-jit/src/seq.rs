@@ -49,62 +49,141 @@ pub(crate) trait Prim {
 
 /// The scratch registers [`emit`] needs besides `d` on the target `T`: the
 /// replay's own count, by a replay that emits nothing.
-pub(crate) fn temps<T: Prim>(seq: &Seq) -> usize {
-    std::thread_local! {
-        static KNOWN: std::cell::RefCell<Vec<(usize, bool, bool, usize)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let key = (seq as *const Seq as usize, T::INT_REGS.is_empty(), T::SAR_F64);
-    let hit = KNOWN.with(|k| {
-        (k.borrow().iter())
-            .find(|e| (e.0, e.1, e.2) == key)
-            .map(|e| e.3)
-    });
-    hit.unwrap_or_else(|| {
-        let n = count_temps::<T>(seq);
-        KNOWN.with(|k| k.borrow_mut().push((key.0, key.1, key.2, n)));
-        n
-    })
-}
-
-fn count_temps<T: Prim>(seq: &Seq) -> usize {
-    const MANY: u8 = 64;
-    let all: Vec<u8> = (0..MANY).collect();
-    let n_args = seq.steps.iter().filter(|s| matches!(s, Step::Arg(_))).count();
-    let args: Vec<u8> = (0..n_args as u8).map(|k| 2 * MANY + k).collect();
-    let low = match (T::INT_REGS.is_empty(), T::SAR_F64) {
-        (true, false) => replay(&mut Dry::<true, false>, seq, &args, u8::MAX, &all),
-        (true, true) => replay(&mut Dry::<true, true>, seq, &args, u8::MAX, &all),
-        (false, false) => replay(&mut Dry::<false, false>, seq, &args, u8::MAX, &all),
-        (false, true) => replay(&mut Dry::<false, true>, seq, &args, u8::MAX, &all),
-    };
-    MANY as usize - low
-}
-
-struct Dry<const SHARED: bool, const SAR: bool>;
-impl<const SHARED: bool, const SAR: bool> Prim for Dry<SHARED, SAR> {
-    const INT_REGS: &'static [u8] = if SHARED {
-        &[]
-    } else {
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    };
-    const SAR_F64: bool = SAR;
-    fn p_f(&mut self, _: FOp, _: u8, _: Opd, _: Opd) {}
-    fn p_fma(&mut self, _: u8, _: u8, _: Opd, _: Opd) {}
-    fn p_i(&mut self, _: IOp, _: u8, _: u8, _: Opd) {}
-    fn p_shl(&mut self, _: u8, _: u8, _: u32) {}
-    fn p_field(&mut self, _: u8, _: u8, _: u32, _: u32) {}
-    fn p_sar_f64(&mut self, _: u8, _: u8, _: u32) {}
-    fn p_bits(&mut self, _: u8, _: u8) {}
-    fn p_float(&mut self, _: u8, _: u8) {}
-    fn p_rows(&mut self, _: Table, _: u8, _: &[u8]) {}
-    fn p_sel(&mut self, _: CmpOp, _: u8, _: Opd, _: Opd, _: Opd, _: Opd) {}
+/// The scratch registers [`emit`] needs besides `d` on the target `T`.
+pub(crate) fn temps<T: Prim + 'static>(seq: &Seq) -> usize {
+    planned::<T>(seq).temps
 }
 
 /// Replay `seq` with its arguments in `args` and its result into `d`,
-/// `temps` its scratch registers (as many as [`temps`] says).
-pub(crate) fn emit<T: Prim>(t: &mut T, seq: &Seq, args: &[u8], d: u8, temps: &[u8]) {
-    replay(t, seq, args, d, temps);
+/// `temps` its scratch registers (as many as [`temps`] says): the calls of
+/// the target's table that the replay planned once for `T`, with the
+/// planned registers renamed.
+pub(crate) fn emit<T: Prim + 'static>(t: &mut T, seq: &Seq, args: &[u8], d: u8, temps: &[u8]) {
+    let plan = planned::<T>(seq);
+    let mut name = [0u8; 256];
+    for (k, n) in name.iter_mut().enumerate() {
+        *n = k as u8;
+    }
+    for (k, &r) in temps.iter().enumerate() {
+        name[TEMP0 as usize + k] = r;
+    }
+    for (k, &r) in args.iter().enumerate() {
+        name[ARG0 as usize + k] = r;
+    }
+    name[OUT as usize] = d;
+    let r = |x: u8| name[x as usize];
+    let o = |v: Opd| match v {
+        Opd::R(x) => Opd::R(name[x as usize]),
+        other => other,
+    };
+    let mut rows = [0u8; 4];
+    for c in plan.calls.iter() {
+        match *c {
+            Call::F(op, dd, a, b) => t.p_f(op, r(dd), o(a), o(b)),
+            Call::Fma(dd, a, b, cc) => t.p_fma(r(dd), r(a), o(b), o(cc)),
+            Call::I(op, dd, a, b) => t.p_i(op, r(dd), r(a), o(b)),
+            Call::Shl(dd, a, n) => t.p_shl(r(dd), r(a), n),
+            Call::Field(dd, a, lsb, w) => t.p_field(r(dd), r(a), lsb, w),
+            Call::SarF64(dd, a, n) => t.p_sar_f64(r(dd), r(a), n),
+            Call::Bits(dd, a) => t.p_bits(r(dd), r(a)),
+            Call::Float(dd, a) => t.p_float(r(dd), r(a)),
+            Call::Rows(tab, row, ds, n) => {
+                for k in 0..n as usize {
+                    rows[k] = r(ds[k]);
+                }
+                t.p_rows(tab, r(row), &rows[..n as usize]);
+            }
+            Call::Sel(op, dd, a, b, tt, e) => t.p_sel(op, r(dd), o(a), o(b), o(tt), o(e)),
+        }
+    }
+}
+
+const TEMP0: u8 = 64;
+const ARG0: u8 = 192;
+const OUT: u8 = u8::MAX;
+
+#[derive(Clone, Copy)]
+enum Call {
+    F(FOp, u8, Opd, Opd),
+    Fma(u8, u8, Opd, Opd),
+    I(IOp, u8, u8, Opd),
+    Shl(u8, u8, u32),
+    Field(u8, u8, u32, u32),
+    SarF64(u8, u8, u32),
+    Bits(u8, u8),
+    Float(u8, u8),
+    Rows(Table, u8, [u8; 4], u8),
+    Sel(CmpOp, u8, Opd, Opd, Opd, Opd),
+}
+
+struct Planned {
+    temps: usize,
+    calls: Vec<Call>,
+}
+
+/// The replay of `seq` for `T` on placeholder registers, once per thread.
+fn planned<T: Prim + 'static>(seq: &Seq) -> std::rc::Rc<Planned> {
+    type Known = Vec<(usize, std::any::TypeId, std::rc::Rc<Planned>)>;
+    std::thread_local! {
+        static KNOWN: std::cell::RefCell<Known> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = (seq as *const Seq as usize, std::any::TypeId::of::<T>());
+    if let Some(p) = KNOWN.with(|k| {
+        (k.borrow().iter())
+            .find(|e| (e.0, e.1) == key)
+            .map(|e| e.2.clone())
+    }) {
+        return p;
+    }
+    let n_args = seq.steps.iter().filter(|s| matches!(s, Step::Arg(_))).count();
+    let args: Vec<u8> = (0..n_args as u8).map(|k| ARG0 + k).collect();
+    let all: Vec<u8> = (TEMP0..ARG0).collect();
+    let mut rec = Plan::<T>(Vec::new(), std::marker::PhantomData);
+    let low = replay(&mut rec, seq, &args, OUT, &all);
+    let p = std::rc::Rc::new(Planned {
+        temps: all.len() - low,
+        calls: rec.0,
+    });
+    KNOWN.with(|k| k.borrow_mut().push((key.0, key.1, p.clone())));
+    p
+}
+
+struct Plan<T>(Vec<Call>, std::marker::PhantomData<T>);
+impl<T: Prim> Prim for Plan<T> {
+    const INT_REGS: &'static [u8] = T::INT_REGS;
+    const SAR_F64: bool = T::SAR_F64;
+    fn p_f(&mut self, op: FOp, d: u8, a: Opd, b: Opd) {
+        self.0.push(Call::F(op, d, a, b));
+    }
+    fn p_fma(&mut self, d: u8, a: u8, b: Opd, c: Opd) {
+        self.0.push(Call::Fma(d, a, b, c));
+    }
+    fn p_i(&mut self, op: IOp, d: u8, a: u8, b: Opd) {
+        self.0.push(Call::I(op, d, a, b));
+    }
+    fn p_shl(&mut self, d: u8, a: u8, n: u32) {
+        self.0.push(Call::Shl(d, a, n));
+    }
+    fn p_field(&mut self, d: u8, a: u8, lsb: u32, width: u32) {
+        self.0.push(Call::Field(d, a, lsb, width));
+    }
+    fn p_sar_f64(&mut self, d: u8, a: u8, n: u32) {
+        self.0.push(Call::SarF64(d, a, n));
+    }
+    fn p_bits(&mut self, d: u8, a: u8) {
+        self.0.push(Call::Bits(d, a));
+    }
+    fn p_float(&mut self, d: u8, a: u8) {
+        self.0.push(Call::Float(d, a));
+    }
+    fn p_rows(&mut self, t: Table, row: u8, d: &[u8]) {
+        let mut ds = [0u8; 4];
+        ds[..d.len()].copy_from_slice(d);
+        self.0.push(Call::Rows(t, row, ds, d.len() as u8));
+    }
+    fn p_sel(&mut self, op: CmpOp, d: u8, a: Opd, b: Opd, t: Opd, e: Opd) {
+        self.0.push(Call::Sel(op, d, a, b, t, e));
+    }
 }
 
 const FLOAT: usize = 0;
@@ -179,9 +258,12 @@ fn replay<T: Prim>(t: &mut T, seq: &Seq, args: &[u8], d: u8, temps: &[u8]) -> us
             _ => 1,
         };
         let last = i + width - 1;
-        let mut distinct: Vec<u16> = step.operands().collect();
-        distinct.sort_unstable();
-        distinct.dedup();
+        let mut distinct = [u16::MAX; 4];
+        for (k, a) in step.operands().enumerate() {
+            if !distinct[..k].contains(&a) {
+                distinct[k] = a;
+            }
+        }
         let class = |s: &Alloc, st: &Step| if !s.shared && st.is_int() { INT } else { FLOAT };
         // The operand whose register the result takes over, if it dies here.
         let into = match step {
@@ -265,7 +347,7 @@ fn replay<T: Prim>(t: &mut T, seq: &Seq, args: &[u8], d: u8, temps: &[u8]) -> us
                 s.own(i, o, d);
             }
         }
-        for &a in &distinct {
+        for &a in distinct.iter().filter(|&&a| a != u16::MAX) {
             s.release(a, last);
         }
         i += 1;
