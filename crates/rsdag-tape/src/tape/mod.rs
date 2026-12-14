@@ -1369,6 +1369,31 @@ impl Tape {
         }
     }
 
+    #[inline(never)]
+    fn spread_last_lane<const B: usize>(
+        &self,
+        live: usize,
+        main_phase: bool,
+        inputs: &mut [f64],
+        slots: &mut [f64],
+    ) {
+        let spread_last = |row: &mut [f64; B]| {
+            let last = row[live - 1];
+            row[live..].fill(last);
+        };
+        let (input_rows, _) = inputs.as_chunks_mut::<B>();
+        match main_phase {
+            true => {
+                for &i in &self.interp.main_reads {
+                    spread_last(&mut input_rows[i as usize]);
+                }
+                let (state_rows, _) = slots[..self.state_len * B].as_chunks_mut::<B>();
+                state_rows.iter_mut().for_each(spread_last);
+            }
+            false => input_rows.iter_mut().for_each(spread_last),
+        }
+    }
+
     fn block<const B: usize>(
         &self,
         k0: usize,
@@ -1401,21 +1426,7 @@ impl Tape {
             }
             // https://github.com/milanofthe/rsdag/issues/241
             if live < B {
-                let spread_last = |row: &mut [f64; B]| {
-                    let last = row[live - 1];
-                    row[live..].fill(last);
-                };
-                let (input_rows, _) = inputs.as_chunks_mut::<B>();
-                match ops.start > 0 {
-                    true => {
-                        for &i in &self.interp.main_reads {
-                            spread_last(&mut input_rows[i as usize]);
-                        }
-                        let (state_rows, _) = slots[..self.state_len * B].as_chunks_mut::<B>();
-                        state_rows.iter_mut().for_each(spread_last);
-                    }
-                    false => input_rows.iter_mut().for_each(spread_last),
-                }
+                self.spread_last_lane::<B>(live, ops.start > 0, inputs, slots);
             }
             if B == 1 {
                 self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
