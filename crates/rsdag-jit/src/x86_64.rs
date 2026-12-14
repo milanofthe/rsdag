@@ -33,7 +33,6 @@ use crate::isa::*;
 use crate::seq::{Opd, Prim};
 use rsdag_graph::prim::{IOp, Table};
 use rsdag_graph::node::{CmpOp, ReduceOp};
-use rsdag_graph::semantics::exp_ln::*;
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -134,9 +133,7 @@ const MOV_UNALIGNED_STORE: u8 = 0x11;
 const MOVAPD: u8 = 0x28;
 const MOVDQU_LOAD: u8 = 0x6F;
 const MOVDQU_STORE: u8 = 0x7F;
-const MOVQ_GPR_TO_XMM: u8 = 0x6E;
 const MOVQ_XMM_TO_GPR: u8 = 0x7E;
-const CVTSI2SD: u8 = 0x2A;
 const SQRT: u8 = 0x51;
 const ANDPD: u8 = 0x54;
 const ANDNPD: u8 = 0x55;
@@ -163,9 +160,6 @@ const UPPER_HALF: u8 = 1;
 const SECOND_LANE: u8 = 1;
 
 const LEA: u8 = 0x8D;
-const ALU_IMM32: u8 = 0x81;
-const AND_EXT: u8 = 4;
-const SHIFT_IMM8: u8 = 0xC1;
 const MOV_R_IMM: u8 = 0xB8;
 const CALL_RM: u8 = 0xFF;
 const MODRM_CALL_REG: u8 = 0xD0;
@@ -200,12 +194,6 @@ pub(crate) struct Features {
     pub avx: bool,
     pub avx2: bool,
 }
-
-const LN_ROW_MASK: u32 = {
-    let mask = LN_INDEX_MASK << LN_ROW_SHIFT;
-    assert!(mask <= u32::MAX as u64);
-    mask as u32
-};
 
 pub(crate) fn features() -> Features {
     static F: std::sync::OnceLock<Features> = std::sync::OnceLock::new();
@@ -566,29 +554,6 @@ impl<const L: usize> X64<L> {
         self.modrm_reg(ext, if self.avx { a } else { d });
         self.b(n as u8);
     }
-    fn cmp_c(&mut self, x: u8, c: f64, pred: u8) {
-        debug_assert!(self.avx || matches!(pred, LT_OQ | LE_OQ | NLT_UQ | GT_OQ));
-        if self.avx {
-            self.vex(Self::PP, VEX_MAP_0F, XMM0, x, 0);
-        } else if pred == GT_OQ {
-            let c_lt_x = LT_OQ;
-            self.fconst(XMM0, c);
-            self.sse(Self::PFX, CMPSD_CMPPD, XMM0, x);
-            self.b(c_lt_x & LEGACY_CMP_PRED_BITS);
-            return;
-        } else {
-            self.mov(XMM0, x);
-            self.b(Self::PFX);
-            self.b(ESCAPE_0F);
-        }
-        self.b(CMPSD_CMPPD);
-        self.modrm_const_imm(XMM0, c.to_bits(), 1);
-        self.b(if self.avx {
-            pred
-        } else {
-            pred & LEGACY_CMP_PRED_BITS
-        });
-    }
     fn keep_clobbering_t(&mut self, d: u8, t: u8) {
         if self.avx {
             self.vex(VEX_PP_66, VEX_MAP_0F3A, d, d, t);
@@ -671,29 +636,6 @@ impl<const L: usize> X64<L> {
     fn lane_to_gpr(&mut self, g: u8, x: u8) {
         self.xmm_gpr_w(PFX_66, VEX_PP_66, MOVQ_XMM_TO_GPR, x, NO_VEX_SOURCE, g);
     }
-    fn gpr_to_lane(&mut self, x: u8, g: u8) {
-        self.xmm_gpr_w(PFX_66, VEX_PP_66, MOVQ_GPR_TO_XMM, x, NO_VEX_SOURCE, g);
-    }
-    fn int_to_float(&mut self, x: u8, g: u8) {
-        self.xmm_gpr_w(PFX_F2, VEX_PP_F2, CVTSI2SD, x, x, g);
-    }
-    fn gpr_rr(&mut self, op: u8, d: u8, s: u8) {
-        self.rex(true, s, d);
-        self.b(op);
-        self.modrm_reg(s, d);
-    }
-    fn gpr_shift(&mut self, ext: u8, d: u8, n: u32) {
-        self.rex(true, 0, d);
-        self.b(SHIFT_IMM8);
-        self.modrm_reg(ext, d);
-        self.b(n as u8);
-    }
-    fn gpr_and(&mut self, d: u8, v: u32) {
-        self.rex(true, 0, d);
-        self.b(ALU_IMM32);
-        self.modrm_reg(AND_EXT, d);
-        self.bytes(&v.to_le_bytes());
-    }
     fn lane1_to_gpr(&mut self, g: u8, x: u8) {
         if self.avx {
             self.vex3(
@@ -774,10 +716,6 @@ enum Operand {
 }
 
 const GPR_MOV: u8 = 0x89;
-const GPR_SUB: u8 = 0x29;
-const GPR_SHL: u8 = 4;
-const GPR_SHR: u8 = 5;
-const GPR_SAR: u8 = 7;
 
 const FMA132: u8 = 0x98;
 const FMA213: u8 = 0xA8;
@@ -805,13 +743,6 @@ const _: () = {
 };
 const F64_BYTES: usize = std::mem::size_of::<f64>();
 const PAIR_BYTES: usize = 2 * F64_BYTES;
-const EXP_ROW_VALUES: usize = 2;
-const LN_ROW_VALUES: usize = 4;
-const EXP_ROW_SHIFT: u32 = (EXP_ROW_VALUES * F64_BYTES).trailing_zeros();
-const LN_ROW_SHIFT: u32 = (LN_ROW_VALUES * F64_BYTES).trailing_zeros();
-// https://github.com/milanofthe/rsdag/issues/240
-const LN_K_OFFSET: u64 = 1 << (u64::BITS - 1 - F64_FRAC_BITS);
-const LN_K_MAGIC: f64 = MAGIC + LN_K_OFFSET as f64;
 
 #[derive(Clone, Copy)]
 enum Int {
@@ -821,12 +752,6 @@ enum Int {
     Xor = 0xEF,
 }
 
-const NLT_UQ: u8 = 0x15;
-const LT_OQ: u8 = 0x11;
-const LE_OQ: u8 = 0x12;
-const UNORD_Q: u8 = 0x03;
-const GT_OQ: u8 = 0x1E;
-const LEGACY_CMP_PRED_BITS: u8 = 7;
 const CMP_EQ_OQ: u8 = 0;
 const CMP_LT_OS: u8 = 1;
 const CMP_LE_OS: u8 = 2;
@@ -1236,28 +1161,6 @@ impl<const L: usize> Prim for X64<L> {
             }
         } else {
             self.blend_by_xmm0_mask(t, e, d);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ln_exponent_through_a_logical_shift_and_the_rounding_constant_is_the_arithmetic_shift() {
-        let mut s = 0x9E37_79B9_7F4A_7C15u64;
-        let random = std::iter::repeat_with(move || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        });
-        let edges = [0, 1 << 63, u64::MAX, LN_OFF, 0x7FF0u64 << 48];
-        for tmp in edges.into_iter().chain(random.take(100_000)) {
-            let biased = ((tmp >> F64_FRAC_BITS) ^ LN_K_OFFSET).wrapping_add(MAGIC.to_bits());
-            let kd = f64::from_bits(biased) - LN_K_MAGIC;
-            assert_eq!(kd, ((tmp as i64) >> F64_FRAC_BITS) as f64, "tmp {tmp:#x}");
         }
     }
 }

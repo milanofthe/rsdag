@@ -286,3 +286,189 @@ fn sar_f64_exact<T: Prim>(t: &mut T, d: u8, a: u8, n: u32) {
     t.p_i(IOp::Add, d, d, Opd::KI(MAGIC.to_bits()));
     t.p_f(FOp::Sub, d, Opd::R(d), Opd::K(MAGIC + offset as f64));
 }
+
+#[cfg(test)]
+mod tests {
+    //! The replay into simulated registers against the reference: every
+    //! recorded op, on both register layouts, its register contract checked
+    //! at every step.
+    use super::*;
+    use rsdag_graph::prim::{self, Eval, Prims};
+    use rsdag_graph::semantics::{cmp_bool, Fused, MulAdd, Split};
+    use std::marker::PhantomData;
+
+    struct Sim<const SHARED: bool, M> {
+        f: [u64; 64],
+        i: [u64; 64],
+        _m: PhantomData<M>,
+    }
+
+    impl<const SHARED: bool, M> Sim<SHARED, M> {
+        fn new() -> Self {
+            Sim {
+                f: [0; 64],
+                i: [0; 64],
+                _m: PhantomData,
+            }
+        }
+        fn fv(&self, v: Opd) -> f64 {
+            match v {
+                Opd::R(r) => f64::from_bits(self.f[r as usize]),
+                Opd::K(c) => c,
+                Opd::KI(b) => f64::from_bits(b),
+            }
+        }
+        fn iv(&self, v: Opd) -> u64 {
+            match v {
+                Opd::R(r) if SHARED => self.f[r as usize],
+                Opd::R(r) => self.i[r as usize],
+                Opd::K(c) => c.to_bits(),
+                Opd::KI(b) => b,
+            }
+        }
+        fn set_i(&mut self, d: u8, x: u64) {
+            match SHARED {
+                true => self.f[d as usize] = x,
+                false => self.i[d as usize] = x,
+            }
+        }
+    }
+
+    fn not_reg(v: Opd, d: u8) -> bool {
+        !matches!(v, Opd::R(r) if r == d)
+    }
+
+    impl<const SHARED: bool, M: MulAdd> Prim for Sim<SHARED, M> {
+        const INT_REGS: &'static [u8] = if SHARED { &[] } else { &[0, 1, 2, 3, 4, 5] };
+        const SAR_F64: bool = !SHARED;
+        fn p_f(&mut self, op: FOp, d: u8, a: Opd, b: Opd) {
+            assert!(not_reg(b, d) || !not_reg(a, d), "only the first operand aliases");
+            let e = Eval::<M>::new();
+            self.f[d as usize] = e.f(op, self.fv(a), self.fv(b)).to_bits();
+        }
+        fn p_fma(&mut self, d: u8, a: u8, b: Opd, c: Opd) {
+            assert!(a != d && not_reg(b, d), "only the addend aliases");
+            let v = M::mul_add(self.fv(Opd::R(a)), self.fv(b), self.fv(c));
+            self.f[d as usize] = v.to_bits();
+        }
+        fn p_i(&mut self, op: IOp, d: u8, a: u8, b: Opd) {
+            assert!(not_reg(b, d) || a == d, "only the first operand aliases");
+            let v = Eval::<M>::new().i(op, self.iv(Opd::R(a)), self.iv(b));
+            self.set_i(d, v);
+        }
+        fn p_shl(&mut self, d: u8, a: u8, n: u32) {
+            let v = self.iv(Opd::R(a)) << n;
+            self.set_i(d, v);
+        }
+        fn p_field(&mut self, d: u8, a: u8, lsb: u32, width: u32) {
+            let v = Eval::<M>::new().field(self.iv(Opd::R(a)), lsb, width);
+            self.set_i(d, v);
+        }
+        fn p_sar_f64(&mut self, d: u8, a: u8, n: u32) {
+            self.f[d as usize] = (((self.iv(Opd::R(a)) as i64) >> n) as f64).to_bits();
+        }
+        fn p_bits(&mut self, d: u8, a: u8) {
+            self.i[d as usize] = self.f[a as usize];
+        }
+        fn p_float(&mut self, d: u8, a: u8) {
+            self.f[d as usize] = self.i[a as usize];
+        }
+        fn p_rows(&mut self, t: Table, row: u8, d: &[u8]) {
+            let r = self.iv(Opd::R(row)) as usize;
+            for (c, &x) in d.iter().enumerate() {
+                self.f[x as usize] = t.bits(r, c);
+            }
+        }
+        fn p_sel(&mut self, op: CmpOp, d: u8, a: Opd, b: Opd, t: Opd, e: Opd) {
+            assert!(not_reg(a, d) && not_reg(b, d) && not_reg(t, d), "only `e` aliases");
+            let pick = if cmp_bool(op, self.fv(a), self.fv(b)) { t } else { e };
+            self.f[d as usize] = self.fv(pick).to_bits();
+        }
+    }
+
+    fn values() -> Vec<f64> {
+        let mut v = vec![
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            5e-324,
+            f64::MAX,
+            -745.2,
+            664.0,
+            1e-30,
+            1.0,
+            -1.0,
+        ];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 0..60_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = (s >> 11) as f64 / (1u64 << 53) as f64;
+            v.push(match k % 3 {
+                0 => -800.0 + 900.0 * u,
+                1 => f64::from_bits(s),
+                _ => 0.5 + 1.5 * u,
+            });
+        }
+        v
+    }
+
+    fn check<const SHARED: bool, M: MulAdd>(
+        name: &str,
+        seq: &Seq,
+        want: impl Fn(&[f64]) -> f64,
+    ) {
+        let n_args = seq.steps.iter().filter(|s| matches!(s, Step::Arg(_))).count();
+        let t = temps::<Sim<SHARED, M>>(seq);
+        let temps: Vec<u8> = (8..8 + t as u8).collect();
+        let args: Vec<u8> = (40..40 + n_args as u8).collect();
+        let vs = values();
+        for (k, w) in vs.windows(3).enumerate() {
+            let mut sim = Sim::<SHARED, M>::new();
+            for (j, &a) in args.iter().enumerate() {
+                sim.f[a as usize] = w[j].to_bits();
+            }
+            emit(&mut sim, seq, &args, 60, &temps);
+            for (j, &a) in args.iter().enumerate() {
+                assert_eq!(sim.f[a as usize], w[j].to_bits(), "{name}: an argument written");
+            }
+            let (got, want) = (sim.f[60], want(&w[..n_args]).to_bits());
+            assert_eq!(got, want, "{name} {k}: {:?} gives {got:#x}, the reference {want:#x}", &w[..n_args]);
+        }
+    }
+
+    fn every_op<const SHARED: bool, M: MulAdd>() {
+        let e = Eval::<M>::new();
+        check::<SHARED, M>("exp", prim::exp_seq(), |a| prim::exp(&e, a[0]));
+        check::<SHARED, M>("ln", prim::ln_seq(), |a| prim::ln(&e, a[0]));
+        check::<SHARED, M>("sign", prim::sign_seq(), |a| prim::sign(&e, a[0]));
+        check::<SHARED, M>("select", prim::select_seq(), |a| prim::select(&e, a[0], a[1], a[2]));
+        for op in [CmpOp::Gt, CmpOp::Ge, CmpOp::Lt, CmpOp::Le, CmpOp::Eq, CmpOp::Ne] {
+            check::<SHARED, M>("cmp", prim::cmp_seq(op), |a| prim::cmp(&e, op, a[0], a[1]));
+        }
+    }
+
+    #[test]
+    fn the_replay_is_the_reference_on_both_register_layouts() {
+        every_op::<true, Split>();
+        every_op::<false, Split>();
+        every_op::<true, Fused>();
+        every_op::<false, Fused>();
+    }
+
+    #[test]
+    fn scratch_registers_of_the_recorded_ops() {
+        for (name, seq) in [("exp", prim::exp_seq()), ("ln", prim::ln_seq())] {
+            eprintln!(
+                "{name}: {} steps, temps shared {} separate {}",
+                seq.steps.len(),
+                temps::<Sim<true, Split>>(seq),
+                temps::<Sim<false, Split>>(seq)
+            );
+        }
+    }
+}
