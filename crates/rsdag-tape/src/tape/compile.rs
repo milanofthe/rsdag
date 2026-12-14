@@ -2523,7 +2523,7 @@ impl Forest {
 
     fn lower_node<K: Field>(&self, ctx: &Graph<K>, lw: &mut Lowering, i: usize) {
         let val = |lw: &Lowering, e: ExprId| self.val(lw, e);
-        let (kind, ins): (Kind, Vec<Ref>) = match *ctx.node(self.base[i]) {
+        let (kind, ins): (Kind, &[Ref]) = match *ctx.node(self.base[i]) {
             Node::Symbol(s) => {
                 lw.value[i] = Some(match self.input(s) {
                     Some(k) => Ref::Input(k),
@@ -2538,38 +2538,48 @@ impl Forest {
             Node::Add(a, b) => {
                 let fused = |x: ExprId| self.fused_into[self.pos(x)] == Some(i as u32);
                 match (fused(a), fused(b)) {
-                    (false, false) => (Kind::Add, vec![val(lw, a), val(lw, b)]),
+                    (false, false) => (Kind::Add, &[val(lw, a), val(lw, b)]),
                     (fa, _) => {
                         let (f, other) = if fa { (a, b) } else { (b, a) };
                         match *ctx.node(f) {
                             Node::Mul(x, y) => {
-                                (Kind::MulAdd, vec![val(lw, x), val(lw, y), val(lw, other)])
+                                (Kind::MulAdd, &[val(lw, x), val(lw, y), val(lw, other)])
                             }
-                            Node::Neg(x) => (Kind::Sub, vec![val(lw, other), val(lw, x)]),
+                            Node::Neg(x) => (Kind::Sub, &[val(lw, other), val(lw, x)]),
                             _ => unreachable!("only a Mul or a Neg fuses"),
                         }
                     }
                 }
             }
-            Node::Mul(a, b) => (Kind::Mul, vec![val(lw, a), val(lw, b)]),
-            Node::Neg(a) => (Kind::Neg, vec![val(lw, a)]),
-            Node::Pow(a, n) => (Kind::Powi(n as i32), vec![val(lw, a)]),
-            Node::Unary(op, a) => (Kind::Unary(op), vec![val(lw, a)]),
-            Node::Binary(op, a, b) => (Kind::Binary(op), vec![val(lw, a), val(lw, b)]),
-            Node::Cmp(op, a, b) => (Kind::Cmp(op), vec![val(lw, a), val(lw, b)]),
-            Node::Select(c, t, e) => (Kind::Select, vec![val(lw, c), val(lw, t), val(lw, e)]),
-            Node::Reduce(op, l) => (
-                Kind::Reduce(op),
-                ctx.args(l).iter().map(|&a| val(lw, a)).collect(),
-            ),
-            Node::Dot(l) => (
-                Kind::Dot(l.len() as u32 / 2),
-                ctx.args(l).iter().map(|&a| val(lw, a)).collect(),
-            ),
+            Node::Mul(a, b) => (Kind::Mul, &[val(lw, a), val(lw, b)]),
+            Node::Neg(a) => (Kind::Neg, &[val(lw, a)]),
+            Node::Pow(a, n) => (Kind::Powi(n as i32), &[val(lw, a)]),
+            Node::Unary(op, a) => (Kind::Unary(op), &[val(lw, a)]),
+            Node::Binary(op, a, b) => (Kind::Binary(op), &[val(lw, a), val(lw, b)]),
+            Node::Cmp(op, a, b) => (Kind::Cmp(op), &[val(lw, a), val(lw, b)]),
+            Node::Select(c, t, e) => (Kind::Select, &[val(lw, c), val(lw, t), val(lw, e)]),
+            Node::Reduce(op, l) => {
+                let ins: Vec<Ref> = ctx.args(l).iter().map(|&a| val(lw, a)).collect();
+                return self.push_node(lw, i, Kind::Reduce(op), ins);
+            }
+            Node::Dot(l) => {
+                let ins: Vec<Ref> = ctx.args(l).iter().map(|&a| val(lw, a)).collect();
+                return self.push_node(lw, i, Kind::Dot(l.len() as u32 / 2), ins);
+            }
             Node::Call(..) | Node::Solve(..) | Node::Scatter(..) => {
                 unreachable!("calls, solves and scatters lower as groups")
             }
         };
+        self.push_node(lw, i, kind, ins.iter().copied());
+    }
+
+    fn push_node(
+        &self,
+        lw: &mut Lowering,
+        i: usize,
+        kind: Kind,
+        ins: impl IntoIterator<Item = Ref>,
+    ) {
         let inst = lw.push(kind, ins, 1, self.pure[i]);
         lw.value[i] = Some(Ref::Value(inst, 0));
     }
