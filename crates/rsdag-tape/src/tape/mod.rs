@@ -1401,20 +1401,20 @@ impl Tape {
             }
             // https://github.com/milanofthe/rsdag/issues/241
             if live < B {
-                let spread_last = |row: &mut [f64]| {
+                let spread_last = |row: &mut [f64; B]| {
                     let last = row[live - 1];
                     row[live..].fill(last);
                 };
+                let (input_rows, _) = inputs.as_chunks_mut::<B>();
                 match ops.start > 0 {
                     true => {
                         for &i in &self.interp.main_reads {
-                            spread_last(&mut inputs[i as usize * B..(i as usize + 1) * B]);
+                            spread_last(&mut input_rows[i as usize]);
                         }
-                        slots[..self.state_len * B]
-                            .chunks_exact_mut(B)
-                            .for_each(spread_last);
+                        let (state_rows, _) = slots[..self.state_len * B].as_chunks_mut::<B>();
+                        state_rows.iter_mut().for_each(spread_last);
                     }
-                    false => inputs.chunks_exact_mut(B).for_each(spread_last),
+                    false => input_rows.iter_mut().for_each(spread_last),
                 }
             }
             if B == 1 {
