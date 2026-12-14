@@ -167,7 +167,10 @@ phase, a cost estimate decides whether lanes pay and how a batch splits
 into blocks of each width and single instances; `rsdag_jit::Options::lanes`
 forces or disables them. The interpreter runs a batch in blocks of up
 to sixteen instances: one pass over the body's ops per block, each op
-over the block's lanes, bit for bit the instances one by one.
+over the block's lanes, bit for bit the instances one by one. In a block
+that is not full, an op that calls a function per lane runs over the
+instances only. `Program::eval_many` runs the instances of a program
+without calls or dense kernels in the same blocks.
 
 Parameters with the `Param` role are a body's pure arguments; its tape is
 split over them. A caller compiled with `compile_split` whose prolog has
@@ -295,7 +298,11 @@ reductions and dot products, the same domain guards. The multiply-adds
 of the exponential and the logarithm round once where the CPU fuses them
 (x86-64 with FMA, AArch64) and twice elsewhere, in every backend alike, so
 the backends of one machine agree to the bit and machines may differ in
-the last bits. The workspace crate `rsdag-synth` generates random programs
+the last bits. A NaN is the exception: where both operands of an addition
+or a multiplication are NaN, the result carries the sign and payload of
+either, by the operand order of the machine instruction, so the native
+code, the interpreter one instance at a time and the interpreter in
+blocks may return NaNs that differ in these bits. The workspace crate `rsdag-synth` generates random programs
 over the whole op vocabulary, and the test suites compare the interpreter
 and the native code on them bit for bit.
 
