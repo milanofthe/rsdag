@@ -300,8 +300,11 @@ impl Interp {
 }
 
 #[inline(always)]
-fn live_lanes<const B: usize>(live: usize, mut lane: impl FnMut(usize) -> f64) -> [f64; B] {
-    match B == 1 || live == B {
+fn live_lanes<const B: usize, const FULL: bool>(
+    live: usize,
+    mut lane: impl FnMut(usize) -> f64,
+) -> [f64; B] {
+    match FULL {
         true => std::array::from_fn(lane),
         false => {
             let mut v = [0.0; B];
@@ -1002,7 +1005,7 @@ impl Tape {
                             // (`emit`); the inputs reach `inputs_read_len`.
                             unsafe {
                                 let (p, ins) = (slots.ptr(), inputs.as_ptr());
-                                self.lanes::<NoTrace, 1>(ops, p, ins, s, &mut NoTrace, 1)
+                                self.lanes::<NoTrace, 1, true>(ops, p, ins, s, &mut NoTrace, 1)
                             };
                         })
                     };
@@ -1038,7 +1041,7 @@ impl Tape {
                 // SAFETY: `work` holds the slots, the inputs reach `inputs_read_len`.
                 i = unsafe {
                     let (p, ins) = (work.as_mut_ptr(), inputs.as_ptr());
-                    self.lanes::<S, 1>(i..next_region_or_stage, p, ins, scratch, sink, 1)
+                    self.lanes::<S, 1, true>(i..next_region_or_stage, p, ins, scratch, sink, 1)
                 };
                 continue;
             }
@@ -1142,7 +1145,7 @@ impl Tape {
     // SAFETY: the caller ensures that `slots` holds `n_slots() * B` values and
     // `inputs` `inputs_read_len * B`, that nothing else accesses the slots the
     // ops write while this runs, and that nothing writes those they read.
-    unsafe fn lanes<S: TraceSink, const B: usize>(
+    unsafe fn lanes<S: TraceSink, const B: usize, const FULL: bool>(
         &self,
         ops: std::ops::Range<usize>,
         slots: *mut f64,
@@ -1192,18 +1195,18 @@ impl Tape {
                 Code::Neg => get(x.a).map(|a| -a),
                 Code::Powi => {
                     let a = get(x.a);
-                    live_lanes(live, |l| powi_f64(a[l], x.b as i32))
+                    live_lanes::<B, FULL>(live, |l| powi_f64(a[l], x.b as i32))
                 }
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
                 Code::Unary(f) => {
                     let a = get(x.a);
-                    live_lanes(live, |l| unary_f64(f, a[l]))
+                    live_lanes::<B, FULL>(live, |l| unary_f64(f, a[l]))
                 }
                 Code::Binary(f) => {
                     let (a, b) = (get(x.a), get(x.b));
-                    live_lanes(live, |l| binary_f64(f, a[l], b[l]))
+                    live_lanes::<B, FULL>(live, |l| binary_f64(f, a[l], b[l]))
                 }
                 Code::Cmp(f) => {
                     let (a, b) = (get(x.a), get(x.b));
@@ -1223,7 +1226,7 @@ impl Tape {
                 }
                 Code::Reduce(f) => {
                     let ks = list(x.a, x.b);
-                    live_lanes(live, |l| {
+                    live_lanes::<B, FULL>(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1232,7 +1235,7 @@ impl Tape {
                 }
                 Code::Dot => {
                     let (ks, n) = (list(x.a, 2 * x.b), x.b as usize);
-                    live_lanes(live, |l| {
+                    live_lanes::<B, FULL>(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1436,7 +1439,12 @@ impl Tape {
                 // the inputs up to `inputs_read_len`; the tape has no kernel.
                 unsafe {
                     let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
-                    self.lanes::<NoTrace, B>(ops, p, i, scratch, &mut NoTrace, live)
+                    match live == B {
+                        true => self.lanes::<NoTrace, B, true>(ops, p, i, scratch, &mut NoTrace, B),
+                        false => {
+                            self.lanes::<NoTrace, B, false>(ops, p, i, scratch, &mut NoTrace, live)
+                        }
+                    }
                 };
             }
             for l in 0..live {
