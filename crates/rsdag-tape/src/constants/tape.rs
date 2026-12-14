@@ -121,10 +121,10 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 /// where its ops outnumber the inputs it reads and the outputs it writes.
 /// On one thread of the Threadripper pinned to one core (seven interleaved
 /// rounds with a byte copy of the binary, the median of the per-round
-/// ratios), the blocks take 0.62 to 0.85 of the time per instance of one
+/// ratios), the blocks take 0.64 to 0.85 of the time per instance of one
 /// instance at a time at two to 1024 instances of the `rsdag_synth`
-/// programs of 123 to 558 ops, 0.27 to 0.60 from 2913 ops on, and 0.12 to
-/// 0.53 on the BJT, BSIM4 and PSP103 bodies of SANE's circuits. A program
+/// programs of 123 to 558 ops, 0.30 to 0.61 from 2913 ops on, and 0.12 to
+/// 0.55 on the BJT, BSIM4 and PSP103 bodies of SANE's circuits. A program
 /// of 7 ops that reads 8 inputs and writes 4 outputs took 1.21 and 1.10 in
 /// blocks at two and three instances and runs one instance at a time; one
 /// of 17 ops took 0.96. On an EPYC-Milan virtual machine with 1024
