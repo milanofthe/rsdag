@@ -711,13 +711,11 @@ impl Program for Tape {
     }
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         let n_out = self.out_len();
-        // A block moves every input an instance reads into its lane and
-        // every output out of it, which one instance at a time does not, and
-        // shares the dispatch of every op among its lanes: it runs where the
-        // ops outnumber the values moved.
-        let moved = self.interp.inputs_read_len + n_out;
+        // https://github.com/milanofthe/rsdag/issues/241
+        let values_moved_per_instance = self.interp.inputs_read_len + n_out;
+        let ops_outnumber_values_moved = self.n_ops() > values_moved_per_instance;
         match instance_count(inputs, stride, n_out, out) {
-            n if n > 1 && self.batch_lanes() > 1 && self.n_ops() > moved => {
+            n if n > 1 && self.batch_lanes() > 1 && ops_outnumber_values_moved => {
                 self.eval_batch(inputs, out, n_out, &Instances::first(n, stride, 0))
             }
             _ => one_after_another(self, inputs, stride, work, out),
@@ -1126,11 +1124,7 @@ impl Tape {
         }
     }
 
-    /// The ops `ops` over the `B` lanes, the first `live` of them an
-    /// instance each. An op whose lanes vectorise runs over all `B`; an op
-    /// that calls a function, raises to a power or gathers a list per lane
-    /// runs over the `live` lanes only, so that the spare lanes of a block
-    /// that is not full cost these ops nothing.
+    // https://github.com/milanofthe/rsdag/issues/241
     // SAFETY: the caller ensures that `slots` holds `n_slots() * B` values and
     // `inputs` `inputs_read_len * B`, that nothing else accesses the slots the
     // ops write while this runs, and that nothing writes those they read.
