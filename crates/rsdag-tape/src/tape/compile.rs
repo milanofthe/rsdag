@@ -539,14 +539,14 @@ impl Program {
         if kernels.is_empty() {
             return;
         }
+        let mut is_kernel: Vec<bool> = (self.insts.iter())
+            .map(|inst| matches!(inst.kind, Kind::Gemv { .. } | Kind::Gemm { .. }))
+            .collect();
         let mut uses: HashMap<(u32, u32), (u32, u32)> = HashMap::default();
         for j in 0..m {
             for r in self.ins(j) {
                 if let Ref::Value(i, c) = *r {
-                    if matches!(
-                        self.insts[i as usize].kind,
-                        Kind::Gemv { .. } | Kind::Gemm { .. }
-                    ) {
+                    if is_kernel[i as usize] {
                         let e = uses.entry((i, c)).or_insert((0, j as u32));
                         e.0 += 1;
                         e.1 = j as u32;
@@ -577,6 +577,7 @@ impl Program {
                     pure: true,
                 });
                 dead.push(false);
+                is_kernel.push(false);
                 self.placeholder = Some(self.insts.len() as u32 - 1);
                 Ref::Value(self.insts.len() as u32 - 1, 0)
             });
@@ -621,8 +622,14 @@ impl Program {
                             None if lowering_order_puts_acc_first => true,
                             None => {
                                 let hints = self.fold_hints(&uses);
-                                topo.insert(Topo::new(self, &hints, k as u32, &taken_accumulators))
-                                    .read(self, k as u32, i)
+                                topo.insert(Topo::new(
+                                    self,
+                                    &is_kernel,
+                                    &hints,
+                                    k as u32,
+                                    &taken_accumulators,
+                                ))
+                                .read(self, k as u32, i)
                             }
                         };
                         if !acc_independent_of_kernel {
@@ -3333,8 +3340,11 @@ impl Program {
         let m = self.insts.len();
         let held_by_kept_state =
             |i: usize| self.state.as_ref().is_some_and(|(at, _)| at[i] != u32::MAX);
-        let is_const =
-            |i: usize| matches!(self.insts[i].kind, Kind::Const(_)) && !held_by_kept_state(i);
+        let constant: Vec<bool> = (0..m)
+            .map(|i| matches!(self.insts[i].kind, Kind::Const(_)) && !held_by_kept_state(i))
+            .collect();
+        let pure_of: Vec<bool> = self.insts.iter().map(|inst| inst.pure).collect();
+        let is_const = |i: usize| constant[i];
         let placed_before_first_consumer = is_const;
         let mut stamp: Vec<u32> = vec![u32::MAX; m];
         let mut dep_start: Vec<u32> = Vec::with_capacity(m + 1);
@@ -3384,7 +3394,7 @@ impl Program {
         let mut ready = Ready::default();
         for i in (0..m).rev() {
             if !is_const(i) && pending[i] == 0 {
-                ready.push(self.insts[i].pure, kills_of(i, &remaining), i as u32);
+                ready.push(pure_of[i], kills_of(i, &remaining), i as u32);
             }
         }
         let mut order: Vec<u32> = Vec::with_capacity(m);
@@ -3419,7 +3429,7 @@ impl Program {
                 let u = users[k as usize] as usize;
                 pending[u] -= 1;
                 if pending[u] == 0 {
-                    ready.push(self.insts[u].pure, kills_of(u, &remaining), u as u32);
+                    ready.push(pure_of[u], kills_of(u, &remaining), u as u32);
                 }
             }
         }
@@ -3444,17 +3454,23 @@ impl Program {
 
     fn regions(&self, order: &[u32], prolog_ops: usize) -> (Vec<u32>, Vec<Region>) {
         use rsdag_graph::node::ReduceOp;
-        let plain = |i: u32| match self.insts[i as usize].kind {
-            Kind::Call { .. }
-            | Kind::CallProlog { .. }
-            | Kind::Gemv { .. }
-            | Kind::Gemm { .. }
-            | Kind::Solve { .. }
-            | Kind::Sums { .. }
-            | Kind::Reduce(ReduceOp::Min | ReduceOp::Max) => false,
-            _ => self.insts[i as usize].n_out == 1,
-        };
-        let is_const = |i: u32| matches!(self.insts[i as usize].kind, Kind::Const(_));
+        let plain_of: Vec<bool> = (self.insts.iter())
+            .map(|inst| match inst.kind {
+                Kind::Call { .. }
+                | Kind::CallProlog { .. }
+                | Kind::Gemv { .. }
+                | Kind::Gemm { .. }
+                | Kind::Solve { .. }
+                | Kind::Sums { .. }
+                | Kind::Reduce(ReduceOp::Min | ReduceOp::Max) => false,
+                _ => inst.n_out == 1,
+            })
+            .collect();
+        let const_of: Vec<bool> = (self.insts.iter())
+            .map(|inst| matches!(inst.kind, Kind::Const(_)))
+            .collect();
+        let plain = |i: u32| plain_of[i as usize];
+        let is_const = |i: u32| const_of[i as usize];
         let mut out = Vec::with_capacity(order.len());
         let mut regions = Vec::new();
         let mut position_in_run = vec![u32::MAX; self.insts.len()];
@@ -3726,6 +3742,7 @@ impl Program {
         };
         let mut operand_slots_before_freeing: Vec<u32> = Vec::new();
         let mut dying: Vec<u32> = Vec::new();
+        let n_out_of: Vec<u32> = self.insts.iter().map(|inst| inst.n_out).collect();
         for (k, &i) in order.iter().enumerate() {
             let inst = &self.insts[i as usize];
             if piece_of[i as usize] != piece {
@@ -3752,7 +3769,7 @@ impl Program {
             dying.sort_unstable();
             dying.dedup();
             for &j in &dying {
-                let slots = base[j as usize]..base[j as usize] + self.insts[j as usize].n_out;
+                let slots = base[j as usize]..base[j as usize] + n_out_of[j as usize];
                 match piece {
                     u32::MAX => free.extend(slots),
                     p if piece_of[j as usize] == p => freed_for_this_piece_only.extend(slots),
