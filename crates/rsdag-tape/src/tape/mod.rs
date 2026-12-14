@@ -299,16 +299,41 @@ impl Interp {
     }
 }
 
+trait LiveLanes: Copy {
+    const ALL: bool;
+    fn count(self) -> usize;
+}
+
+#[derive(Clone, Copy)]
+struct AllLanes;
+
+impl LiveLanes for AllLanes {
+    const ALL: bool = true;
+    fn count(self) -> usize {
+        unreachable!("all lanes are live")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FirstLanes(usize);
+
+impl LiveLanes for FirstLanes {
+    const ALL: bool = false;
+    fn count(self) -> usize {
+        self.0
+    }
+}
+
 #[inline(always)]
-fn live_lanes<const B: usize, const FULL: bool>(
-    live: usize,
+fn live_lanes<const B: usize, L: LiveLanes>(
+    live: L,
     mut lane: impl FnMut(usize) -> f64,
 ) -> [f64; B] {
-    match FULL {
+    match L::ALL {
         true => std::array::from_fn(lane),
         false => {
             let mut v = [0.0; B];
-            for (l, x) in v.iter_mut().enumerate().take(live) {
+            for (l, x) in v.iter_mut().enumerate().take(live.count()) {
                 *x = lane(l);
             }
             v
@@ -668,6 +693,8 @@ fn instance_count(inputs: &[f64], stride: usize, n_out: usize, out: &[f64]) -> u
     n
 }
 
+// https://github.com/milanofthe/rsdag/issues/241
+#[inline(never)]
 fn one_after_another<P: Program + ?Sized>(
     p: &P,
     inputs: &[f64],
@@ -1006,7 +1033,14 @@ impl Tape {
                             // (`emit`); the inputs reach `inputs_read_len`.
                             unsafe {
                                 let (p, ins) = (slots.ptr(), inputs.as_ptr());
-                                self.lanes::<NoTrace, 1, true>(ops, p, ins, s, &mut NoTrace, 1)
+                                self.lanes::<NoTrace, 1, AllLanes>(
+                                    ops,
+                                    p,
+                                    ins,
+                                    s,
+                                    &mut NoTrace,
+                                    AllLanes,
+                                )
                             };
                         })
                     };
@@ -1042,7 +1076,14 @@ impl Tape {
                 // SAFETY: `work` holds the slots, the inputs reach `inputs_read_len`.
                 i = unsafe {
                     let (p, ins) = (work.as_mut_ptr(), inputs.as_ptr());
-                    self.lanes::<S, 1, true>(i..next_region_or_stage, p, ins, scratch, sink, 1)
+                    self.lanes::<S, 1, AllLanes>(
+                        i..next_region_or_stage,
+                        p,
+                        ins,
+                        scratch,
+                        sink,
+                        AllLanes,
+                    )
                 };
                 continue;
             }
@@ -1146,14 +1187,14 @@ impl Tape {
     // SAFETY: the caller ensures that `slots` holds `n_slots() * B` values and
     // `inputs` `inputs_read_len * B`, that nothing else accesses the slots the
     // ops write while this runs, and that nothing writes those they read.
-    unsafe fn lanes<S: TraceSink, const B: usize, const FULL: bool>(
+    unsafe fn lanes<S: TraceSink, const B: usize, L: LiveLanes>(
         &self,
         ops: std::ops::Range<usize>,
         slots: *mut f64,
         inputs: *const f64,
         scratch: &mut [f64],
         sink: &mut S,
-        live: usize,
+        live: L,
     ) -> usize {
         use rsdag_graph::semantics::{
             binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64, unary_is_arithmetic,
@@ -1198,16 +1239,16 @@ impl Tape {
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
-                Code::Unary(f) if FULL || unary_is_arithmetic(f) => {
+                Code::Unary(f) if L::ALL || unary_is_arithmetic(f) => {
                     get(x.a).map(|a| unary_f64(f, a))
                 }
                 Code::Unary(f) => {
                     let a = get(x.a);
-                    live_lanes::<B, FULL>(live, |l| unary_f64(f, a[l]))
+                    live_lanes::<B, L>(live, |l| unary_f64(f, a[l]))
                 }
                 Code::Binary(f) => {
                     let (a, b) = (get(x.a), get(x.b));
-                    live_lanes::<B, FULL>(live, |l| binary_f64(f, a[l], b[l]))
+                    live_lanes::<B, L>(live, |l| binary_f64(f, a[l], b[l]))
                 }
                 Code::Cmp(f) => {
                     let (a, b) = (get(x.a), get(x.b));
@@ -1227,7 +1268,7 @@ impl Tape {
                 }
                 Code::Reduce(f) => {
                     let ks = list(x.a, x.b);
-                    live_lanes::<B, FULL>(live, |l| {
+                    live_lanes::<B, L>(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1236,7 +1277,7 @@ impl Tape {
                 }
                 Code::Dot => {
                     let (ks, n) = (list(x.a, 2 * x.b), x.b as usize);
-                    live_lanes::<B, FULL>(live, |l| {
+                    live_lanes::<B, L>(live, |l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1426,12 +1467,22 @@ impl Tape {
                 unsafe {
                     let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
                     match bounded {
-                        false => {
-                            self.lanes::<NoTrace, B, true>(ops, p, i, scratch, &mut NoTrace, B)
-                        }
-                        true => {
-                            self.lanes::<NoTrace, B, false>(ops, p, i, scratch, &mut NoTrace, live)
-                        }
+                        false => self.lanes::<NoTrace, B, AllLanes>(
+                            ops,
+                            p,
+                            i,
+                            scratch,
+                            &mut NoTrace,
+                            AllLanes,
+                        ),
+                        true => self.lanes::<NoTrace, B, FirstLanes>(
+                            ops,
+                            p,
+                            i,
+                            scratch,
+                            &mut NoTrace,
+                            FirstLanes(live),
+                        ),
                     }
                 };
             }
