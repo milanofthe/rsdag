@@ -5,6 +5,7 @@
 
 use rsdag_graph::{ExprId, Graph, Node, SymbolId, F64};
 use rsdag_jit::NativeTape;
+use rsdag_tape::tape::Op;
 use rsdag_tape::Program;
 use rsdag_tape::Tape;
 
@@ -70,7 +71,23 @@ fn chained_block_updates(b: usize) {
     pure.resize(syms.len(), false);
     let tape = Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new());
     let d = tape.dump();
-    assert!(d.contains(" acc "), "{d}");
+    let folding = (tape.ops().iter())
+        .filter(|op| {
+            matches!(
+                op,
+                Op::Gemv { acc: Some(_), .. } | Op::Gemm { acc: Some(_), .. }
+            )
+        })
+        .count();
+    let subtractions = (tape.ops().iter())
+        .filter(|op| matches!(op, Op::Sub(..)))
+        .count();
+    assert_eq!(
+        (folding, subtractions),
+        (updates + 1, 0),
+        "every product folds its subtraction from the running block, the last kernel its own:
+{d}"
+    );
     let native = NativeTape::compile(&tape).expect("compile");
     let (mut w, mut o) = (Vec::new(), Vec::new());
     tape.eval(&vals, &mut w, &mut o);
