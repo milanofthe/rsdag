@@ -76,7 +76,17 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 /// block, and the narrower blocks keep the slots of the lanes in the near
 /// caches. In a block that is not full, the ops whose lanes vectorise run
 /// over all lanes, and a function call, an integer power, a reduction and
-/// a dot product run over the instances only.
+/// a dot product run over the instances only. The spare lanes of the
+/// inputs and states that the phase reads hold copies of the block's last
+/// instance, so the values the vectorised ops compute on, and with them the
+/// time of a batch, do not depend on what the thread's scratch held before.
+/// On the Threadripper pinned to one core (21 to 31 rounds), spare lanes
+/// left holding subnormals made a BJT body take 1.29 to 1.40 times as long
+/// at 5 of 8 and 9 of 16 instances, a 115-op program 1.06 to 1.11 and a
+/// PSP103 body 1.00; with the copies every such ratio is 1.00. The copies
+/// cost 1.01 to 1.07 of a block whose spare lanes hold ordinary values on
+/// the BJT and PSP103 main phases, and 1.08 to 1.20 on the 115-op program,
+/// which reads all of its 69 inputs.
 ///
 /// The rule rests on the cost of a pass, measured on a Threadripper 9980X
 /// pinned to a preferred core at 4.65 to 5.3 GHz, three rounds. Per op, a
@@ -106,15 +116,15 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 /// block of sixty-four is slower than a block of sixteen. `eval_many` of a
 /// tape without a call or a kernel runs its instances in the same blocks
 /// where its ops outnumber the inputs it reads and the outputs it writes.
-/// On one thread of the Threadripper (seven interleaved rounds, a byte copy
-/// of the binary at 0.92 to 1.15 in the median of a row), the blocks take
-/// 0.69 to 0.88 of the time per instance of one instance at a time at two
-/// to 1024 instances of the `rsdag_synth` programs of 123 to 558 ops, 0.27
-/// to 0.87 from 2913 ops on, and 0.13 to 0.55 on the BJT,
-/// BSIM4 and PSP103 bodies of SANE's circuits. A program of 7 ops that
-/// reads 8 inputs and writes 4 outputs took 1.21 and 1.10 in blocks at two
-/// and three instances and runs one instance at a time; one of 17 ops took
-/// 0.96. On an EPYC-Milan virtual machine with 1024 instances, fixed blocks
+/// On one thread of the Threadripper pinned to one core (seven interleaved
+/// rounds with a byte copy of the binary, the median of the per-round
+/// ratios), the blocks take 0.62 to 0.85 of the time per instance of one
+/// instance at a time at two to 1024 instances of the `rsdag_synth`
+/// programs of 123 to 558 ops, 0.27 to 0.60 from 2913 ops on, and 0.12 to
+/// 0.53 on the BJT, BSIM4 and PSP103 bodies of SANE's circuits. A program
+/// of 7 ops that reads 8 inputs and writes 4 outputs took 1.21 and 1.10 in
+/// blocks at two and three instances and runs one instance at a time; one
+/// of 17 ops took 0.96. On an EPYC-Milan virtual machine with 1024 instances, fixed blocks
 /// of thirty-two take 0.91 to 1.06 of the time of blocks of sixteen, and
 /// blocks of sixty-four take 0.78 to 0.91 on the synthetic programs but
 /// 1.28 on a device body.
