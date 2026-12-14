@@ -606,10 +606,12 @@ pub trait Program: Send + Sync {
     }
     /// Instances of `stride` inputs back to back, their outputs back to back
     /// into `out`, each instance's as [`eval_into`](Program::eval_into)
-    /// computes them, bit for bit. An instance's inputs past `stride` read as
-    /// `NaN`. The instances run one after the other over `work`; a [`Tape`]
-    /// without a call or a kernel runs two or more side by side in blocks
-    /// ([`Tape::batch_lanes`]) over buffers of its thread.
+    /// computes them, bit for bit (a `NaN` up to its sign and payload). An
+    /// instance's inputs past `stride` read as `NaN`. The instances run one
+    /// after the other over `work`; a [`Tape`] without a call or a kernel,
+    /// whose ops outnumber the inputs it reads and the outputs it writes,
+    /// runs two or more side by side in blocks ([`Tape::batch_lanes`]) over
+    /// buffers of its thread.
     /// [`eval_many`](Self::eval_many) runs the instances on the lent pool.
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         one_after_another(self, inputs, stride, work, out)
@@ -709,8 +711,13 @@ impl Program for Tape {
     }
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         let n_out = self.out_len();
+        // A block moves every input an instance reads into its lane and
+        // every output out of it, which one instance at a time does not, and
+        // shares the dispatch of every op among its lanes: it runs where the
+        // ops outnumber the values moved.
+        let moved = self.interp.inputs_read_len + n_out;
         match instance_count(inputs, stride, n_out, out) {
-            n if n > 1 && self.batch_lanes() > 1 => {
+            n if n > 1 && self.batch_lanes() > 1 && self.n_ops() > moved => {
                 self.eval_batch(inputs, out, n_out, &Instances::first(n, stride, 0))
             }
             _ => one_after_another(self, inputs, stride, work, out),
@@ -982,8 +989,8 @@ impl Tape {
                             // write slots no other piece reads or writes
                             // (`emit`); the inputs reach `inputs_read_len`.
                             unsafe {
-                                let p = slots.ptr();
-                                self.lanes::<NoTrace, 1>(ops, p, inputs.as_ptr(), s, &mut NoTrace)
+                                let (p, ins) = (slots.ptr(), inputs.as_ptr());
+                                self.lanes::<NoTrace, 1>(ops, p, ins, s, &mut NoTrace, 1)
                             };
                         })
                     };
@@ -1018,8 +1025,8 @@ impl Tape {
                     .fold(hi, usize::min);
                 // SAFETY: `work` holds the slots, the inputs reach `inputs_read_len`.
                 i = unsafe {
-                    let p = work.as_mut_ptr();
-                    self.lanes::<S, 1>(i..next_region_or_stage, p, inputs.as_ptr(), scratch, sink)
+                    let (p, ins) = (work.as_mut_ptr(), inputs.as_ptr());
+                    self.lanes::<S, 1>(i..next_region_or_stage, p, ins, scratch, sink, 1)
                 };
                 continue;
             }
@@ -1119,6 +1126,11 @@ impl Tape {
         }
     }
 
+    /// The ops `ops` over the `B` lanes, the first `live` of them an
+    /// instance each. An op whose lanes vectorise runs over all `B`; an op
+    /// that calls a function, raises to a power or gathers a list per lane
+    /// runs over the `live` lanes only, so that the spare lanes of a block
+    /// that is not full cost these ops nothing.
     // SAFETY: the caller ensures that `slots` holds `n_slots() * B` values and
     // `inputs` `inputs_read_len * B`, that nothing else accesses the slots the
     // ops write while this runs, and that nothing writes those they read.
@@ -1129,6 +1141,7 @@ impl Tape {
         inputs: *const f64,
         scratch: &mut [f64],
         sink: &mut S,
+        live: usize,
     ) -> usize {
         use rsdag_graph::semantics::{
             binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64,
@@ -1144,6 +1157,20 @@ impl Tape {
         };
         let get = |k: u32| unsafe { *at(k) };
         let list = |start: u32, len: u32| &self.arg_pool[start as usize..(start + len) as usize];
+        macro_rules! live_lanes {
+            (|$l:ident| $e:expr) => {
+                match live == B {
+                    true => from_fn(|$l| $e),
+                    false => {
+                        let mut v = [0.0; B];
+                        for $l in 0..live {
+                            v[$l] = $e;
+                        }
+                        v
+                    }
+                }
+            };
+        }
         let (start, end) = (ops.start, ops.end);
         for (j, x) in self.interp.ins[start..end].iter().enumerate() {
             let v: [f64; B] = match x.code {
@@ -1169,14 +1196,20 @@ impl Tape {
                     from_fn(|l| a[l] - b[l])
                 }
                 Code::Neg => get(x.a).map(|a| -a),
-                Code::Powi => get(x.a).map(|a| powi_f64(a, x.b as i32)),
+                Code::Powi => {
+                    let a = get(x.a);
+                    live_lanes!(|l| powi_f64(a[l], x.b as i32))
+                }
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
-                Code::Unary(f) => get(x.a).map(|a| unary_f64(f, a)),
+                Code::Unary(f) => {
+                    let a = get(x.a);
+                    live_lanes!(|l| unary_f64(f, a[l]))
+                }
                 Code::Binary(f) => {
                     let (a, b) = (get(x.a), get(x.b));
-                    from_fn(|l| binary_f64(f, a[l], b[l]))
+                    live_lanes!(|l| binary_f64(f, a[l], b[l]))
                 }
                 Code::Cmp(f) => {
                     let (a, b) = (get(x.a), get(x.b));
@@ -1196,7 +1229,7 @@ impl Tape {
                 }
                 Code::Reduce(f) => {
                     let ks = list(x.a, x.b);
-                    from_fn(|l| {
+                    live_lanes!(|l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1205,7 +1238,7 @@ impl Tape {
                 }
                 Code::Dot => {
                     let (ks, n) = (list(x.a, 2 * x.b), x.b as usize);
-                    from_fn(|l| {
+                    live_lanes!(|l| {
                         for (s, &k) in scratch.iter_mut().zip(ks) {
                             *s = unsafe { (*at(k))[l] };
                         }
@@ -1363,15 +1396,14 @@ impl Tape {
         };
         rsdag_graph::scratch::with_len(n_slots + n_inputs, 0.0, |buf| {
             let (slots, inputs) = buf.split_at_mut(n_slots);
-            for l in 0..B {
+            for l in 0..live {
                 let mut lane = Lane {
                     slots,
                     inputs,
                     l,
                     b: B,
                 };
-                let instance_or_last_for_spare_lane = l.min(live - 1);
-                fill(k0 + instance_or_last_for_spare_lane, &mut lane);
+                fill(k0 + l, &mut lane);
             }
             if B == 1 {
                 self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
@@ -1381,7 +1413,7 @@ impl Tape {
                 // the inputs up to `inputs_read_len`; the tape has no kernel.
                 unsafe {
                     let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
-                    self.lanes::<NoTrace, B>(ops, p, i, scratch, &mut NoTrace)
+                    self.lanes::<NoTrace, B>(ops, p, i, scratch, &mut NoTrace, live)
                 };
             }
             for l in 0..live {
