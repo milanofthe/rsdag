@@ -31,6 +31,21 @@ fn the_evaluation_paths_do_not_allocate() {
         0,
         "eval_into allocated"
     );
+    assert!(tape.batch_lanes() > 1, "the instances run in blocks");
+    let many: Vec<f64> = (0..21).flat_map(|_| inputs).collect();
+    let mut outs = vec![0.0; 21 * tape.out_len()];
+    let mut grown = Vec::new();
+    let mut blocks = || {
+        let into = after_a_warm_up(5, || tape.eval_many_into(&many, 4, &mut work, &mut outs));
+        let pooled = after_a_warm_up(5, || tape.eval_many(&many, 4, &mut grown));
+        [into, pooled]
+    };
+    assert_eq!(blocks(), [0; 2], "serial: eval_many_into, eval_many");
+    assert_eq!(
+        rspool::install_lent(pool(4), &mut blocks),
+        [0; 2],
+        "on a pool: eval_many_into, eval_many"
+    );
 
     let mut s = Scope::new(&mut g, "body");
     for &x in &syms {

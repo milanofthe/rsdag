@@ -605,22 +605,14 @@ pub trait Program: Send + Sync {
         self.eval_main_into(inputs, work, out);
     }
     /// Instances of `stride` inputs back to back, their outputs back to back
-    /// into `out`, one after the other over one `work`. An instance's inputs
-    /// past `stride` read as `NaN`. [`eval_many`](Self::eval_many) runs the
-    /// instances on the lent pool.
+    /// into `out`, each instance's as [`eval_into`](Program::eval_into)
+    /// computes them, bit for bit. An instance's inputs past `stride` read as
+    /// `NaN`. The instances run one after the other over `work`; a [`Tape`]
+    /// without a call or a kernel runs them side by side in blocks
+    /// ([`Tape::batch_lanes`]) over buffers of its thread.
+    /// [`eval_many`](Self::eval_many) runs the instances on the lent pool.
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
-        let n_out = self.out_len();
-        if stride == 0 || n_out == 0 {
-            return;
-        }
-        assert_eq!(
-            out.len() / n_out,
-            inputs.len() / stride,
-            "one output vector per input vector"
-        );
-        for (ins, dst) in inputs.chunks_exact(stride).zip(out.chunks_exact_mut(n_out)) {
-            self.eval_into(ins, work, dst);
-        }
+        one_after_another(self, inputs, stride, work, out)
     }
     /// [`eval_many_into`](Self::eval_many_into) of the `inputs.len() /
     /// stride` instances, `out` sized to their outputs: instances share
@@ -645,6 +637,31 @@ pub trait Program: Send + Sync {
                 self.eval_many_into(ins, stride, work, dst)
             });
         });
+    }
+}
+
+fn instance_count(inputs: &[f64], stride: usize, n_out: usize, out: &[f64]) -> usize {
+    if stride == 0 || n_out == 0 {
+        return 0;
+    }
+    let n = inputs.len() / stride;
+    assert_eq!(out.len() / n_out, n, "one output vector per input vector");
+    n
+}
+
+fn one_after_another<P: Program + ?Sized>(
+    p: &P,
+    inputs: &[f64],
+    stride: usize,
+    work: &mut [f64],
+    out: &mut [f64],
+) {
+    let n_out = p.out_len();
+    if instance_count(inputs, stride, n_out, out) == 0 {
+        return;
+    }
+    for (ins, dst) in inputs.chunks_exact(stride).zip(out.chunks_exact_mut(n_out)) {
+        p.eval_into(ins, work, dst);
     }
 }
 
@@ -689,6 +706,16 @@ impl Program for Tape {
     }
     fn cost(&self) -> rspool::Work<'_> {
         rspool::Work::of(self.n_ops() as f64, &INTERPRETED_OP_RATE)
+    }
+    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+        if self.batch_lanes() == 1 {
+            return one_after_another(self, inputs, stride, work, out);
+        }
+        let n_out = self.out_len();
+        let n = instance_count(inputs, stride, n_out, out);
+        if n > 0 {
+            self.eval_batch(inputs, out, n_out, &Instances::first(n, stride, 0));
+        }
     }
 }
 
@@ -1281,7 +1308,10 @@ impl Tape {
     }
 
     /// The instances a batch runs side by side in one pass of its widest
-    /// block: one where the tape has a kernel.
+    /// block: one where the tape has a call or a dense kernel (a `Gemv`,
+    /// `Gemm`, `Solve` or `Sums`), whose instances
+    /// [`eval_many_into`](Program::eval_many_into) then runs one after the
+    /// other.
     pub fn batch_lanes(&self) -> usize {
         match self.interp.has_kernel {
             true => 1,
