@@ -1198,6 +1198,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
             }
             Op::Add(a, b) => self.bin2(Arith::Add, dst, a, b),
             Op::Sub(a, b) => self.bin2(Arith::Sub, dst, a, b),
+            Op::Div(a, b) => self.bin2(Arith::Div, dst, a, b),
             Op::Mul(a, b) => self.bin2(Arith::Mul, dst, a, b),
             Op::MulAdd(a, b, c) => {
                 let x = self.get(a);

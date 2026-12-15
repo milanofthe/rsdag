@@ -4,7 +4,7 @@
 //! Five passes, each reading only what the ones before it produced:
 //!
 //! 1. [`Forest::analyze`]: reachability, purity for the prolog split, use
-//!    counts and the dispatch fusions (`MulAdd`, `Sub`).
+//!    counts and the dispatch fusions (`MulAdd`, `Sub`, `Div`).
 //! 2. [`Forest::lower`]: one [`Inst`] per node, or one per *kernel*: the
 //!    calls of a function with distinct argument lists at one call depth
 //!    are one batched call, the row dots of one vector one matrix-vector
@@ -198,8 +198,10 @@ fn finish(mut program: Program, pure_inputs: Option<&[bool]>, n_inputs: usize) -
 /// same roots (its residuals; with its Jacobian; with its charges) are views
 /// of one program rather than compilations of their own. A view takes the
 /// instructions its roots reach, its calls computing only the outputs it
-/// reads, and is scheduled and given slots alone; it computes what
-/// [`Tape::compile`] of its roots computes, value for value.
+/// reads, and is scheduled and given slots alone. It computes its roots
+/// with the operations lowered for all of them: a quotient whose
+/// reciprocal another root reads is a product, so a view and
+/// [`Tape::compile`] of its roots alone may differ in the last bits.
 pub struct Lowered {
     program: Program,
     roots: Vec<ExprId>,
@@ -371,6 +373,7 @@ pub(super) enum Kind {
     Mul,
     MulAdd,
     Sub,
+    Div,
     Neg,
     Powi(i32),
     Unary(rsdag_graph::node::UnaryOp),
@@ -1343,6 +1346,7 @@ impl Tape {
                 Op::Mul(..) => Kind::Mul,
                 Op::MulAdd(..) => Kind::MulAdd,
                 Op::Sub(..) => Kind::Sub,
+                Op::Div(..) => Kind::Div,
                 Op::Neg(_) => Kind::Neg,
                 Op::Powi(_, n) => Kind::Powi(n),
                 Op::Unary(op, _) => Kind::Unary(op),
@@ -1586,20 +1590,44 @@ impl Forest {
         }
         // https://github.com/milanofthe/rsdag/issues/241
         let mut fused_into: Vec<Option<u32>> = vec![None; m];
+        let single_use =
+            |px: usize, fused: &[Option<u32>]| !is_root[px] && uses[px] == 1 && fused[px].is_none();
         for (i, id) in base.iter().enumerate() {
-            if let Node::Add(a, b) = ctx.node(*id) {
-                let single_use_mul_or_neg = |x: &ExprId, fused: &[Option<u32>]| {
-                    let px = bp(*x);
-                    !is_root[px]
-                        && uses[px] == 1
-                        && fused[px].is_none()
-                        && matches!(ctx.node(*x), Node::Mul(..) | Node::Neg(..))
-                };
-                if single_use_mul_or_neg(a, &fused_into) {
-                    fused_into[bp(*a)] = Some(i as u32);
-                } else if single_use_mul_or_neg(b, &fused_into) {
-                    fused_into[bp(*b)] = Some(i as u32);
+            let at = i as u32;
+            match *ctx.node(*id) {
+                Node::Mul(a, b) => {
+                    let in_the_phase_of_the_product = |px: usize| pure[px] == pure[i];
+                    let reciprocal = |x: ExprId, fused: &[Option<u32>]| {
+                        matches!(*ctx.node(x), Node::Pow(_, n) if divisor_power(n).is_some())
+                            && single_use(bp(x), fused)
+                            && in_the_phase_of_the_product(bp(x))
+                    };
+                    if reciprocal(b, &fused_into) {
+                        fused_into[bp(b)] = Some(at);
+                    } else if reciprocal(a, &fused_into) {
+                        fused_into[bp(a)] = Some(at);
+                    }
                 }
+                Node::Add(a, b) => {
+                    let product_or_neg = |x: ExprId, fused: &[Option<u32>]| {
+                        let px = bp(x);
+                        single_use(px, fused)
+                            && match *ctx.node(x) {
+                                Node::Neg(_) => true,
+                                Node::Mul(y, z) => {
+                                    let p = Some(px as u32);
+                                    fused[bp(y)] != p && fused[bp(z)] != p
+                                }
+                                _ => false,
+                            }
+                    };
+                    if product_or_neg(a, &fused_into) {
+                        fused_into[bp(a)] = Some(at);
+                    } else if product_or_neg(b, &fused_into) {
+                        fused_into[bp(b)] = Some(at);
+                    }
+                }
+                _ => {}
             }
         }
         Forest {
@@ -1657,8 +1685,8 @@ impl Forest {
         for unit in order {
             match unit {
                 Unit::Node(i) => {
-                    let materialized_in_consuming_add = self.fused_into[i].is_some();
-                    if !materialized_in_consuming_add {
+                    let materialized_in_its_consumer = self.fused_into[i].is_some();
+                    if !materialized_in_its_consumer {
                         self.lower_node(ctx, &mut lw, i);
                     }
                 }
@@ -2535,23 +2563,31 @@ impl Forest {
                 lw.value[i] = Some(lw.constant(ctx.const_val(c).to_f64()));
                 return;
             }
-            Node::Add(a, b) => {
-                let fused = |x: ExprId| self.fused_into[self.pos(x)] == Some(i as u32);
-                match (fused(a), fused(b)) {
-                    (false, false) => (Kind::Add, &[val(lw, a), val(lw, b)]),
-                    (fa, _) => {
-                        let (f, other) = if fa { (a, b) } else { (b, a) };
-                        match *ctx.node(f) {
-                            Node::Mul(x, y) => {
-                                (Kind::MulAdd, &[val(lw, x), val(lw, y), val(lw, other)])
-                            }
-                            Node::Neg(x) => (Kind::Sub, &[val(lw, other), val(lw, x)]),
-                            _ => unreachable!("only a Mul or a Neg fuses"),
+            Node::Add(a, b) => match self.fused_operand(i, a, b) {
+                None => (Kind::Add, &[val(lw, a), val(lw, b)]),
+                Some((f, other)) => match *ctx.node(f) {
+                    Node::Mul(x, y) => (Kind::MulAdd, &[val(lw, x), val(lw, y), val(lw, other)]),
+                    Node::Neg(x) => (Kind::Sub, &[val(lw, other), val(lw, x)]),
+                    _ => unreachable!("only a Mul or a Neg fuses"),
+                },
+            },
+            Node::Mul(a, b) => match self.fused_operand(i, a, b) {
+                None => (Kind::Mul, &[val(lw, a), val(lw, b)]),
+                Some((r, other)) => {
+                    let Node::Pow(d, n) = *ctx.node(r) else {
+                        unreachable!("only a reciprocal fuses into a product")
+                    };
+                    let divisor = match divisor_power(n) {
+                        Some(1) => val(lw, d),
+                        Some(k) => {
+                            let pure = self.pure[self.pos(r)];
+                            Ref::Value(lw.push(Kind::Powi(k), [val(lw, d)], 1, pure), 0)
                         }
-                    }
+                        None => unreachable!("a fused power is a reciprocal"),
+                    };
+                    (Kind::Div, &[val(lw, other), divisor])
                 }
-            }
-            Node::Mul(a, b) => (Kind::Mul, &[val(lw, a), val(lw, b)]),
+            },
             Node::Neg(a) => (Kind::Neg, &[val(lw, a)]),
             Node::Pow(a, n) => (Kind::Powi(n as i32), &[val(lw, a)]),
             Node::Unary(op, a) => (Kind::Unary(op), &[val(lw, a)]),
@@ -2582,6 +2618,22 @@ impl Forest {
     ) {
         let inst = lw.push(kind, ins, 1, self.pure[i]);
         lw.value[i] = Some(Ref::Value(inst, 0));
+    }
+
+    fn fused_operand(&self, i: usize, a: ExprId, b: ExprId) -> Option<(ExprId, ExprId)> {
+        let fused = |x: ExprId| self.fused_into[self.pos(x)] == Some(i as u32);
+        match (fused(a), fused(b)) {
+            (true, _) => Some((a, b)),
+            (_, true) => Some((b, a)),
+            _ => None,
+        }
+    }
+}
+
+fn divisor_power(n: i64) -> Option<i32> {
+    match n < 0 {
+        true => i32::try_from(n.unsigned_abs()).ok(),
+        false => None,
     }
 }
 
@@ -3838,6 +3890,7 @@ impl Program {
                 Kind::Mul => Op::Mul(o[0], o[1]),
                 Kind::MulAdd => Op::MulAdd(o[0], o[1], o[2]),
                 Kind::Sub => Op::Sub(o[0], o[1]),
+                Kind::Div => Op::Div(o[0], o[1]),
                 Kind::Neg => Op::Neg(o[0]),
                 Kind::Powi(n) => Op::Powi(o[0], n),
                 Kind::Unary(op) => Op::Unary(op, o[0]),

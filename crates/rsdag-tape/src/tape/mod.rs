@@ -64,6 +64,11 @@ pub enum Op {
     MulAdd(u32, u32, u32),
     /// `a - b`, from an `Add` consuming a single-use `Neg`.
     Sub(u32, u32),
+    /// `a / b`, rounded once, from a `Mul` consuming a single-use power
+    /// `b^-k` of its own phase (`b` the power `b^k`). A power that
+    /// something else reads, or that the prolog computes for a product in
+    /// the main phase, stays a value of its own and the product a `Mul`.
+    Div(u32, u32),
     Neg(u32),
     Powi(u32, i32),
     Unary(UnaryOp, u32),
@@ -189,6 +194,7 @@ enum Code {
     Mul,
     MulAdd,
     Sub,
+    Div,
     Neg,
     Powi,
     Unary(UnaryOp),
@@ -257,6 +263,7 @@ impl Interp {
                     Op::Mul(a, b) => ins(Code::Mul, a, b, 0),
                     Op::MulAdd(a, b, c) => ins(Code::MulAdd, a, b, c),
                     Op::Sub(a, b) => ins(Code::Sub, a, b, 0),
+                    Op::Div(a, b) => ins(Code::Div, a, b, 0),
                     Op::Neg(a) => ins(Code::Neg, a, 0, 0),
                     Op::Powi(a, n) => ins(Code::Powi, a, n as u32, 0),
                     Op::Unary(u, a) => ins(Code::Unary(u), a, 0, 0),
@@ -836,6 +843,7 @@ impl Tape {
                 Op::Mul(a, b) => format!("Mul({}, {})", name(a), name(b)),
                 Op::MulAdd(a, b, c) => format!("MulAdd({}, {}, {})", name(a), name(b), name(c)),
                 Op::Sub(a, b) => format!("Sub({}, {})", name(a), name(b)),
+                Op::Div(a, b) => format!("Div({}, {})", name(a), name(b)),
                 Op::Neg(a) => format!("Neg({})", name(a)),
                 Op::Powi(a, n) => format!("Powi({}, {n})", name(a)),
                 Op::Unary(op, a) => format!("Unary({op:?}, {})", name(a)),
@@ -1233,6 +1241,10 @@ impl Tape {
                 Code::Sub => {
                     let (a, b) = (get(x.a), get(x.b));
                     from_fn(|l| a[l] - b[l])
+                }
+                Code::Div => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| a[l] / b[l])
                 }
                 Code::Neg => get(x.a).map(|a| -a),
                 Code::Powi => get(x.a).map(|a| powi_f64(a, x.b as i32)),
@@ -1691,6 +1703,7 @@ impl Tape {
             Op::Add(a, b)
             | Op::Mul(a, b)
             | Op::Sub(a, b)
+            | Op::Div(a, b)
             | Op::Cmp(_, a, b)
             | Op::Binary(_, a, b) => {
                 f(a);
