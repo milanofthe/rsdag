@@ -184,12 +184,10 @@ fn binary_partials<K: Field>(
             };
             let db = if want[1] {
                 let ab = ctx.binary(BinOp::Powf, a, b);
-                // Powf has no ln floor. Use the unguarded base-2 logarithm.
                 let log2 = ctx.unary(UnaryOp::Log2, a);
                 let ln2 = ctx.konst_f64(std::f64::consts::LN_2);
                 let ln = ctx.mul(log2, ln2);
                 let slope = ctx.mul(ab, ln);
-                // At a zero base, the function is constant for b > 0.
                 let zero_base = ctx.cmp(CmpOp::Eq, a, zero);
                 let positive_exponent = ctx.cmp(CmpOp::Gt, b, zero);
                 let constant = ctx.mul(zero_base, positive_exponent);
@@ -215,7 +213,6 @@ fn binary_partials<K: Field>(
             [ctx.one(), db]
         }
         BinOp::Atan2 => {
-            // Normalize first so neither the radius nor its inverse is squared.
             let h = ctx.binary(BinOp::Hypot, a, b);
             let mut partial = |x| {
                 let unit = ctx.div(x, h);
@@ -241,8 +238,6 @@ fn binary_partials<K: Field>(
     }
 }
 
-// The first argument equal to the reduction receives the derivative.
-// A NaN never matches, so a finite extremum always takes precedence.
 fn extremum_masks<K: Field>(ctx: &mut Graph<K>, result: ExprId, args: &[ExprId]) -> Vec<ExprId> {
     let one = ctx.one();
     let mut available = one;

@@ -84,9 +84,6 @@ pub fn binary_f64(op: BinOp, x: f64, y: f64) -> f64 {
     }
 }
 
-// Python derives both results from fmod because x/y can round to the
-// next integer. The quotient after removing the remainder is within
-// rounding error of an integer. Python rounds half ties downward.
 fn divmod(x: f64, y: f64) -> (f64, f64) {
     let mut r = libm::fmod(x, y);
     let mut q = (x - r) / y;

@@ -65,7 +65,6 @@ fn power_uses_the_logarithm_of_the_base_below_the_ln_floor() {
     let y = g.sym("y");
     let f = g.binary(BinOp::Powf, x, y);
     let roots = partials(&mut g, f, "y");
-    // Both logarithms and the base conversion contribute rounding error.
     check(
         &mut g,
         &roots,
@@ -83,8 +82,6 @@ fn atan2_partials_scale_inversely_with_radius() {
     let roots = [partials(&mut g, f, "x"), partials(&mut g, f, "y")].concat();
     for v in [1e-200, 1e200] {
         let d = 0.5 / v;
-        // The radius error enters twice, followed by two divisions
-        // and the rounding of the reference and relative error.
         check(
             &mut g,
             &roots,

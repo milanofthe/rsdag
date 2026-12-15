@@ -705,8 +705,6 @@ impl<K: Field> Graph<K> {
         if !K::is_exact() {
             if let (Some(x), Some(y)) = (self.const_of(a), self.const_of(b)) {
                 let z = binary_f64(op, x.to_f64(), y.to_f64());
-                // F64 constants canonicalize signed zeros. Keep a negative
-                // zero as an operation so its sign survives evaluation.
                 if !z.is_nan() && z.to_bits() != (-0.0_f64).to_bits() {
                     if let Some(v) = K::from_f64(z) {
                         return self.konst(v);
