@@ -414,7 +414,7 @@ fn binary_form<K: Field>(g: &mut Graph<K>, op: BinOp, a: ExprId, b: ExprId) -> E
             let t = g.tanh(b);
             g.binary(op, at_least_one, t)
         }
-        BinOp::Mod => {
+        BinOp::Mod | BinOp::FloorDiv | BinOp::FloorMod => {
             let m = g.ratio(3, 2);
             g.binary(op, a, m)
         }

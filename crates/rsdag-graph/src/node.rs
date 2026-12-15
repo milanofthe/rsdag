@@ -157,6 +157,10 @@ pub enum BinOp {
     /// stream's draws are independent of every other stream's and of the
     /// order they are evaluated in.
     RandStream,
+    /// The quotient of Python's floating-point divmod.
+    FloorDiv,
+    /// The remainder of Python's floating-point divmod.
+    FloorMod,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -412,6 +416,16 @@ pub const BINARY_OPS: &[OpSpec<BinOp>] = &[
         name: "rand_stream",
         smooth: false,
     },
+    OpSpec {
+        op: BinOp::FloorDiv,
+        name: "floordiv",
+        smooth: false,
+    },
+    OpSpec {
+        op: BinOp::FloorMod,
+        name: "floormod",
+        smooth: false,
+    },
 ];
 
 impl BinOp {
@@ -519,7 +533,7 @@ pub enum Node {
     Pow(ExprId, i64),
     /// Elementary unary function.
     Unary(UnaryOp, ExprId),
-    /// Binary function beyond the ring (`Powf`, `Mod`, `Atan2`, `Hypot`).
+    /// Binary function beyond the ring.
     Binary(BinOp, ExprId, ExprId),
     /// Comparison, yielding `1.0`/`0.0`. Used to build region conditions.
     Cmp(CmpOp, ExprId, ExprId),

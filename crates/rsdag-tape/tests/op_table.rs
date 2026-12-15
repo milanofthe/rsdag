@@ -21,7 +21,7 @@ fn tables_line_up_with_the_enums() {
     );
     assert_eq!(
         BINARY_OPS.len(),
-        BinOp::RandStream as usize + 1,
+        BinOp::FloorMod as usize + 1,
         "a binary variant has no row"
     );
 }
