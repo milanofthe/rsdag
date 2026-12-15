@@ -70,16 +70,67 @@ pub(crate) const OUTPUT_BLOCK: usize = 8192;
 
 /// The instances that a batched call of an interpreted body runs side by
 /// side in the lanes of one pass over its ops (`Tape::main_batch`). The
-/// call runs blocks of sixteen while more than eight instances are left,
-/// and the spare lanes of the last such block stay idle. Fewer instances
-/// run in a block of eight, four or two, and a single one runs alone. A
-/// pass costs the dispatch of each op once for the whole block, and the
-/// narrower blocks keep the slots of the lanes in the near caches.
+/// call runs blocks of sixteen while more than eight instances are left.
+/// Fewer instances run in a block of eight, four or two, and a single one
+/// runs alone. A pass costs the dispatch of each op once for the whole
+/// block, and the narrower blocks keep the slots of the lanes in the near
+/// caches. The spare lanes of a block that is not full hold copies of its
+/// last instance. `eval_many` runs the same blocks, but in a block that is
+/// not full a function call, a reduction and a dot product run over the
+/// instances only, and only the inputs of the spare lanes are copied; the
+/// ops whose lanes vectorise, integer powers and the inline unary ops run
+/// over all lanes. The copies keep the values the vectorised ops compute
+/// on, and with them the time of a batch, independent of what the thread's
+/// scratch held before: on the Threadripper pinned to one core (21 to 31
+/// rounds), spare lanes left holding subnormals made a BJT body take 1.29
+/// to 1.40 times as long at 5 of 8 and 9 of 16 instances, a 115-op program
+/// 1.06 to 1.11 and a PSP103 body 1.00; with the copies every such ratio is
+/// 1.00. Batched bodies do not bound their lane-by-lane ops: compiled
+/// apart, the bounded block took 1.04 to 1.05 of main on the BSIM4 bodies
+/// at 9 of 16 instances and 1.02 to 1.03 at 3 of 4 (21 rounds), while the
+/// same blocks through the unbounded code took 0.96, with the cause in the
+/// generated code not found.
+///
+/// The rule rests on the cost of a pass, measured on a Threadripper 9980X
+/// pinned to a preferred core at 4.65 to 5.3 GHz, three rounds. Per op, a
+/// pass costs a part that does not depend on the block size (0.6 to 0.7 ns
+/// on chains of additions and multiplications) and a part per lane: 0.22 to
+/// 0.25 ns for an addition or a multiplication, 1.1 for an exponential, 1.3
+/// for a logarithm, which vectorise, and 6.7 for a sine, 5.0 for a
+/// hyperbolic tangent, 6.9 for a sum of four and 3.4 for a dot product of
+/// two, which run lane by lane. Moving an instance's values in and out of a
+/// block takes about 0.6 ns per value. A spare lane of a lane-by-lane op
+/// therefore costs about as much as the op once more in a second pass, and
+/// a spare lane of a vectorised op a fraction of it. Relative to blocks of
+/// the next size whose spare lanes compute every op, exact blocks of
+/// sixteen, eight, four, two and one take a median of 1.91 times as long
+/// (up to 3.5) on the PSP103, BSIM4 and BJT bodies at three to fifteen
+/// odd instances, where the last instance runs alone at the full cost of a
+/// pass, but 0.56 to 0.88 times on programs dominated by sums and dot
+/// products at nine and eleven instances. Blocks of the next size whose
+/// spare lanes skip the lane-by-lane ops take a median of 1.00 times the
+/// better of the two over 741 rows of 57 programs from two to twenty-four
+/// instances (10 to 90 percent of the rows 0.90 to 1.08, which is the
+/// spread of full blocks, where the code is the same).
 /// Measured on a Ryzen 9 9900X as the time per instance in the main phases
 /// relative to one instance at a time, a PSP103 body of nine instances
 /// takes 0.15 in one block of sixteen, a BSIM4 body of four instances takes
 /// 0.17 in a block of four, and of two instances 0.31 in a block of two. A
-/// block of sixty-four is slower than a block of sixteen.
+/// block of sixty-four is slower than a block of sixteen. `eval_many` of a
+/// tape without a call or a kernel runs its instances in the same blocks
+/// where its ops outnumber the inputs it reads and the outputs it writes.
+/// On one thread of the Threadripper pinned to one core (seven interleaved
+/// rounds with a byte copy of the binary, the median of the per-round
+/// ratios), the blocks take 0.64 to 0.85 of the time per instance of one
+/// instance at a time at two to 1024 instances of the `rsdag_synth`
+/// programs of 123 to 558 ops, 0.30 to 0.61 from 2913 ops on, and 0.12 to
+/// 0.55 on the BJT, BSIM4 and PSP103 bodies of SANE's circuits. A program
+/// of 7 ops that reads 8 inputs and writes 4 outputs took 1.21 and 1.10 in
+/// blocks at two and three instances and runs one instance at a time; one
+/// of 17 ops took 0.96. On an EPYC-Milan virtual machine with 1024
+/// instances, fixed blocks of thirty-two take 0.91 to 1.06 of the time of blocks of sixteen, and
+/// blocks of sixty-four take 0.78 to 0.91 on the synthetic programs but
+/// 1.28 on a device body.
 pub(crate) const LANES_WIDE: usize = 16;
 /// See [`LANES_WIDE`].
 pub(crate) const LANES_MID: usize = 8;

@@ -19,3 +19,11 @@ jobs:
       - run: cargo clippy --workspace --exclude rsdag-py --all-targets --features 'rsdag-graph/serde' -- -D warnings
       - name: Test with rsprobe recording
         run: cargo test --workspace --exclude rsdag-py --features 'rsdag-graph/serde rsprobe/on'
+  aarch64:
+    runs-on: [self-hosted, falllow, cpu-16, mem-16]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -q && apt-get install -y -q gcc-aarch64-linux-gnu qemu-user
+      - run: rustup target add aarch64-unknown-linux-gnu --toolchain stable
+      - run: sh scripts/aarch64.sh

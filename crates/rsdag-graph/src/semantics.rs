@@ -412,6 +412,16 @@ pub fn powi_f64(x: f64, n: i32) -> f64 {
     }
 }
 
+/// Whether [`unary_f64`] computes `op` with inline arithmetic (the
+/// reference exponential and logarithm, the square root, the absolute
+/// value and the sign) rather than a call into a library routine.
+pub fn unary_is_arithmetic(op: UnaryOp) -> bool {
+    matches!(
+        op,
+        UnaryOp::Exp | UnaryOp::Ln | UnaryOp::Sqrt | UnaryOp::Abs | UnaryOp::Sign
+    )
+}
+
 /// Evaluate a unary op on a real argument. Single source of truth shared by
 /// constant folding and every backend of `rsdag-tape`.
 ///
