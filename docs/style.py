@@ -6,8 +6,9 @@ page alike: grey ink, one blue accent. The cards are pages of their own,
 black on white with the same blue.
 """
 
-BLUE, ORANGE, GREEN = "#4f86c6", "#d9822b", "#4f9d5f"
-GREY = "#8b8b8b"
+# The README figures use the RSLAB benchmark palette.
+BLUE, AMBER, GREEN = "#3b82f6", "#f59e0b", "#22c55e"
+GREY = "#808080"
 BLACK, WHITE = "#000000", "#ffffff"
-FONT = ["Arial", "DejaVu Sans"]
-MONO = ["Consolas", "DejaVu Sans Mono"]
+FONT = ["DejaVu Sans", "sans-serif"]
+MONO = ["DejaVu Sans Mono", "monospace"]

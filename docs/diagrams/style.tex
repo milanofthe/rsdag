@@ -1,9 +1,12 @@
-% The diagrams' shared preamble: Latin Modern, grey ink and one blue
+% The diagrams' shared preamble: sans serif, grey ink and one blue
 % accent on a transparent page. make.py writes colors.tex from
 % docs/style.py.
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
 \usepackage{amsmath}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{sansmath}
+\sansmath
 \usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
 \input{colors}
 \tikzset{
