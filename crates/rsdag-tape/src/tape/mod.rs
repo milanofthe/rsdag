@@ -65,8 +65,9 @@ pub enum Op {
     /// `a - b`, from an `Add` consuming a single-use `Neg`.
     Sub(u32, u32),
     /// `a / b`, rounded once, from a `Mul` consuming a single-use power
-    /// `b^-k` (`b` the power `b^k`). A power that something else reads
-    /// stays shared and the product rounds twice, as `Mul` does.
+    /// `b^-k` of its own phase (`b` the power `b^k`). A power that
+    /// something else reads, or that the prolog computes for a product in
+    /// the main phase, stays a value of its own and the product a `Mul`.
     Div(u32, u32),
     Neg(u32),
     Powi(u32, i32),

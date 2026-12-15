@@ -4,7 +4,7 @@
 //! Five passes, each reading only what the ones before it produced:
 //!
 //! 1. [`Forest::analyze`]: reachability, purity for the prolog split, use
-//!    counts and the dispatch fusions (`MulAdd`, `Sub`).
+//!    counts and the dispatch fusions (`MulAdd`, `Sub`, `Div`).
 //! 2. [`Forest::lower`]: one [`Inst`] per node, or one per *kernel*: the
 //!    calls of a function with distinct argument lists at one call depth
 //!    are one batched call, the row dots of one vector one matrix-vector
@@ -198,8 +198,10 @@ fn finish(mut program: Program, pure_inputs: Option<&[bool]>, n_inputs: usize) -
 /// same roots (its residuals; with its Jacobian; with its charges) are views
 /// of one program rather than compilations of their own. A view takes the
 /// instructions its roots reach, its calls computing only the outputs it
-/// reads, and is scheduled and given slots alone; it computes what
-/// [`Tape::compile`] of its roots computes, value for value.
+/// reads, and is scheduled and given slots alone. It computes its roots
+/// with the operations lowered for all of them: a quotient whose
+/// reciprocal another root reads is a product, so a view and
+/// [`Tape::compile`] of its roots alone may differ in the last bits.
 pub struct Lowered {
     program: Program,
     roots: Vec<ExprId>,
@@ -1588,16 +1590,18 @@ impl Forest {
         }
         // https://github.com/milanofthe/rsdag/issues/241
         let mut fused_into: Vec<Option<u32>> = vec![None; m];
-        let single_use = |px: usize, fused: &[Option<u32>]| {
-            !is_root[px] && uses[px] == 1 && fused[px].is_none()
-        };
+        let single_use =
+            |px: usize, fused: &[Option<u32>]| !is_root[px] && uses[px] == 1 && fused[px].is_none();
         for (i, id) in base.iter().enumerate() {
             let at = i as u32;
             match *ctx.node(*id) {
                 Node::Mul(a, b) => {
+                    // A reciprocal that the prolog computes once is read by
+                    // a product in the main phase, not divided there anew.
                     let reciprocal = |x: ExprId, fused: &[Option<u32>]| {
                         matches!(*ctx.node(x), Node::Pow(_, n) if divisor_power(n).is_some())
                             && single_use(bp(x), fused)
+                            && pure[bp(x)] == pure[i]
                     };
                     if reciprocal(b, &fused_into) {
                         fused_into[bp(b)] = Some(at);
