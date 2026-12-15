@@ -6,6 +6,14 @@ forward and reverse differentiation, a flat instruction tape split into a
 per-parameter prolog and a per-iteration main phase, an interpreter, and
 a native code backend for AArch64 and x86-64.
 
+For a diode, the prolog computes `k` when the model parameters change.
+At each voltage, the current and its derivative share one exponential.
+
+![The diode current and its derivative share the exponential and the prolog result.](docs/diagrams/diode.svg)
+
+<details>
+<summary>Compiler pipeline and solver loop</summary>
+
 ![Pipeline](docs/diagrams/pipeline.svg)
 
 A simulator's model through rsdag: roles order the inputs, the residuals
@@ -15,6 +23,8 @@ loop factors the Jacobian with a sparse LU library, drives the program and
 handles the events its guards report.
 
 ![Solver path](docs/diagrams/solver_path.svg)
+
+</details>
 
 Licensed under the [GNU Affero General Public License v3.0](LICENSE): free to
 use, modify and distribute, including commercially, as long as the source of

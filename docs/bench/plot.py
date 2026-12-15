@@ -10,6 +10,8 @@ import csv
 import os
 import sys
 from collections import namedtuple
+from io import StringIO
+from pathlib import Path
 
 import matplotlib
 
@@ -23,11 +25,11 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 sys.path.insert(0, os.path.join(HERE, ".."))
-from style import BLUE, FONT, GREEN, GREY, ORANGE  # noqa: E402
+from style import AMBER, BLUE, FONT, GREEN, GREY  # noqa: E402
 
 STYLE = {
     "font.family": FONT,
-    "font.size": 10,
+    "font.size": 11,
     "axes.spines.top": False,
     "axes.spines.right": False,
     "axes.grid": True,
@@ -35,6 +37,7 @@ STYLE = {
     "grid.alpha": 0.25,
     "grid.linewidth": 0.6,
     "svg.fonttype": "none",
+    "svg.hashsalt": "rsdag",
     "figure.facecolor": "none",
     "axes.facecolor": "none",
     "savefig.transparent": True,
@@ -69,15 +72,18 @@ def key(fig, colors, styles, y=-0.06):
 def save(fig, name):
     """`name`.svg and `name`.png, both on a transparent background."""
     fig.tight_layout()
-    for ext, opts in (("svg", {}), ("png", {"dpi": 200})):
-        fig.savefig(os.path.join(HERE, f"{name}.{ext}"), bbox_inches="tight", **opts)
+    svg = StringIO()
+    fig.savefig(svg, format="svg", bbox_inches="tight", metadata={"Date": None})
+    trimmed_svg = "\n".join(line.rstrip() for line in svg.getvalue().splitlines())
+    (Path(HERE) / f"{name}.svg").write_text(trimmed_svg + "\n", encoding="utf-8")
+    fig.savefig(Path(HERE) / f"{name}.png", dpi=200, bbox_inches="tight")
     plt.close(fig)
 
 
 def ops():
     r = rows("ops.csv")
     fig, (a, b) = plt.subplots(1, 2, figsize=(7.6, 3.0))
-    for vocab, color in (("ring", BLUE), ("elementary", ORANGE), ("full", GREEN)):
+    for vocab, color in (("ring", BLUE), ("elementary", AMBER), ("full", GREEN)):
         sel = [x for x in r if x["vocab"] == vocab]
         n = [int(x["ops"]) for x in sel]
         a.plot(n, [float(x["interp_ns_per_op"]) for x in sel], "o--", color=color, ms=4, label=f"{vocab}, interpreter")
@@ -90,7 +96,7 @@ def ops():
     b.set_xscale("log")
     b.set_xlabel("ops in the program"); b.set_ylabel("ns per op")
     b.set_title("Compile")
-    key(fig, (("ring", BLUE), ("elementary", ORANGE), ("full", GREEN)),
+    key(fig, (("ring", BLUE), ("elementary", AMBER), ("full", GREEN)),
         (("native", "-", "o"), ("interpreter, tape", "--", "o")))
     save(fig, "ops")
 
@@ -98,7 +104,7 @@ def ops():
 def dense():
     r = rows("dense.csv")
     fig, a = plt.subplots(1, 1, figsize=(4.6, 3.2))
-    kernels = (("gemv", BLUE), ("gemm", ORANGE), ("solve", GREEN))
+    kernels = (("gemv", BLUE), ("gemm", AMBER), ("solve", GREEN))
     for kernel, color in kernels:
         sel = [x for x in r if x["kernel"] == kernel]
         a.plot([int(x["n"]) for x in sel], [float(x["gflops"]) for x in sel], "o-", color=color, ms=4)
@@ -115,7 +121,7 @@ def matrices():
     solves batched), per instance, interpreted and native."""
     r = rows("matrices.csv")
     fig, axes = plt.subplots(1, 2, figsize=(7.6, 3.2), sharey=True)
-    kinds = (("gemv", "A x", BLUE), ("gemm", "A B", ORANGE), ("solve", "A \\ b", GREEN))
+    kinds = (("gemv", "A x", BLUE), ("gemm", "A B", AMBER), ("solve", "A \\ b", GREEN))
     for a, (count, title) in zip(axes, (("1", "One instance"), ("16", "Sixteen instances"))):
         for kind, _, color in kinds:
             sel = [x for x in r if x["kind"] == kind and x["instances"] == count]
@@ -139,7 +145,7 @@ def hierarchy():
     n = [int(x["n"]) for x in r]
     fig, a = plt.subplots(1, 1, figsize=(4.6, 3.2))
     stages = (("calls", GREY, ("build_ms",)), ("Jacobian", BLUE, ("jacobian_ms",)),
-              ("x' = 0, specialized", ORANGE, ("substitute_ms", "specialize_ms")),
+              ("x' = 0, specialized", AMBER, ("substitute_ms", "specialize_ms")),
               ("program", GREEN, ("program_ms",)))
     for label, color, cols in stages:
         ms = [sum(float(x[c]) for c in cols) for x in r]
@@ -148,7 +154,7 @@ def hierarchy():
     a.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     a.set_xlabel("circuit nodes in the body (one instance)"); a.set_ylabel("ms")
     a.set_title("A wide body, called once")
-    a.legend(fontsize=8, frameon=False)
+    fig.legend(loc="upper center", bbox_to_anchor=(0.5, 0), ncol=2, fontsize=9, frameon=False)
     save(fig, "hierarchy")
 
 
@@ -182,13 +188,13 @@ def modules():
         ("rsdag", BLUE, False, None,
          ours_col("call_f_native_us"), ours_col("call_j_native_us"),
          ours_col("setup_f_native_s", ms), ours_col("setup_j_native_s", ms)),
-        ("CasADi", ORANGE, False, None,
+        ("CasADi", AMBER, False, None,
          other_col(cas_in, "call_f_us"), other_col(cas_in, "call_j_us"),
          other_col(cas_in, "setup_f_s", ms), other_col(cas_in, "setup_j_s", ms)),
         ("rsdag", BLUE, True, None,
          ours_col("call_f_folded_us"), ours_col("call_j_folded_us"),
          ours_col("setup_f_folded_s", ms), ours_col("setup_j_folded_s", ms)),
-        ("CasADi", ORANGE, True, None,
+        ("CasADi", AMBER, True, None,
          other_col(cas, "call_f_us"), other_col(cas, "call_j_us"),
          other_col(cas, "setup_f_s", ms), other_col(cas, "setup_j_s", ms)),
         ("JAX", GREEN, True, None,
@@ -222,7 +228,7 @@ def modules():
         a.grid(axis="x", visible=False)
     axes[0, 0].set_ylabel("microseconds")
     axes[1, 0].set_ylabel("milliseconds")
-    key(fig, (("rsdag", BLUE), ("CasADi", ORANGE), ("JAX", GREEN)), (), y=-0.015)
+    key(fig, (("rsdag", BLUE), ("CasADi", AMBER), ("JAX", GREEN)), (), y=-0.015)
     fig.legend(handles=[Patch(fc="none", ec=GREY, lw=1.2, label="parameters as inputs"),
                         Patch(fc=GREY, ec=GREY, label="parameters as constants"),
                         Patch(fc="none", ec=GREY, lw=1.2, hatch="////", label="rsdag interpreter"),

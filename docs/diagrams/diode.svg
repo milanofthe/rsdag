@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460" role="img" aria-labelledby="title desc">
+  <title id="title">Diode current and conductance in one program</title>
+  <desc id="desc">The prolog computes k once per parameter binding. Each iteration computes E from voltage v and k. The current and its derivative share E, and the derivative also reads k.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="5" markerHeight="5" refX="5" refY="2.5" orient="auto">
+      <path d="M0 0L5 2.5L0 5Z" fill="#808080"/>
+    </marker>
+  </defs>
+  <path d="M32 160H768" stroke="#808080" stroke-width="3" stroke-opacity="0.55" stroke-dasharray="7 7"/>
+  <g stroke-width="3">
+    <rect x="38" y="58" width="316" height="72" fill="#3b82f6" fill-opacity="0.08" stroke="#3b82f6"/>
+    <rect x="38" y="278" width="316" height="72" fill="#06b6d4" fill-opacity="0.08" stroke="#06b6d4"/>
+    <rect x="466" y="206" width="300" height="82" fill="#808080" fill-opacity="0.08" stroke="#808080"/>
+    <rect x="466" y="344" width="300" height="82" fill="#808080" fill-opacity="0.08" stroke="#808080"/>
+  </g>
+  <g stroke="#808080" stroke-width="3" fill="none" marker-end="url(#arrow)">
+    <path d="M228 131V276"/>
+    <path d="M355 94H604Q616 94 616 106V204"/>
+    <path d="M355 314H395Q407 314 407 302V259Q407 247 419 247H464"/>
+    <path d="M355 314H395Q407 314 407 326V373Q407 385 419 385H464"/>
+  </g>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="24" fill="#808080">
+    <text x="38" y="38">Once per parameter binding</text>
+    <text x="38" y="201">Per iteration</text>
+    <g font-size="28" text-anchor="middle">
+      <text x="196" y="103">k = 1 / (n V<tspan dy="6" font-size="20">T</tspan><tspan dy="-6">)</tspan></text>
+      <text x="196" y="323">E = exp(k v)</text>
+      <text x="616" y="256">dI/dv = I<tspan dy="6" font-size="20">s</tspan><tspan dy="-6"> k E</tspan></text>
+      <text x="616" y="394">I = I<tspan dy="6" font-size="20">s</tspan><tspan dy="-6"> (E - 1)</tspan></text>
+    </g>
+  </g>
+</svg>
