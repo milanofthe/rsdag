@@ -73,36 +73,29 @@ fn abs(x: &Q) -> Q {
     }
 }
 
-/// The unit roundoff `2^-53`.
 fn unit() -> Q {
     Q::from_ratio(1, 1 << 53)
 }
 
-/// Half the smallest subnormal, the error of a product that underflows.
 fn eta() -> Q {
     Q::from_f64(f64::from_bits(1)).expect("a finite value") * Q::from_ratio(1, 2)
 }
 
-/// `gamma_n = n u / (1 - n u)`, the relative error of `n` roundings.
 fn gamma(n: usize) -> Q {
     let nu = q(n as i64) * unit();
     nu.clone() / (Q::one() - nu)
 }
 
-/// `|v| + e`, the largest magnitude of a value within the bound.
 fn magnitude(r: &Reference) -> Q {
     abs(&r.exact) + &r.bound
 }
 
-/// The reference, or `None` where a value within the bound may overflow.
 fn finite(exact: Q, bound: Q) -> Option<Reference> {
     let max = Q::from_f64(f64::MAX).expect("a finite value");
     let r = Reference { exact, bound };
     (magnitude(&r) < max).then_some(r)
 }
 
-/// A product of the operands' magnitudes, at least one each: what an
-/// underflow of a partial product can be multiplied by afterwards.
 fn spread<'a>(ops: impl IntoIterator<Item = &'a Reference>) -> Q {
     ops.into_iter().fold(Q::one(), |p, r| {
         let m = magnitude(r);
@@ -114,8 +107,6 @@ fn spread<'a>(ops: impl IntoIterator<Item = &'a Reference>) -> Q {
     })
 }
 
-/// The exact product and the bound of `n` operands multiplied with `n - 1`
-/// roundings in any order.
 fn product(ops: &[&Reference]) -> Option<Reference> {
     let exact = ops.iter().fold(Q::one(), |p, r| p * &r.exact);
     let reach = ops.iter().fold(Q::one(), |p, r| p * magnitude(r));
@@ -125,8 +116,6 @@ fn product(ops: &[&Reference]) -> Option<Reference> {
     finite(exact, propagated + gamma(roundings) * reach + underflows)
 }
 
-/// `b^k`, `k > 0`, by squaring: `floor(log2 k)` squarings and one product
-/// per further set bit.
 fn power(b: &Reference, k: u64) -> Option<Reference> {
     let exact = b.exact.powi(k as i64)?;
     let reach = magnitude(b).powi(k as i64)?;
@@ -141,7 +130,6 @@ fn power(b: &Reference, k: u64) -> Option<Reference> {
     finite(exact, propagated + gamma(roundings) * reach + underflows)
 }
 
-/// `1 / d`, rounded once, where the bound keeps `d` from zero.
 fn reciprocal(d: &Reference) -> Option<Reference> {
     let m = abs(&d.exact);
     if d.bound >= m {
@@ -153,8 +141,6 @@ fn reciprocal(d: &Reference) -> Option<Reference> {
     finite(exact, propagated + rounding)
 }
 
-/// Whether `a op b` holds for every pair within the bounds, `None` where
-/// the bounds admit both answers.
 fn decide(op: CmpOp, a: &Reference, b: &Reference) -> Option<bool> {
     let gap = a.exact.clone() - &b.exact;
     let slack = a.bound.clone() + &b.bound;
@@ -272,9 +258,6 @@ fn node<K: Field>(
     }
 }
 
-/// The exact sum and the bound of `n` terms added with `n - 1` roundings in
-/// any order. A sum does not underflow: a sum of doubles that lands below
-/// the normal range is exact.
 fn sum(ops: &[&Reference]) -> Option<Reference> {
     let exact = ops.iter().fold(Q::zero(), |s, r| s + &r.exact);
     let propagated = ops.iter().fold(Q::zero(), |s, r| s + &r.bound);

@@ -1596,12 +1596,11 @@ impl Forest {
             let at = i as u32;
             match *ctx.node(*id) {
                 Node::Mul(a, b) => {
-                    // A reciprocal that the prolog computes once is read by
-                    // a product in the main phase, not divided there anew.
+                    let in_the_phase_of_the_product = |px: usize| pure[px] == pure[i];
                     let reciprocal = |x: ExprId, fused: &[Option<u32>]| {
                         matches!(*ctx.node(x), Node::Pow(_, n) if divisor_power(n).is_some())
                             && single_use(bp(x), fused)
-                            && pure[bp(x)] == pure[i]
+                            && in_the_phase_of_the_product(bp(x))
                     };
                     if reciprocal(b, &fused_into) {
                         fused_into[bp(b)] = Some(at);

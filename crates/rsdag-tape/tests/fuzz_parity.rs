@@ -2,6 +2,14 @@
 //! arena, a split tape its expression, a specialization like the choice it
 //! froze, and a symbolic derivative like a finite difference.
 //!
+//! A split tape and an unsplit one may round a quotient differently (a
+//! reciprocal that the prolog computes is read by a product in the main
+//! phase), so each is checked against the exact value of the expression
+//! within the error bound of its operations ([`common::reference`]). Where
+//! the expression has no reciprocal, both run the same operations and agree
+//! bit for bit, and the main phase after one prolog is the split tape run
+//! whole, bit for bit.
+//!
 //! The programs come from `rsdag_synth`, so every backend's parity suite
 //! draws from the same population and a new op is covered here the moment it
 //! is drawable there.
@@ -124,13 +132,6 @@ fn tape_matches_arena_sweep_bit_exact() {
     assert_eq!(mismatches, 0, "tape vs arena sweep diverged");
 }
 
-/// A split tape and an unsplit one of the same expression may round its
-/// quotients differently (a reciprocal that the prolog computes is read by a
-/// product, not divided anew), so each is checked against the exact value
-/// of the expression within the error bound of its operations
-/// ([`common::reference`]). Where the expression has no reciprocal, both run
-/// the same operations and agree bit for bit. The main phase run after one
-/// prolog is the split tape run whole, bit for bit, on every pass.
 #[test]
 fn a_split_tape_evaluates_its_expression_over_main_passes_of_one_prolog() {
     let (mut against_reference, mut bit_for_bit) = (0, 0);
