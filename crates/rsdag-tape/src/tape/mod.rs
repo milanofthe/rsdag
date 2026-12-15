@@ -631,6 +631,13 @@ pub trait Program: Send + Sync {
     /// at its backend's rate, what a section of evaluations is worth on a
     /// lent pool ([`eval_many`](Self::eval_many)).
     fn cost(&self) -> rspool::Work<'_>;
+    /// The most instances [`eval_many_into`](Self::eval_many_into) runs
+    /// side by side in one block: one where the instances run one after
+    /// the other. A range of [`eval_many`](Self::eval_many) holds up to as
+    /// many.
+    fn widest_block(&self) -> usize {
+        1
+    }
     /// [`eval_into`](Program::eval_into) over `Vec`s: `work` grown to
     /// [`work_len`](Self::work_len) (never shrunk or cleared, so a state a
     /// prolog left stays) and `out` sized to [`out_len`](Self::out_len).
@@ -667,9 +674,13 @@ pub trait Program: Send + Sync {
     }
     /// [`eval_many_into`](Self::eval_many_into) of the `inputs.len() /
     /// stride` instances, `out` sized to their outputs: instances share
-    /// nothing, so ranges of them run on as many threads of the lent pool as
-    /// their [`cost`](Self::cost) is worth, each over a work buffer of its
-    /// thread's, and serially on the calling thread where none is lent. The
+    /// nothing, so ranges of them run on as many threads of the lent pool
+    /// as their [`cost`](Self::cost) is worth, each over a work buffer of
+    /// its thread's, and serially on the calling thread where none is lent.
+    /// The ranges are handed out in groups of instances, a group the share
+    /// of one of these threads up to the
+    /// [`widest_block`](Self::widest_block), so that a thread runs its
+    /// instances side by side and a long batch runs in whole blocks. The
     /// outputs are those of the serial form, bit for bit, at any width. A
     /// batch of identical devices, a parameter sweep or an ensemble is this.
     /// Once `out` and the threads' buffers have their size, nothing is
@@ -682,8 +693,13 @@ pub trait Program: Send + Sync {
             return;
         }
         let work = rspool::Work::ns(n as f64 * self.cost().time());
-        rspool::chunks_mut(out, n_out, work, |i, dst| {
-            let ins = &inputs[i * stride..(i + dst.len() / n_out) * stride];
+        let group = match self.widest_block() {
+            0 | 1 => 1,
+            block => n.div_ceil(work.width(n)).min(block),
+        };
+        rspool::chunks_mut(out, group * n_out, work, |g, dst| {
+            let first = g * group;
+            let ins = &inputs[first * stride..(first + dst.len() / n_out) * stride];
             rsdag_graph::scratch::with_len(self.work_len(), 0.0, |work| {
                 self.eval_many_into(ins, stride, work, dst)
             });
@@ -760,13 +776,18 @@ impl Program for Tape {
     fn cost(&self) -> rspool::Work<'_> {
         rspool::Work::of(self.n_ops() as f64, &INTERPRETED_OP_RATE)
     }
+    fn widest_block(&self) -> usize {
+        // https://github.com/milanofthe/rsdag/issues/241
+        let values_moved_per_instance = self.interp.inputs_read_len + self.out_len();
+        match self.n_ops() > values_moved_per_instance {
+            true => self.batch_lanes(),
+            false => 1,
+        }
+    }
     fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         let n_out = self.out_len();
-        // https://github.com/milanofthe/rsdag/issues/241
-        let values_moved_per_instance = self.interp.inputs_read_len + n_out;
-        let ops_outnumber_values_moved = self.n_ops() > values_moved_per_instance;
         match instance_count(inputs, stride, n_out, out) {
-            n if n > 1 && self.batch_lanes() > 1 && ops_outnumber_values_moved => {
+            n if n > 1 && self.widest_block() > 1 => {
                 let at = Instances::first(n, stride, 0);
                 self.outputs_batch::<true>(0..self.ops.len(), inputs, None, out, n_out, &at)
             }
