@@ -184,32 +184,44 @@ fn binary_partials<K: Field>(
             };
             let db = if want[1] {
                 let ab = ctx.binary(BinOp::Powf, a, b);
-                let ln = ctx.ln(a);
-                ctx.mul(ab, ln)
+                let log2 = ctx.unary(UnaryOp::Log2, a);
+                let ln2 = ctx.konst_f64(std::f64::consts::LN_2);
+                let ln = ctx.mul(log2, ln2);
+                let slope = ctx.mul(ab, ln);
+                let zero_base = ctx.cmp(CmpOp::Eq, a, zero);
+                let positive_exponent = ctx.cmp(CmpOp::Gt, b, zero);
+                let constant = ctx.mul(zero_base, positive_exponent);
+                ctx.select(constant, zero, slope)
             } else {
                 zero
             };
             [da, db]
         }
-        BinOp::Mod => {
+        BinOp::FloorDiv => [zero, zero],
+        BinOp::Mod | BinOp::FloorMod => {
             let db = if want[1] {
-                let q = ctx.div(a, b);
-                let t = ctx.unary(UnaryOp::Trunc, q);
-                ctx.neg(t)
+                let quotient = if op == BinOp::FloorMod {
+                    ctx.floordiv(a, b)
+                } else {
+                    let q = ctx.div(a, b);
+                    ctx.unary(UnaryOp::Trunc, q)
+                };
+                ctx.neg(quotient)
             } else {
                 zero
             };
             [ctx.one(), db]
         }
         BinOp::Atan2 => {
-            let a2 = ctx.mul(a, a);
-            let b2 = ctx.mul(b, b);
-            let s = ctx.add(a2, b2);
-            let r = ctx.recip(s);
-            let da = if want[0] { ctx.mul(b, r) } else { zero };
+            let h = ctx.binary(BinOp::Hypot, a, b);
+            let mut partial = |x| {
+                let unit = ctx.div(x, h);
+                ctx.div(unit, h)
+            };
+            let da = if want[0] { partial(b) } else { zero };
             let db = if want[1] {
-                let ar = ctx.mul(a, r);
-                ctx.neg(ar)
+                let d = partial(a);
+                ctx.neg(d)
             } else {
                 zero
             };
@@ -224,6 +236,20 @@ fn binary_partials<K: Field>(
         }
         BinOp::RandStream => [zero, zero],
     }
+}
+
+fn extremum_masks<K: Field>(ctx: &mut Graph<K>, result: ExprId, args: &[ExprId]) -> Vec<ExprId> {
+    let one = ctx.one();
+    let mut available = one;
+    args.iter()
+        .map(|&x| {
+            let equal = ctx.cmp(CmpOp::Eq, x, result);
+            let mask = ctx.mul(available, equal);
+            let different = ctx.sub(one, equal);
+            available = ctx.mul(available, different);
+            mask
+        })
+        .collect()
 }
 
 fn cofactors<K: Field>(
@@ -444,19 +470,10 @@ fn tangent<K: Field>(
             }
             ReduceOp::Min | ReduceOp::Max => {
                 let args = ctx.args(l).to_vec();
-                let strictly_more_extreme = if op == ReduceOp::Max {
-                    CmpOp::Gt
-                } else {
-                    CmpOp::Lt
-                };
-                let mut m = args[0];
-                let mut dm = d(args[0]);
-                for &a in &args[1..] {
-                    let a_replaces_extremum = ctx.cmp(strictly_more_extreme, a, m);
-                    dm = ctx.select(a_replaces_extremum, d(a), dm);
-                    m = ctx.reduce(op, vec![m, a]);
-                }
-                dm
+                let masks = extremum_masks(ctx, e, &args);
+                args.iter()
+                    .zip(masks)
+                    .fold(zero, |acc, (&x, mask)| ctx.select(mask, d(x), acc))
             }
         },
         Node::Dot(l) => {
@@ -1210,35 +1227,11 @@ fn sweep_node<K: Field>(
                 }
                 ReduceOp::Min | ReduceOp::Max => {
                     let args = ctx.args(l).to_vec();
-                    let strictly_more_extreme = if op == ReduceOp::Max {
-                        CmpOp::Gt
-                    } else {
-                        CmpOp::Lt
-                    };
-                    let n = args.len();
-                    let mut m = args[0];
-                    let mut replaces_extremum = Vec::with_capacity(n.saturating_sub(1));
-                    for &x in &args[1..] {
-                        let c = ctx.cmp(strictly_more_extreme, x, m);
-                        replaces_extremum.push(c);
-                        m = ctx.reduce(op, vec![m, x]);
-                    }
-                    let one = ctx.one();
-                    let mut none_later_replaces = one;
-                    for i in (0..n).rev() {
-                        if act(args[i]) {
-                            let c_i = if i == 0 {
-                                one
-                            } else {
-                                replaces_extremum[i - 1]
-                            };
-                            let is_extremum = ctx.mul(c_i, none_later_replaces);
-                            let t = ctx.select(is_extremum, a_bar, zero);
-                            adj.push(at(args[i]), t, true);
-                        }
-                        if i > 0 {
-                            let not_c = ctx.sub(one, replaces_extremum[i - 1]);
-                            none_later_replaces = ctx.mul(none_later_replaces, not_c);
+                    let masks = extremum_masks(ctx, e, &args);
+                    for (&x, mask) in args.iter().zip(masks) {
+                        if act(x) {
+                            let t = ctx.select(mask, a_bar, zero);
+                            adj.push(at(x), t, true);
                         }
                     }
                 }

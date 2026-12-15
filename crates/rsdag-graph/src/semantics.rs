@@ -76,10 +76,32 @@ pub fn binary_f64(op: BinOp, x: f64, y: f64) -> f64 {
     match op {
         BinOp::Powf => libm::pow(x, y),
         BinOp::Mod => libm::fmod(x, y),
+        BinOp::FloorDiv => divmod(x, y).0,
+        BinOp::FloorMod => divmod(x, y).1,
         BinOp::Atan2 => libm::atan2(x, y),
         BinOp::Hypot => libm::hypot(x, y),
         BinOp::RandStream => rand_stream(x, y),
     }
+}
+
+fn divmod(x: f64, y: f64) -> (f64, f64) {
+    let mut r = libm::fmod(x, y);
+    let mut q = (x - r) / y;
+    if r == 0.0 {
+        r = 0.0_f64.copysign(y);
+    } else if r.is_sign_negative() != y.is_sign_negative() {
+        r += y;
+        q -= 1.0;
+    }
+    let floor = q.floor();
+    let quotient = if q == 0.0 {
+        0.0_f64.copysign(x / y)
+    } else if q - floor > 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    (quotient, r)
 }
 
 /// Digamma `psi(x)`: the recurrence `psi(x) = psi(x + 1) - 1 / x` up to

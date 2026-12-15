@@ -63,7 +63,14 @@ fn every_smooth_unary_op_derivative_matches_a_central_difference() {
 
 #[test]
 fn binary_op_and_power_partials_match_a_central_difference() {
-    for op in [BinOp::Powf, BinOp::Mod, BinOp::Atan2, BinOp::Hypot] {
+    for op in [
+        BinOp::Powf,
+        BinOp::Mod,
+        BinOp::FloorDiv,
+        BinOp::FloorMod,
+        BinOp::Atan2,
+        BinOp::Hypot,
+    ] {
         let mut ctx: Graph<BigRational> = Graph::new();
         let a = ctx.sym("a");
         let b = ctx.sym("b");

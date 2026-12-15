@@ -629,15 +629,12 @@ impl<K: Field> Graph<K> {
 
     /// Python's `a // b`.
     pub fn floordiv(&mut self, a: ExprId, b: ExprId) -> ExprId {
-        let q = self.div(a, b);
-        self.floor(q)
+        self.binary(BinOp::FloorDiv, a, b)
     }
 
-    /// Python's floored modulo: `a - b * floor(a / b)`.
+    /// Python's remainder with the sign of the divisor.
     pub fn floormod(&mut self, a: ExprId, b: ExprId) -> ExprId {
-        let f = self.floordiv(a, b);
-        let bf = self.mul(b, f);
-        self.sub(a, bf)
+        self.binary(BinOp::FloorMod, a, b)
     }
 
     /// Apply a unary function, with a few exact-at-special-points identities.
@@ -691,9 +688,8 @@ impl<K: Field> Graph<K> {
         }
     }
 
-    /// Binary function node (`Powf`, `Mod`, `Atan2`, `Hypot`): the powers of
-    /// zero and one resolve; a floating field folds constants through the
-    /// reference math.
+    /// A floating field folds constant operands through the reference math.
+    /// Integer exponents reduce to integer powers in every field.
     pub fn binary(&mut self, op: BinOp, a: ExprId, b: ExprId) -> ExprId {
         if op == BinOp::Powf {
             if self.is_zero(b) {
@@ -709,8 +705,7 @@ impl<K: Field> Graph<K> {
         if !K::is_exact() {
             if let (Some(x), Some(y)) = (self.const_of(a), self.const_of(b)) {
                 let z = binary_f64(op, x.to_f64(), y.to_f64());
-                let in_domain = !z.is_nan();
-                if in_domain {
+                if !z.is_nan() && z.to_bits() != (-0.0_f64).to_bits() {
                     if let Some(v) = K::from_f64(z) {
                         return self.konst(v);
                     }

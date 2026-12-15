@@ -42,9 +42,11 @@ const UNARY: [UnaryOp; 26] = [
     UnaryOp::Atanh,
     UnaryOp::Erf,
 ];
-const BINARY: [BinOp; 5] = [
+const BINARY: [BinOp; 7] = [
     BinOp::Powf,
     BinOp::Mod,
+    BinOp::FloorDiv,
+    BinOp::FloorMod,
     BinOp::Atan2,
     BinOp::Hypot,
     BinOp::RandStream,
