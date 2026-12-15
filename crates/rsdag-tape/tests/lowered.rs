@@ -1,6 +1,8 @@
 //! The tapes of one system over one signature are views of one lowered
-//! program: a view computes what its own compilation computes, value for
-//! value, and its calls run bodies of the outputs it reads only.
+//! program: a view computes what its own compilation computes, and its
+//! calls run bodies of the outputs it reads only. The systems here have no
+//! quotient, so a view and its own compilation run the same operations and
+//! agree bit for bit.
 
 mod common;
 use common::sym;

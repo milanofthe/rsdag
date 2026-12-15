@@ -290,21 +290,36 @@ subexpression once, and with `inline` every call as its body, once per
 instance, in nested frames. The operators are labelled in the notation
 `Ascii` or `Math`.
 
-## Bit-exactness
+## Rounding
 
-All backends compute the same IEEE operation sequence: no fast-math, one
-reference routine per elementary function, one four-accumulator order for
-reductions and dot products, the same domain guards. The multiply-adds
-of the exponential and the logarithm round once where the CPU fuses them
-(x86-64 with FMA, AArch64) and twice elsewhere, in every backend alike, so
-the backends of one machine agree to the bit and machines may differ in
-the last bits. A NaN is the exception: where both operands of an addition
-or a multiplication are NaN, the result carries the sign and payload of
-either, by the operand order of the machine instruction, so the native
-code, the interpreter one instance at a time and the interpreter in
-blocks may return NaNs that differ in these bits. The workspace crate `rsdag-synth` generates random programs
-over the whole op vocabulary, and the test suites compare the interpreter
-and the native code on them bit for bit.
+The value of a program is the value of its expression up to rounding.
+Two compilations, two backends, two vector widths, two thread counts, two
+machines and two runs may differ in the last bits. A program compiled
+alone or with other roots, or split into a prolog or not, is another
+compilation: a quotient `a * b^-1` is one division where nothing else
+reads the reciprocal and the product runs in the phase of the reciprocal,
+and a product by the reciprocal otherwise. The meaning of an operation is
+fixed, including its domain guards and its results at NaN and infinity,
+and no rewrite relies on an assumption about the values (no fast-math).
+
+Paths that run the same operation sequence agree bit for bit: the
+interpreter and the native code of one tape, lanes and the scalar code,
+blocks and single instances, a pool and the serial loop. They share one
+reference routine per elementary function, one four-accumulator order
+for reductions and dot products and the same domain guards. The
+multiply-adds of the exponential and the logarithm round once where the
+CPU fuses them (x86-64 with FMA, AArch64) and twice elsewhere, so
+machines may differ in the last bits. A NaN is the exception: where both
+operands of an addition or a multiplication are NaN, the result carries
+the sign and payload of either, by the operand order of the machine
+instruction, so the native code, the interpreter one instance at a time
+and the interpreter in blocks may return NaNs that differ in these bits.
+
+The workspace crate `rsdag-synth` generates random programs over the
+whole op vocabulary. The tests compare two forms bit for bit only where
+both run the same operation sequence. Otherwise a test takes its bound
+from a reference, which is the exact arithmetic of `Graph<BigRational>` or
+the error bound of the operation.
 
 ## Benchmarks
 

@@ -1,7 +1,6 @@
 //! Properties of the tape over synthetic programs: it evaluates like the
-//! arena, a split tape like an unsplit one, a specialization like the choice
-//! it froze, and a symbolic derivative
-//! like a finite difference.
+//! arena, a split tape its expression, a specialization like the choice it
+//! froze, and a symbolic derivative like a finite difference.
 //!
 //! The programs come from `rsdag_synth`, so every backend's parity suite
 //! draws from the same population and a new op is covered here the moment it
@@ -11,6 +10,7 @@ mod common;
 use common::constants::{
     central_round_off, CENTRAL_DIFFERENCE_STEP, RICHARDSON_CENTRAL, TRUNCATION_ESTIMATE_MULTIPLE,
 };
+use common::reference::reference;
 use common::same_bits;
 
 use rsdag_tape::Program;
@@ -124,9 +124,16 @@ fn tape_matches_arena_sweep_bit_exact() {
     assert_eq!(mismatches, 0, "tape vs arena sweep diverged");
 }
 
+/// A split tape and an unsplit one of the same expression may round its
+/// quotients differently (a reciprocal that the prolog computes is read by a
+/// product, not divided anew), so each is checked against the exact value
+/// of the expression within the error bound of its operations
+/// ([`common::reference`]). Where the expression has no reciprocal, both run
+/// the same operations and agree bit for bit. The main phase run after one
+/// prolog is the split tape run whole, bit for bit, on every pass.
 #[test]
-fn split_tape_matches_unsplit_bit_exact_over_main_passes_of_one_prolog() {
-    let mut mismatches = 0;
+fn a_split_tape_evaluates_its_expression_over_main_passes_of_one_prolog() {
+    let (mut against_reference, mut bit_for_bit) = (0, 0);
     for seed in 1..400u64 {
         let mut rng = Rng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut ctx: Graph<BigRational> = Graph::new();
@@ -134,7 +141,12 @@ fn split_tape_matches_unsplit_bit_exact_over_main_passes_of_one_prolog() {
         let syms: Vec<ExprId> = (0..nsym).map(|i| ctx.sym(&format!("x{i}"))).collect();
         let sym_ids: Vec<SymbolId> = syms.iter().map(|&e| sym_id(&ctx, e)).collect();
         let steps = 6 + rng.below(24);
-        let root = build_with_syms(&mut ctx, &mut rng, &syms, steps, false);
+        let vocab = [Vocabulary::Ring, Vocabulary::Full][seed as usize % 2];
+        let mut spec = Spec::new(rng.next_u64()).steps(steps).vocab(vocab);
+        let root = build_over(&mut ctx, &mut spec, &syms);
+        let reciprocal = cone(&ctx, root)
+            .iter()
+            .any(|n| matches!(n, Node::Pow(_, k) if *k < 0));
 
         let mut pure: Vec<bool> = (0..nsym).map(|_| rng.below(2) == 0).collect();
         let at_least_one_impure = rng.below(nsym);
@@ -153,17 +165,21 @@ fn split_tape_matches_unsplit_bit_exact_over_main_passes_of_one_prolog() {
             plain.eval(&inputs, &mut w1, &mut o1);
             split.eval(&inputs, &mut w2, &mut o2);
             split.eval_main(&inputs, &mut w3, &mut o3);
-            for (a, b) in [(o1[0], o2[0]), (o1[0], o3[0])] {
-                if !same_bits(a, b) {
-                    mismatches += 1;
-                    eprintln!("seed {seed} pass {pass}: plain={a:?} split={b:?}");
-                    if std::env::var_os("DUMP").is_some() {
-                        eprintln!("expr: {}", rsdag_graph::to_string(&ctx, root));
-                        eprintln!("pure: {pure:?} syms {:?}", sym_ids);
-                        eprintln!("PLAIN\n{}", plain.dump());
-                        eprintln!("SPLIT\n{}", split.dump());
-                    }
+            let at = format!(
+                "seed {seed} pass {pass}: plain={:?} split={:?}",
+                o1[0], o2[0]
+            );
+            assert!(same_bits(o2[0], o3[0]), "{at} main={:?}", o3[0]);
+            match &reference(&ctx, &[root], &sym_ids, &inputs)[0] {
+                Some(r) => {
+                    assert!(r.admits(o1[0]) && r.admits(o2[0]), "{at} reference {r:?}");
+                    against_reference += 1;
                 }
+                None if !reciprocal => {
+                    assert!(same_bits(o1[0], o2[0]), "{at}");
+                    bit_for_bit += 1;
+                }
+                None => {}
             }
             for k in 0..nsym {
                 if !pure[k] {
@@ -172,7 +188,10 @@ fn split_tape_matches_unsplit_bit_exact_over_main_passes_of_one_prolog() {
             }
         }
     }
-    assert_eq!(mismatches, 0, "split tape diverged from unsplit");
+    assert!(
+        against_reference > 400 && bit_for_bit > 200,
+        "too few passes checked: {against_reference} against the reference, {bit_for_bit} bit for bit"
+    );
 }
 
 #[test]
