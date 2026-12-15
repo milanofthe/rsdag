@@ -74,9 +74,8 @@ def save(fig, name):
     fig.tight_layout()
     svg = StringIO()
     fig.savefig(svg, format="svg", bbox_inches="tight", metadata={"Date": None})
-    # Matplotlib leaves a space at the end of each line of a path.
-    text = "\n".join(line.rstrip() for line in svg.getvalue().splitlines())
-    (Path(HERE) / f"{name}.svg").write_text(text + "\n", encoding="utf-8")
+    trimmed_svg = "\n".join(line.rstrip() for line in svg.getvalue().splitlines())
+    (Path(HERE) / f"{name}.svg").write_text(trimmed_svg + "\n", encoding="utf-8")
     fig.savefig(Path(HERE) / f"{name}.png", dpi=200, bbox_inches="tight")
     plt.close(fig)
 
