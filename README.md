@@ -342,26 +342,36 @@ tree. The other models are a ring of 16 masses with nonlinear springs, a
 Brusselator reaction on a periodic 4 by 4 grid and 32 globally coupled
 Kuramoto oscillators.
 
-![Median nanoseconds per state vector for single calls and batches of 512, with the Jacobian entry count for each model](docs/bench/compare.svg)
+The first two plots show warm Python calls on one logical CPU of a
+Threadripper 9980X running Linux. Each marker gives the median of 60
+rounds. The lines span the middle 50 percent. The right column gives
+the time per vector in a batch of 512 independent inputs.
 
-Each marker shows the median of 24 rounds on one logical CPU of a
-Threadripper 9980X running Linux. The lines span the middle 50 percent.
-The times include Python dispatch and access to the float64 result on
-the CPU. Compilation happens before timing. The batch column gives
-time per vector for 512 independent inputs.
+![RSDAG Tape and CasADi SX in nanoseconds per vector](docs/bench/interpreters.svg)
+
+![Native RSDAG, CasADi C, JAX and OpenVAF in nanoseconds per vector](docs/bench/compare.svg)
+
+For the first call I timed the whole path from the model equations to
+the first result for one input. This includes differentiation, tape
+construction and, for the native versions, code generation and loading.
+The markers show the median of eight fresh builds after imports.
+
+![Time to first result for the interpreters and native backends in milliseconds](docs/bench/setup.svg)
 
 <details>
 <summary>Methods, checks and reproduction</summary>
 
-The [models](docs/bench/models.py) use fixed parameters. RSDAG 6.0.0
-(4820d55) compiles the values and sparse Jacobian into one native program.
-CasADi 3.8.2 compiles an SX function with common subexpression elimination
-using its C code generator and GCC 13.3 with `-O3`. JAX 0.12.1 uses
-`jit` and `vmap`. Columns with disjoint row sets share a forward
-derivative direction. For the two
-circuits, OpenVAF-Reloaded (5ed9e63a) compiles each network as a single
-Verilog-A device. The [OSDI driver](docs/bench/osdi.c) evaluates it and
-loads its DC residual and Jacobian.
+The [models](docs/bench/models.py) use fixed parameters and float64.
+RSDAG (894df0e) puts the values and Jacobian on one tape with
+`Scope.sparse_jacobian(..., include_values=True)`. The interpreter runs
+that tape directly. The native backend emits machine code from it.
+CasADi 3.8.2 uses one SX function with common subexpression elimination.
+The SX interpreter runs it directly or GCC 13.3 compiles the generated C
+with `-O3`. JAX 0.12.1 uses `jit` and `vmap`. Columns with disjoint row sets
+share a forward derivative direction. For the two circuits,
+OpenVAF-Reloaded (5ed9e63a) compiles each network as a single Verilog-A
+device. The [OSDI driver](docs/bench/osdi.c) evaluates it and loads its
+DC residual and Jacobian.
 
 CasADi and OpenVAF use prebound buffers. RSDAG takes NumPy buffers
 through `eval` and `eval_many`. JAX takes a CPU array and returns the
@@ -374,7 +384,8 @@ the methods each round. Each timed loop repeats calls with the same input.
 NumPy supplies the reference values and a complex-step derivative for
 each column, including the zeros outside the sparse pattern. Each loop
 ends with a check of the values and derivatives. The two runs use
-seeds [42](docs/bench/data/compare-42.csv) and [43](docs/bench/data/compare-43.csv).
+seeds 42 and 43. The [raw data](docs/bench/data/) include separate build
+and first-result times as well as the repeated calls.
 
 To repeat the measurements on Linux with Python 3.12 and NumPy 2.5.5,
 install the RSDAG release wheel built from this checkout, CasADi and
@@ -384,7 +395,7 @@ Matplotlib draws the figures.
 
 ```sh
 for seed in 42 43; do
-    python docs/bench/compare.py "$seed" > "docs/bench/data/compare-$seed.csv"
+    python docs/bench/compare.py "$seed" "docs/bench/data/setup-$seed.csv" > "docs/bench/data/compare-$seed.csv"
 done
 python docs/bench/plot.py
 ```

@@ -33,6 +33,23 @@ g = jit(lambda A, x: solve(A, matmul(A, x)))            # one Gemv, one Solve
 program afterwards. Data-dependent Python control flow is not traceable;
 `where(cond, a, b)` with `gt`, `lt`, ... expresses elementwise conditions.
 
+## Values and sparse derivatives
+
+Use one scope for the equations and their derivatives when both are
+needed at the same point. With `include_values=True`, the first entries
+are the function values. The rest follow the row and column indices in
+`program.pattern`.
+
+```python
+from rsdag import Scope
+
+scope = Scope()
+x, y = scope.input(), scope.input()
+program = scope.sparse_jacobian([x * y, x + 1], include_values=True)
+program.compile_native()
+values = program.eval([2.0, 3.0])  # [6.0, 3.0, 3.0, 2.0, 1.0]
+```
+
 ## License
 
 GNU Affero General Public License v3.0. The copyright holder licenses rsdag

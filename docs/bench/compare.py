@@ -18,10 +18,10 @@ import numpy as np
 import rsdag
 
 import openvaf
-from models import BATCHES, CIRCUITS, MODELS, N, ROUNDS
+from models import BATCHES, BUILDS, CIRCUITS, MODELS, N, PAIRS, ROUNDS
 
 rsdag.set_threads(1)
-TARGET_NS = 40_000_000
+TARGET_NS = 20_000_000
 
 
 def ops(xp):
@@ -33,14 +33,13 @@ def ops(xp):
                            sin=xp.sin, cos=xp.cos, exp=xp.exp)
 
 
-def rsdag_fn(model, pattern):
-    def f(x):
-        return model(x, ops(np))
-
-    jac = rsdag.jacobian(f, sparse=True)
-    np.testing.assert_array_equal(jac.pattern(np.zeros(N)), pattern)
-    joint = rsdag.jit(lambda x: np.concatenate((f(x), jac(x))), native=True)
-    program = joint.program(np.zeros(N))
+def rsdag_fn(model, native):
+    scope = rsdag.Scope()
+    x = np.array([scope.input() for _ in range(N)], dtype=object)
+    f = model(x, ops(np))
+    program = scope.sparse_jacobian(list(f), include_values=True)
+    if native:
+        program.compile_native()
 
     def bind(x, out):
         evaluate = program.eval if len(x) == 1 else program.eval_many
@@ -55,18 +54,20 @@ def rsdag_fn(model, pattern):
     return bind
 
 
-def casadi_fn(model, pattern):
+def casadi_fn(model, native):
     x = ca.SX.sym("x", N)
     f = model(x, ops(ca))
     jac = ca.jacobian(f, x)
-    cols, rows = jac.T.sparsity().get_triplet()
-    np.testing.assert_array_equal((rows, cols), pattern)
-    y = ca.vertcat(f, *jac.T.nz)
-    fun = ca.Function("joint", [x], [y], {"cse": True, "jit": True, "compiler": "shell",
-                                         "jit_options": {"flags": ["-O3"]}})
-    buffers = {batch: fun.map(batch, "serial").buffer() for batch in BATCHES}
+    y = ca.vertcat(f, jac.T.nz[:])
+    options = {"cse": True}
+    if native:
+        options.update(jit=True, compiler="shell", jit_options={"flags": ["-O3"]})
+    fun = ca.Function("joint", [x], [y], options)
+    buffers = {}
 
     def bind(x, out):
+        if len(x) not in buffers:
+            buffers[len(x)] = fun.map(len(x), "serial").buffer()
         buf, call = buffers[len(x)]
         buf.set_arg(0, memoryview(x.ravel()))
         buf.set_res(0, memoryview(out.ravel()))
@@ -113,6 +114,37 @@ def reference(model, x):
     return pattern, np.column_stack((f, jac[:, pattern[0], pattern[1]]))
 
 
+def check(name, tool, result, expected):
+    if result.shape != expected.shape or result.dtype != np.float64:
+        raise ValueError(f"{name} {tool} returned {result.shape} {result.dtype}")
+    error = np.max(np.abs(result - expected) / (1 + np.abs(expected)))
+    if not error <= 8 * N * np.finfo(float).eps:
+        raise ValueError((name, tool, error))
+    return error
+
+
+def setup(name, model, bounds, rng, writer):
+    builders = dict(zip(PAIRS, [(rsdag_fn, False), (casadi_fn, False),
+                                (rsdag_fn, True), (casadi_fn, True)], strict=True))
+    methods = {}
+    for r in range(BUILDS):
+        x = rng.uniform(*bounds, (1, N))
+        pattern, expected = reference(model, x)
+        for tool in PAIRS[r:] + PAIRS[:r]:
+            build, native = builders[tool]
+            target = np.full(expected.shape, np.nan)
+            start = perf_counter_ns()
+            bind = build(model, native)
+            built = perf_counter_ns()
+            result = bind(x, target)()
+            end = perf_counter_ns()
+            error = check(name, tool, result, expected)
+            writer.writerow((name, r + 1, tool, built - start, end - start, error))
+            methods[tool] = bind
+        print(f"{name}, build {r + 1} checked", file=sys.stderr, flush=True)
+    return pattern, [(tool, methods[tool]) for tool in PAIRS]
+
+
 def measure(name, batch, methods, model, pattern, bounds, rng, writer):
     counts = {}
     for r in range(ROUNDS + 1):
@@ -134,27 +166,24 @@ def measure(name, batch, methods, model, pattern, bounds, rng, writer):
                 if r or dt >= TARGET_NS:
                     break
                 counts[tool] *= 2
-            if result.shape != expected.shape or result.dtype != np.float64:
-                raise ValueError(f"{name} {tool} returned {result.shape} {result.dtype}")
-            error = np.max(np.abs(result - expected) / (1 + np.abs(expected)))
-            if not error <= 8 * N * np.finfo(float).eps:
-                raise ValueError((name, tool, batch, r, error))
+            error = check(name, tool, result, expected)
             if r:
                 writer.writerow((name, len(pattern[0]), batch, r, tool, count, dt, error))
         if r:
             print(f"{name}, batch {batch}, round {r} checked", file=sys.stderr, flush=True)
 
 
-def main():
+def main(setup_file):
     rng = np.random.default_rng(int(sys.argv[1]))
+    builds = csv.writer(setup_file, lineterminator="\n")
+    builds.writerow(("model", "round", "method", "build_ns", "total_ns", "scaled_error"))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "nnz", "batch", "round", "method", "calls", "ns", "scaled_error"))
     with tempfile.TemporaryDirectory() as tmp:
         for name, (model, *bounds) in MODELS.items():
             print(f"Compiling {name}", file=sys.stderr, flush=True)
-            pattern, _ = reference(model, np.random.default_rng(0).uniform(*bounds, (2, N)))
-            methods = [("RSDAG", rsdag_fn(model, pattern)), ("CasADi", casadi_fn(model, pattern)),
-                       ("JAX", jax_fn(model, pattern))]
+            pattern, methods = setup(name, model, bounds, rng, builds)
+            methods.append(("JAX", jax_fn(model, pattern)))
             if name in CIRCUITS:
                 methods.append(("OpenVAF", openvaf.build(N, name == "Tree", Path(tmp))))
             for batch in BATCHES:
@@ -162,4 +191,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with open(sys.argv[2], "w", newline="") as output:
+        main(output)

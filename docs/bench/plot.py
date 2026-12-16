@@ -159,62 +159,80 @@ def hierarchy():
 
 
 def compare():
-    """Warm Python calls per state vector, with both runs weighted equally."""
-    from models import BATCHES, CIRCUITS, MODELS, ROUNDS
+    """Medians and interquartile ranges for fresh builds and warm calls."""
+    from models import BATCHES, BUILDS, CIRCUITS, MODELS, PAIRS, ROUNDS
 
-    tools = {"RSDAG": (BLUE, "o"), "CasADi": (AMBER, "s"),
-             "JAX": (GREEN, "^"), "OpenVAF": (PURPLE, "D")}
-    data = {}
+    times = {}
     nnz = {}
-    runs = ("compare-42", "compare-43")
-    for run in runs:
-        for row in rows(run + ".csv"):
-            name, tool, batch = row["model"], row["method"], int(row["batch"])
-            key = name, tool, batch, run, int(row["round"])
-            if key in data or nnz.setdefault(name, row["nnz"]) != row["nnz"]:
-                raise ValueError(f"Inconsistent benchmark data for {key}")
-            data[key] = int(row["ns"]) / int(row["calls"]) / batch
+    seeds = (42, 43)
+    for seed in seeds:
+        for kind in ("setup", "compare"):
+            for row in rows(f"{kind}-{seed}.csv"):
+                name = row["model"]
+                batch = int(row.get("batch", 0))
+                key = name, row["method"], batch, seed, int(row["round"])
+                if key in times:
+                    raise ValueError(f"Duplicate measurement for {key}")
+                if kind == "setup":
+                    times[key] = int(row["total_ns"]) / 1e6
+                else:
+                    if nnz.setdefault(name, row["nnz"]) != row["nnz"]:
+                        raise ValueError(f"Inconsistent Jacobian for {name}")
+                    times[key] = int(row["ns"]) / int(row["calls"]) / batch
 
-    fig, axes = plt.subplots(1, 2, figsize=(9.5, 6.5), sharex=True, sharey=True)
-    titles = ("One state vector", "Batch of 512")
-    for ax, batch, title in zip(axes, BATCHES, titles):
-        y = 0
-        for name in MODELS:
-            methods = [t for t in tools if t != "OpenVAF" or name in CIRCUITS]
-            if ax is axes[0]:
-                center = y + (len(methods) - 1) / 2
-                ax.text(-0.06, center - 0.48, name, transform=ax.get_yaxis_transform(),
-                        ha="right", va="center", weight="bold")
-                ax.text(-0.06, center + 0.48, f"{nnz[name]} entries", fontsize=10,
-                        transform=ax.get_yaxis_transform(), ha="right", va="center")
-            for tool in methods:
-                color, marker = tools[tool]
-                times = [data.pop((name, tool, batch, run, r))
-                         for run in runs for r in range(1, ROUNDS + 1)]
-                lo, med, hi = np.percentile(times, [25, 50, 75])
-                ax.hlines(y, lo, hi, color=color, lw=2)
-                ax.plot(med, y, marker, markerfacecolor="none", markeredgecolor=color,
-                        markeredgewidth=1.6, ms=7)
-                ax.text(1.22, y, f"{med:,.0f}", ha="right", va="center", fontsize=11,
-                        transform=ax.get_yaxis_transform())
-                y += 1
-            if name != list(MODELS)[-1]:
-                ax.axhline(y - 0.1, color=GREY, lw=0.6, alpha=0.4)
-                y += 0.8
-        ax.set_title(title, fontsize=12, weight="bold", pad=10)
-        ax.set_xscale("log")
-        ax.set_xticks([100, 1000, 10000], ["100", "1,000", "10,000"])
-        ax.set_ylim(y - 0.25, -0.75)
-        ax.set_yticks([])
-        ax.spines["left"].set_visible(False)
-        ax.set_xlabel("ns per state vector")
-        ax.minorticks_off()
-    if data:
+    def panel(filename, titles, series, batches, height):
+        fig, axes = plt.subplots(1, 2, figsize=(9.5, height), sharex=True, sharey=True)
+        for ax, title, tools, batch in zip(axes, titles, series, batches, strict=True):
+            y = 0
+            for name in MODELS:
+                methods = [t for t in tools if t != "OpenVAF" or name in CIRCUITS]
+                if ax is axes[0]:
+                    center = y + (len(methods) - 1) / 2
+                    ax.text(-0.06, center - 0.48, name, transform=ax.get_yaxis_transform(),
+                            ha="right", va="center", weight="bold")
+                    ax.text(-0.06, center + 0.48, f"{nnz[name]} entries", fontsize=10,
+                            transform=ax.get_yaxis_transform(), ha="right", va="center")
+                for tool in methods:
+                    color, marker = tools[tool]
+                    count = ROUNDS if batch else BUILDS
+                    values = [times.pop((name, tool, batch, seed, r))
+                              for seed in seeds for r in range(1, count + 1)]
+                    lo, med, hi = np.percentile(values, [25, 50, 75])
+                    ax.hlines(y, lo, hi, color=color, lw=2)
+                    ax.plot(med, y, marker, markerfacecolor="none", markeredgecolor=color,
+                            markeredgewidth=1.6, ms=7)
+                    label = f"{med:,.0f}" if batch else f"{med:.2f}"
+                    ax.text(1.25, y, label, ha="right", va="center", fontsize=11,
+                            transform=ax.get_yaxis_transform())
+                    y += 1
+                if name != list(MODELS)[-1]:
+                    ax.axhline(y - 0.1, color=GREY, lw=0.6, alpha=0.4)
+                    y += 0.8
+            ax.set_title(title, fontsize=12, weight="bold", pad=10)
+            ax.set_xscale("log")
+            ticks = [100, 1000, 10000] if batch else [0.1, 1, 10, 100]
+            ax.set_xticks(ticks, [f"{v:,}" for v in ticks])
+            ax.set_ylim(y - 0.25, -0.75)
+            ax.set_yticks([])
+            ax.spines["left"].set_visible(False)
+            ax.set_xlabel("ns per state vector" if batch else "ms to first result")
+            ax.minorticks_off()
+        handles = [Line2D([], [], marker=m, color=c, markerfacecolor="none",
+                          markeredgewidth=1.6, ls="", label=k)
+                   for k, (c, m) in (series[0] | series[1]).items()]
+        fig.legend(handles=handles, loc="upper center", ncol=len(handles), frameon=False,
+                   bbox_to_anchor=(0.54, 1.075))
+        save(fig, filename)
+
+    tape = {PAIRS[0]: (BLUE, "o"), PAIRS[1]: (AMBER, "s")}
+    native = {PAIRS[2]: (BLUE, "o"), PAIRS[3]: (AMBER, "s")}
+    compiled = native | {"JAX": (GREEN, "^"), "OpenVAF": (PURPLE, "D")}
+    titles = ("One state vector", f"Batch of {BATCHES[1]}")
+    panel("compare", titles, (compiled, compiled), BATCHES, 6.5)
+    panel("interpreters", titles, (tape, tape), BATCHES, 4.7)
+    panel("setup", ("Interpreted", "Native"), (tape, native), (0, 0), 4.7)
+    if times:
         raise ValueError("Unexpected comparison rows")
-    handles = [Line2D([], [], marker=m, color=c, markerfacecolor="none", markeredgewidth=1.6, ls="", label=k) for k, (c, m) in tools.items()]
-    fig.legend(handles=handles, loc="upper center", ncol=len(tools), frameon=False,
-               bbox_to_anchor=(0.54, 1.055))
-    save(fig, "compare")
 
 
 def modules():
@@ -323,7 +341,7 @@ if __name__ == "__main__":
     hierarchy()
     names = ["ops", "dense", "matrices", "hierarchy"]
     compare()
-    names.append("compare")
+    names.extend(("compare", "interpreters", "setup"))
     if os.path.exists(os.path.join(DATA, "modules_other.csv")):
         modules()
         names.append("modules")
