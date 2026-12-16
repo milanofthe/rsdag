@@ -284,3 +284,56 @@ def test_values_and_sparse_jacobian_share_the_output_buffer():
         if native:
             program.compile_native()
         assert program.eval([2.0, 3.0]) == [6.0, 3.0, 3.0, 2.0, 1.0]
+
+
+def test_binding_owns_the_exports_and_reads_fresh_inputs_before_writing():
+    import weakref
+
+    scope = rsdag.Scope()
+    x, y = scope.input(), scope.input()
+    program = scope.compile([x + y, y])
+    data = np.array([2., 3., 0.])
+    ref = weakref.ref(data)
+    run = program.bind(data[:2], data[1:])
+    run()
+    assert np.array_equal(data, [2., 5., 3.])
+    program.compile_native()
+    data[:2] = [4., 7.]
+    del data, program
+    run()
+    assert np.array_equal(ref(), [4., 11., 7.])
+
+
+def test_binding_batches_and_independent_workers():
+    from concurrent.futures import ThreadPoolExecutor
+
+    p = jit(lambda x: x * x).program(np.zeros(4))
+    xs = np.arange(1024, dtype=float).reshape(-1, 4)
+    xs.flags.writeable = False
+    outs = [np.empty_like(xs) for _ in range(2)]
+    calls = [p.bind(xs, out) for out in outs]
+    with ThreadPoolExecutor(2) as pool:
+        for native in (False, True):
+            if native:
+                p.compile_native()
+            for out in outs:
+                out.fill(np.nan)
+            list(pool.map(lambda run: run(), calls))
+            for out in outs:
+                assert np.array_equal(out, xs * xs)
+
+
+def test_binding_rejects_invalid_buffers_before_evaluation():
+    p = jit(lambda x: x[:1]).program(np.zeros(2))
+    x = np.arange(6, dtype=float)
+    out = np.empty(3)
+    with pytest.raises(TypeError):
+        p.bind(x.astype(np.float32), out)
+    for invalid in (x[:-1], x.reshape(2, 3), np.zeros(12)[::2]):
+        with pytest.raises(ValueError):
+            p.bind(invalid, out)
+    with pytest.raises(ValueError):
+        p.bind(x, out[:2])
+    out.flags.writeable = False
+    with pytest.raises(ValueError):
+        p.bind(x, out)

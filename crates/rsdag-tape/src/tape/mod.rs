@@ -1809,6 +1809,13 @@ impl Tape {
         self.ops.len()
     }
 
+    /// Whether a single evaluation can use a lent pool for calls, kernels,
+    /// independent regions or gathering the outputs. A batch can always
+    /// distribute independent inputs over the pool.
+    pub fn may_use_pool(&self) -> bool {
+        self.interp.has_kernel || !self.regions.is_empty() || self.n_outputs() > OUTPUT_BLOCK
+    }
+
     /// Its stages of independent calls, in op order (see [`Stage`]).
     pub fn stages(&self) -> &[Stage] {
         &self.stages

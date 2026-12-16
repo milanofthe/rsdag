@@ -529,6 +529,29 @@ struct Scratch {
     out: Vec<f64>,
 }
 
+#[pyclass]
+struct Evaluation {
+    program: Py<Program>,
+    inputs: PyBuffer<f64>,
+    out: PyBuffer<f64>,
+    scratch: Scratch,
+}
+
+#[pymethods]
+impl Evaluation {
+    fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
+        let program = self.program.get();
+        let s = &mut self.scratch;
+        self.inputs.copy_to_slice(py, &mut s.ins)?;
+        if s.ins.len() == program.n_in {
+            program.run(py, s)?;
+        } else {
+            program.run_many(py, s)?;
+        }
+        self.out.copy_from_slice(py, &s.out)
+    }
+}
+
 fn gather(arg: &Bound<'_, PyAny>, s: &mut Scratch) -> PyResult<()> {
     let py = arg.py();
     if let Ok(x) = arg.cast::<PyFloat>() {
@@ -557,6 +580,15 @@ fn gather(arg: &Bound<'_, PyAny>, s: &mut Scratch) -> PyResult<()> {
         .import("numpy")?
         .call_method1("asarray", (arg, "float64"))?;
     gather(&float64_array, s)
+}
+
+fn contiguous(arg: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
+    let buf = doubles_in_host_byte_order(arg)
+        .ok_or_else(|| PyTypeError::new_err("expected a float64 buffer"))?;
+    if !buf.is_c_contiguous() {
+        return Err(PyValueError::new_err("expected a C-contiguous buffer"));
+    }
+    Ok(buf)
 }
 
 fn doubles_in_host_byte_order(arg: &Bound<'_, PyAny>) -> Option<PyBuffer<f64>> {
@@ -620,6 +652,21 @@ impl Program {
             None => &self.tape,
         }
     }
+    fn batch_size(&self, len: usize) -> PyResult<usize> {
+        let stride = self.n_in.max(1);
+        if !len.is_multiple_of(stride) {
+            return Err(PyValueError::new_err(format!(
+                "{len} inputs are not a whole number of vectors of {stride}"
+            )));
+        }
+        Ok(len / stride)
+    }
+    fn run_many(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
+        lent(py, || {
+            self.backend()
+                .eval_many(&s.ins, self.n_in.max(1), &mut s.out);
+        })
+    }
     fn run(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
         if s.ins.len() != self.n_in {
             return Err(PyValueError::new_err(format!(
@@ -629,21 +676,13 @@ impl Program {
             )));
         }
         let p = self.backend();
-        if s.work.len() < p.work_len() {
-            s.work.resize(p.work_len(), 0.0);
-        }
-        s.out.resize(self.n_out, 0.0);
-        let Scratch {
-            ins,
-            work,
-            out: vals,
-            ..
-        } = s;
-        let mut run = || p.eval_into(ins, work, vals);
-        if self.tape.n_ops() >= DETACH_OPS {
+        let mut run = || p.eval(&s.ins, &mut s.work, &mut s.out);
+        if self.tape.n_ops() < DETACH_OPS {
+            run();
+        } else if self.tape.may_use_pool() {
             lent(py, run)?;
         } else {
-            run();
+            py.detach(run);
         }
         Ok(())
     }
@@ -808,6 +847,44 @@ impl Program {
             .collect())
     }
 
+    /// Bind one vector or a batch of vectors to a reusable no-argument call.
+    /// Both buffers must be C-contiguous float64. The call snapshots inputs
+    /// before writing the result to out. Each concurrent call needs its own binding.
+    fn bind(
+        slf: Py<Self>,
+        inputs: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<Evaluation> {
+        let program = slf.get();
+        let inputs = contiguous(inputs)?;
+        let out = contiguous(out)?;
+        if out.readonly() {
+            return Err(PyValueError::new_err("out must be writable"));
+        }
+        let len = inputs.item_count();
+        let count = if len == program.n_in {
+            1
+        } else {
+            program.batch_size(len)?
+        };
+        for (buf, width) in [(&inputs, program.n_in), (&out, program.n_out)] {
+            let flat = buf.dimensions() == 1 && count.checked_mul(width) == Some(buf.item_count());
+            if !flat && buf.shape() != [count, width] {
+                return Err(PyValueError::new_err(format!(
+                    "expected {count} vectors of length {width}"
+                )));
+            }
+        }
+        Ok(Evaluation {
+            program: slf,
+            inputs,
+            out,
+            scratch: Scratch {
+                ins: vec![0.0; len],
+                ..Scratch::default()
+            },
+        })
+    }
     /// Evaluate on the inputs `args` hold back to back (numbers, float64
     /// arrays, anything numpy converts). The outputs go into `out` when
     /// given, a writable float64 buffer of `n_outputs` values that is
@@ -838,23 +915,14 @@ impl Program {
         inputs: &Bound<'py, PyAny>,
         out: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut s = Scratch::default();
-        gather(inputs, &mut s)?;
-        let ins = s.ins;
-        let n_in = self.n_in.max(1);
-        if !ins.len().is_multiple_of(n_in) {
-            return Err(PyValueError::new_err(format!(
-                "{} inputs are not a whole number of vectors of {}",
-                ins.len(),
-                self.n_in
-            )));
-        }
-        let all = lent(py, || {
-            let mut all = Vec::new();
-            self.backend().eval_many(&ins, n_in, &mut all);
-            all
-        });
-        emit(py, &all?, out)
+        rsdag_graph::scratch::with(|s: &mut Scratch| {
+            s.ins.clear();
+            s.arg_shapes.clear();
+            gather(inputs, s)?;
+            self.batch_size(s.ins.len())?;
+            self.run_many(py, s)?;
+            emit(py, &s.out, out)
+        })
     }
     /// Compile the tape to native code; evaluation switches over. A large
     /// batch of function-body calls runs on the thread pool.
