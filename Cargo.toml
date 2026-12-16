@@ -17,9 +17,9 @@ num-rational = "0.4"
 num-traits = "0.2"
 rustc-hash = "2"
 libm = "0.2"
-rspool = { git = "https://github.com/milanofthe/rspool", rev = "154e4fc", version = "0.1.0" }
+rspool = { git = "https://github.com/milanofthe/rspool", rev = "4493586", version = "0.1.0" }
 # The revision rspool pins, so the build has one copy.
-rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "577e5dc", version = "0.1.0" }
+rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "ce0e29e", version = "0.1.0" }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
