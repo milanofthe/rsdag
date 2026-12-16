@@ -10,16 +10,18 @@ equations around the calls. The states are the inputs, the parameters are
 constants, so a branch on a parameter is decided while the model is built
 (CasADi also runs with the parameters as inputs, rsdag's default). The residual and its Jacobian are checked against rsdag's values
 (`<values dir>/<name>.values.json` from the example) at `x0 + 0.01`, off
-the solution where the residual is not zero, then timed at `x0`: the setup (differentiation and compilation; the tool's graph is
-built first and not counted, as rsdag's comes from the exporter) and the
+the solution where the residual is not zero. Setup includes the first
+evaluation at `x0`, JAX tracing and compilation or CasADi function
+construction and differentiation after SX graph assembly. We measure the
 time per call, on one core: CasADi through its buffer interface (the
 arguments bound once), JAX a jitted call from Python. CasADi builds the sparse Jacobian,
 JAX the dense one (`jacfwd`). JAX runs per module in a child process under
-a time and a memory limit (JAX_SECONDS, JAX_MEMORY); a module it does not
-compile within them is reported with the limit it hit. One CSV row per
+a time and a memory limit (JAX_SECONDS, JAX_MEMORY). The single budget
+includes startup, both setups, checks and timings. One CSV row per
 tool and module; needs casadi, jax and psutil.
 """
 import json
+import operator
 import os
 import struct
 import sys
@@ -41,6 +43,8 @@ LN_FLOOR = 1e-30
 DC_VALUE_OF_DERIVATIVES_AND_TIME = 0.0
 JAX_SECONDS = 60
 JAX_MEMORY = 16 * 2**30
+COMPARISONS = {"Gt": operator.gt, "Ge": operator.ge, "Lt": operator.lt,
+               "Le": operator.le, "Eq": operator.eq, "Ne": operator.ne}
 
 
 class Module:
@@ -173,7 +177,7 @@ class Ops:
         ca_, cb = self.const(a), self.const(b)
         if ca_ is not None and cb is not None:
             a, b = ca_, cb
-        r = {"Gt": a > b, "Ge": a >= b, "Lt": a < b, "Le": a <= b, "Eq": a == b, "Ne": a != b}[op]
+        r = COMPARISONS[op](a, b)
         return float(r) if isinstance(r, bool) else self.where(r, 1.0, 0.0)
 
 
@@ -345,15 +349,17 @@ def per_call(fn, x):
     return best
 
 
-def check(name, tool, f, j, ref):
-    fr = np.asarray(ref["f"])
-    jr = np.zeros((len(fr), len(fr)))
-    jr[ref["j_rows"], ref["j_cols"]] = ref["j"]
-    scale_f = max(np.abs(fr).max(), 1e-300)
-    scale_j = max(np.abs(jr).max(), 1e-300)
-    ef = np.abs(np.asarray(f) - fr).max() / scale_f
-    ej = np.abs(np.asarray(j) - jr).max() / scale_j
-    assert ef < 1e-9 and ej < 1e-9, f"{name} {tool}: residual {ef:.2e}, Jacobian {ej:.2e}"
+def check(name, tool, kind, value, ref):
+    expected = np.asarray(ref["f"], dtype=float)
+    if kind == "J":
+        expected = np.zeros((expected.size, expected.size))
+        expected[ref["j_rows"], ref["j_cols"]] = ref["j"]
+    actual = np.asarray(value)
+    if actual.shape != expected.shape:
+        raise ValueError(f"{name} {tool} {kind}: {actual.shape} != {expected.shape}")
+    error = np.abs(actual - expected).max() / max(np.abs(expected).max(), 1e-300)
+    if not error < 1e-9:
+        raise ValueError(f"{name} {tool} {kind}: relative error {error:.2e}")
 
 
 def casadi_row(mod, ref, params_as_inputs=False):
@@ -361,15 +367,17 @@ def casadi_row(mod, ref, params_as_inputs=False):
     x, p, res = casadi_model(mod, params_as_inputs)
     pv = [mod.params[n] for n in sorted(mod.params)] if params_as_inputs else []
     t = time.perf_counter()
+    res = ca.cse(res)
     F0 = ca.Function("F", [x, p], [res])
     F0(x0, pv)
     sf = time.perf_counter() - t
     t = time.perf_counter()
-    J0 = ca.Function("J", [x, p], [ca.jacobian(res, x)])
+    J0 = ca.Function("J", [x, p], [ca.jacobian(res, x)], {"cse": True})
     J0(x0, pv)
     sj = time.perf_counter() - t
     xc = x0 + 0.01
-    check(mod.name, "CasADi", np.array(F0(xc, pv)).ravel(), np.array(J0(xc, pv)), ref)
+    check(mod.name, "CasADi", "F", np.array(F0(xc, pv)).ravel(), ref)
+    check(mod.name, "CasADi", "J", J0(xc, pv), ref)
     return [sf, sj, buffer_call(F0, x0, pv), buffer_call(J0, x0, pv), "ok"]
 
 
@@ -393,20 +401,14 @@ def jax_child(values_dir, path, out):
     ref = json.load(open(os.path.join(values_dir, f"{mod.name}.values.json")))
     x0 = jnp.asarray(mod.x0[[i for i, _ in mod.states]])
     r = jax_model(mod)
-    Fj, Jj = jax.jit(r), jax.jit(jax.jacfwd(r))
-    t = time.perf_counter()
-    Fj(x0).block_until_ready()
-    sf = time.perf_counter() - t
-    cf = per_call(lambda y: Fj(y).block_until_ready(), x0)
-    with open(out, "a") as f:
-        print("F", sf, cf, file=f)
-    t = time.perf_counter()
-    Jj(x0).block_until_ready()
-    sj = time.perf_counter() - t
-    check(mod.name, "JAX", np.asarray(Fj(x0 + 0.01)), np.asarray(Jj(x0 + 0.01)), ref)
-    cj = per_call(lambda y: Jj(y).block_until_ready(), x0)
-    with open(out, "a") as f:
-        print("J", sj, cj, file=f)
+    for kind, fn in (("F", jax.jit(r)), ("J", jax.jit(jax.jacfwd(r)))):
+        t = time.perf_counter()
+        fn(x0).block_until_ready()
+        setup = time.perf_counter() - t
+        check(mod.name, "JAX", kind, fn(x0 + 0.01), ref)
+        call = per_call(lambda y: fn(y).block_until_ready(), x0)
+        with open(out, "a") as f:
+            print(kind, setup, call, file=f)
 
 
 def jax_row(path, values_dir):
@@ -416,32 +418,43 @@ def jax_row(path, values_dir):
     import subprocess
     import tempfile
 
-    out = tempfile.mktemp(suffix=".jax")
+    with tempfile.NamedTemporaryFile(suffix=".jax", delete=False) as tmp:
+        out = tmp.name
+    start = time.perf_counter()
     child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--jax-child", values_dir, path, out],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc, start, status = psutil.Process(child.pid), time.perf_counter(), "ok"
+                             stdout=subprocess.DEVNULL)
+    proc, status = psutil.Process(child.pid), "ok"
     while child.poll() is None:
         try:
-            rss = sum(p.memory_info().rss for p in [proc, *proc.children(recursive=True)])
+            children = proc.children(recursive=True)
+            rss = sum(p.memory_info().rss for p in [proc, *children])
         except psutil.NoSuchProcess:
-            break
+            continue
         if rss > JAX_MEMORY:
             status = f"over {JAX_MEMORY // 2**30} GB"
         elif time.perf_counter() - start > JAX_SECONDS:
             status = f"over {JAX_SECONDS // 60} min"
         if status != "ok":
-            for p in [*proc.children(recursive=True), proc]:
-                p.kill()
+            for p in children:
+                try:
+                    p.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            child.kill()
             break
         time.sleep(0.5)
-    if status == "ok" and child.wait() != 0:
+    if child.wait() != 0 and status == "ok":
         status = "failed"
     got = {}
-    if os.path.exists(out):
-        for line in open(out):
+    with open(out) as results:
+        for line in results:
+            if not line.endswith("\n"):
+                break
             k, setup, call = line.split()
             got[k] = (float(setup), float(call))
-        os.remove(out)
+    os.remove(out)
+    if status == "ok" and len(got) != 2:
+        status = "failed"
     f, j = got.get("F", (None, None)), got.get("J", (None, None))
     return [f[0], j[0], f[1], j[1], status]
 

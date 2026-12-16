@@ -25,7 +25,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 sys.path.insert(0, os.path.join(HERE, ".."))
-from style import AMBER, BLUE, FONT, GREEN, GREY  # noqa: E402
+from style import AMBER, BLUE, FONT, GREEN, GREY, PURPLE  # noqa: E402
 
 STYLE = {
     "font.family": FONT,
@@ -158,6 +158,83 @@ def hierarchy():
     save(fig, "hierarchy")
 
 
+def compare():
+    """Medians and interquartile ranges for fresh builds and warm calls."""
+    from models import BATCHES, BUILDS, CIRCUITS, MODELS, PAIRS, ROUNDS
+
+    times = {}
+    nnz = {}
+    seeds = (42, 43)
+    for seed in seeds:
+        for kind in ("setup", "compare"):
+            for row in rows(f"{kind}-{seed}.csv"):
+                name = row["model"]
+                batch = int(row.get("batch", 0))
+                key = name, row["method"], batch, seed, int(row["round"])
+                if key in times:
+                    raise ValueError(f"Duplicate measurement for {key}")
+                if kind == "setup":
+                    times[key] = int(row["total_ns"]) / 1e6
+                else:
+                    if nnz.setdefault(name, row["nnz"]) != row["nnz"]:
+                        raise ValueError(f"Inconsistent Jacobian for {name}")
+                    times[key] = int(row["ns"]) / int(row["calls"]) / batch
+
+    def panel(filename, titles, series, batches, height):
+        fig, axes = plt.subplots(1, 2, figsize=(9.5, height), sharex=True, sharey=True)
+        for ax, title, tools, batch in zip(axes, titles, series, batches, strict=True):
+            y = 0
+            for name in MODELS:
+                methods = [t for t in tools if t != "OpenVAF" or name in CIRCUITS]
+                if ax is axes[0]:
+                    center = y + (len(methods) - 1) / 2
+                    ax.text(-0.06, center - 0.48, name, transform=ax.get_yaxis_transform(),
+                            ha="right", va="center", weight="bold")
+                    ax.text(-0.06, center + 0.48, f"{nnz[name]} entries", fontsize=10,
+                            transform=ax.get_yaxis_transform(), ha="right", va="center")
+                for tool in methods:
+                    color, marker = tools[tool]
+                    count = ROUNDS if batch else BUILDS
+                    values = [times.pop((name, tool, batch, seed, r))
+                              for seed in seeds for r in range(1, count + 1)]
+                    lo, med, hi = np.percentile(values, [25, 50, 75])
+                    ax.hlines(y, lo, hi, color=color, lw=2)
+                    ax.plot(med, y, marker, markerfacecolor="none", markeredgecolor=color,
+                            markeredgewidth=1.6, ms=7)
+                    label = f"{med:,.0f}" if batch else f"{med:.2f}"
+                    ax.text(1.25, y, label, ha="right", va="center", fontsize=11,
+                            transform=ax.get_yaxis_transform())
+                    y += 1
+                if name != list(MODELS)[-1]:
+                    ax.axhline(y - 0.1, color=GREY, lw=0.6, alpha=0.4)
+                    y += 0.8
+            ax.set_title(title, fontsize=12, weight="bold", pad=10)
+            ax.set_xscale("log")
+            ticks = [100, 1000, 10000] if batch else [0.1, 1, 10, 100]
+            ax.set_xticks(ticks, [f"{v:,}" for v in ticks])
+            ax.set_ylim(y - 0.25, -0.75)
+            ax.set_yticks([])
+            ax.spines["left"].set_visible(False)
+            ax.set_xlabel("ns per state vector" if batch else "ms to first result")
+            ax.minorticks_off()
+        handles = [Line2D([], [], marker=m, color=c, markerfacecolor="none",
+                          markeredgewidth=1.6, ls="", label=k)
+                   for k, (c, m) in (series[0] | series[1]).items()]
+        fig.legend(handles=handles, loc="upper center", ncol=len(handles), frameon=False,
+                   bbox_to_anchor=(0.54, 1.075))
+        save(fig, filename)
+
+    tape = {PAIRS[0]: (BLUE, "o"), PAIRS[1]: (AMBER, "s")}
+    native = {PAIRS[2]: (BLUE, "o"), PAIRS[3]: (AMBER, "s")}
+    compiled = native | {"JAX": (GREEN, "^"), "OpenVAF": (PURPLE, "D")}
+    titles = ("One state vector", f"Batch of {BATCHES[1]}")
+    panel("compare", titles, (compiled, compiled), BATCHES, 6.5)
+    panel("interpreters", titles, (tape, tape), BATCHES, 4.7)
+    panel("setup", ("Interpreted", "Native"), (tape, native), (0, 0), 4.7)
+    if times:
+        raise ValueError("Unexpected comparison rows")
+
+
 def modules():
     """rsdag against CasADi and JAX on SANE's circuits (modules_rsdag.csv,
     modules_other.csv): the residual and its Jacobian per call, and the
@@ -165,21 +242,40 @@ def modules():
     as inputs and as constants; the twelve BSIM4 amplifiers as their median
     and range. rsdag's interpreter (hatched) runs the same tape as its
     native code."""
-    ours = rows("modules_rsdag.csv")
-    other = rows("modules_other.csv")
-    groups = (("uA741, BJT", lambda m: m == "ua741"),
-              ("PSP103 ring", lambda m: m == "ring_psp103"),
-              ("BSIM4 amplifiers (12)", lambda m: m not in ("ua741", "ring_psp103")))
+    native = rows("modules_rsdag.csv")
+    foreign = rows("modules_other.csv")
+    ours = {x["module"]: x for x in native}
+    other = {(x["module"], x["tool"]): x for x in foreign}
+    cas_in, cas = "CasADi (parameter inputs)", "CasADi"
+    expected = {(m, tool) for m in ours for tool in (cas_in, cas, "JAX")}
+    if not ours or len(ours) != len(native) or len(other) != len(foreign) or other.keys() != expected:
+        raise ValueError("Each circuit needs exactly one row per tool and parameter mode")
+    limits = set()
+    for (m, tool), row in other.items():
+        if row["states"] != ours[m]["states"]:
+            raise ValueError(f"{m} {tool} has a different state count")
+        status = row["status"]
+        if status != "ok":
+            if tool != "JAX" or not status.startswith("over "):
+                raise ValueError(f"{m} {tool} failed: {status}")
+            limits.add(status)
+        for kind in ("f", "j"):
+            setup, call = row[f"setup_{kind}_s"], row[f"call_{kind}_us"]
+            if bool(setup) != bool(call) or (status == "ok" and not setup):
+                raise ValueError(f"{m} {tool} has incomplete {kind} timings")
+    amps = set(ours) - {"ua741", "ring_psp103"}
+    groups = [("uA741, BJT", {"ua741"} & ours.keys()),
+              ("PSP103 ring", {"ring_psp103"} & ours.keys()),
+              (f"BSIM4 amplifiers ({len(amps)})", amps)]
+    groups = [(label, mods) for label, mods in groups if mods]
 
     def ours_col(col, scale=1.0):
-        return lambda m: [float(x[col]) * scale for x in ours if x["module"] == m]
+        return lambda m: [float(ours[m][col]) * scale]
 
     def other_col(tool, col, scale=1.0):
-        return lambda m: [float(x[col]) * scale for x in other
-                          if x["module"] == m and x["tool"] == tool and x[col]]
+        return lambda m: [float(other[m, tool][col]) * scale] if other[m, tool][col] else []
 
     ms = 1e3
-    cas_in, cas = "CasADi (parameter inputs)", "CasADi"
     Bar = namedtuple("Bar", "label color parameters_constant hatch call_f_us call_j_us setup_f_ms setup_j_ms")
     bars = tuple(Bar(*b) for b in (
         ("rsdag", BLUE, False, "////",
@@ -201,18 +297,16 @@ def modules():
          other_col("JAX", "call_f_us"), other_col("JAX", "call_j_us"),
          other_col("JAX", "setup_f_s", ms), other_col("JAX", "setup_j_s", ms)),
     ))
-    modules_ = sorted({x["module"] for x in ours})
     fig, axes = plt.subplots(2, 2, figsize=(9.6, 6.4), sharey="row")
     width = 0.13
     panels = ((axes[0, 0], "Residual, per call", "call_f_us"), (axes[0, 1], "Jacobian, per call", "call_j_us"),
               (axes[1, 0], "Residual, setup", "setup_f_ms"), (axes[1, 1], "Jacobian, setup", "setup_j_ms"))
     for a, title, measure in panels:
-        for gi, (gname, member) in enumerate(groups):
-            mods = [m for m in modules_ if member(m)]
+        for gi, (_, mods) in enumerate(groups):
             for bi, bar in enumerate(bars):
                 vals = [v for m in mods for v in getattr(bar, measure)(m)]
                 x = gi + (bi - (len(bars) - 1) / 2) * width
-                if not vals:
+                if len(vals) != len(mods):
                     a.text(x, 1.2, "x", color=bar.color, ha="center", va="bottom", fontsize=9)
                     continue
                 med = float(np.median(vals))
@@ -229,11 +323,14 @@ def modules():
     axes[0, 0].set_ylabel("microseconds")
     axes[1, 0].set_ylabel("milliseconds")
     key(fig, (("rsdag", BLUE), ("CasADi", AMBER), ("JAX", GREEN)), (), y=-0.015)
-    fig.legend(handles=[Patch(fc="none", ec=GREY, lw=1.2, label="parameters as inputs"),
-                        Patch(fc=GREY, ec=GREY, label="parameters as constants"),
-                        Patch(fc="none", ec=GREY, lw=1.2, hatch="////", label="rsdag interpreter"),
-                        Line2D([], [], color=GREY, marker="$x$", ls="", label="no compile in 1 min")],
-               loc="lower center", ncol=4, frameon=False, fontsize=8, bbox_to_anchor=(0.5, -0.05))
+    handles = [Patch(fc="none", ec=GREY, lw=1.2, label="parameters as inputs"),
+               Patch(fc=GREY, ec=GREY, label="parameters as constants"),
+               Patch(fc="none", ec=GREY, lw=1.2, hatch="////", label="rsdag interpreter")]
+    if limits:
+        label = "incomplete (JAX process " + " or ".join(sorted(limits)) + " per circuit)"
+        handles.append(Line2D([], [], color=GREY, marker="$x$", ls="", label=label))
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False, fontsize=8,
+               bbox_to_anchor=(0.5, -0.05))
     save(fig, "modules")
 
 
@@ -243,6 +340,8 @@ if __name__ == "__main__":
     matrices()
     hierarchy()
     names = ["ops", "dense", "matrices", "hierarchy"]
+    compare()
+    names.extend(("compare", "interpreters", "setup"))
     if os.path.exists(os.path.join(DATA, "modules_other.csv")):
         modules()
         names.append("modules")

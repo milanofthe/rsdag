@@ -333,7 +333,78 @@ the error bound of the operation.
 
 ## Benchmarks
 
-The first four figures were measured at 479d389 with the examples that
+### Five models with 32 states
+
+One call returns 32 function values and every structurally nonzero entry
+of the Jacobian. Two diode networks have the same number of branches and
+Jacobian entries. One connects the nodes in a chain, the other in a binary
+tree. The other models are a ring of 16 masses with nonlinear springs, a
+Brusselator reaction on a periodic 4 by 4 grid and 32 globally coupled
+Kuramoto oscillators.
+
+The first two plots show warm Python calls on one logical CPU of a
+Threadripper 9980X running Linux. Each marker gives the median of 60
+rounds. The lines span the middle 50 percent. The right column gives
+the time per vector in a batch of 512 independent inputs.
+
+![RSDAG Tape and CasADi SX in nanoseconds per vector](docs/bench/interpreters.svg)
+
+![Native RSDAG, CasADi C, JAX and OpenVAF in nanoseconds per vector](docs/bench/compare.svg)
+
+For the first call I timed the whole path from the model equations to
+the first result for one input. This includes differentiation, tape
+construction and, for the native versions, code generation and loading.
+The markers show the median of eight fresh builds after imports.
+
+![Time to first result for the interpreters and native backends in milliseconds](docs/bench/setup.svg)
+
+<details>
+<summary>Methods, checks and reproduction</summary>
+
+The [models](docs/bench/models.py) use fixed parameters and float64.
+RSDAG (894df0e) puts the values and Jacobian on one tape with
+`Scope.sparse_jacobian(..., include_values=True)`. The interpreter runs
+that tape directly. The native backend emits machine code from it.
+CasADi 3.8.2 uses one SX function with common subexpression elimination.
+The SX interpreter runs it directly or GCC 13.3 compiles the generated C
+with `-O3`. JAX 0.12.1 uses `jit` and `vmap`. Columns with disjoint row sets
+share a forward derivative direction. For the two circuits,
+OpenVAF-Reloaded (5ed9e63a) compiles each network as a single Verilog-A
+device. The [OSDI driver](docs/bench/osdi.c) evaluates it and loads its
+DC residual and Jacobian.
+
+CasADi and OpenVAF use prebound buffers. RSDAG takes NumPy buffers
+through `eval` and `eval_many`. JAX takes a CPU array and returns the
+result to NumPy before the timer stops. Dispatch and internal copies
+contribute to these times, particularly for single vectors.
+
+The [runner](docs/bench/compare.py) pins the process before importing
+the numerical libraries. It changes the inputs and rotates the order of
+the methods each round. Each timed loop repeats calls with the same input.
+NumPy supplies the reference values and a complex-step derivative for
+each column, including the zeros outside the sparse pattern. Each loop
+ends with a check of the values and derivatives. The two runs use
+seeds 42 and 43. The [raw data](docs/bench/data/) include separate build
+and first-result times as well as the repeated calls.
+
+To repeat the measurements on Linux with Python 3.12 and NumPy 2.5.5,
+install the RSDAG release wheel built from this checkout, CasADi and
+JAX for CPU. Set `OPENVAF` to the compiler executable and `C_INCLUDE_PATH`
+to the directory containing the [OSDI 0.4 header](https://github.com/OpenVAF/OpenVAF-Reloaded/blob/5ed9e63afe70ac95129a78af7b3732e7d431b1e5/openvaf/osdi/header/osdi_0_4.h).
+Matplotlib draws the figures.
+
+```sh
+for seed in 42 43; do
+    python docs/bench/compare.py "$seed" "docs/bench/data/setup-$seed.csv" > "docs/bench/data/compare-$seed.csv"
+done
+python docs/bench/plot.py
+```
+
+</details>
+
+### Compiler and evaluation costs
+
+The next four figures were measured at 479d389 with the examples that
 `scripts/bench.sh` runs, on an AMD Ryzen Threadripper 9980X (Linux) with no
 other job on the machine. Each example ran three times, pinned to one core
 that held 5.4 GHz, and the figures show the median of the three runs per
@@ -369,24 +440,13 @@ with the body times its outputs (`rsdag-tape/examples/hierarchy.rs`).
 
 ![A wide body, called once](docs/bench/hierarchy.svg)
 
-Against CasADi and JAX on circuits: the twelve AnalogGym amplifiers
-(BSIM4), a nine-stage PSP103 ring oscillator and the uA741, as SANE exports
-them (rsdag modules; `rsdag-jit/examples/modules.rs`,
-`docs/bench/modules.py`). The residual and its Jacobian on one core, per
-call and the setup before the first call (building and compiling the
-function): the DC residual (the derivatives and time the constant zero,
-rsdag's calls specialized to them), with the parameters as inputs (rsdag
-keeps them in the prolog) and as constants (every instance's parameter
-branches decided at build time). Hatched: rsdag's interpreter on the same
-tape as its native code. The circuits are hierarchical (subcircuits of
-devices); CasADi and JAX get them composed into one function by rsdag
-first, so all three start from the same expressions. CasADi builds SX
-functions and runs through its buffer interface, JAX maps each device body
-over its instances with `vmap` and builds the Jacobian dense; it compiles
-neither the PSP103 nor the BSIM4 Jacobians within a minute. The circuits
-were measured at 8d5ac4b on one core of an AMD Ryzen 9 9900X (Windows 11).
-
-![Against CasADi and JAX](docs/bench/modules.svg)
+The [earlier circuit measurements](docs/bench/modules.svg) at 8d5ac4b
+used SANE exports of the uA741, a PSP103 ring oscillator and twelve BSIM4
+amplifiers on a Ryzen 9 9900X. They used different interfaces and output
+formats. RSDAG ran from Rust, CasADi used the SX interpreter and JAX
+formed a dense Jacobian. The one-minute limit applied to the entire JAX
+process per circuit, including imports and residual timings. It does
+not measure Jacobian compilation time.
 
 ## Rust
 
@@ -430,7 +490,7 @@ with `gt`, `lt`, ... expresses elementwise conditions.
 cargo test --workspace
 scripts/ci.sh                                            # the full gate, locally
 scripts/diagrams.sh                                      # the README diagrams (needs TeX Live or MiKTeX)
-scripts/bench.sh                                         # the README benchmarks, measured afresh (needs matplotlib)
+scripts/bench.sh                                         # the Rust benchmarks and plots (needs matplotlib)
 scripts/social.sh                                        # the cards in docs/social (needs matplotlib)
 maturin build --release -m crates/rsdag-py/Cargo.toml   # the Python wheel
 ```

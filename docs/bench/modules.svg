@@ -2651,38 +2651,38 @@ L 402.318416 451.318187
   </g>
   <g id="legend_2">
    <g id="patch_82">
-    <path d="M 105.343416 470.246188
-L 121.343416 470.246188
-L 121.343416 464.646187
-L 105.343416 464.646187
-L 105.343416 470.246188
+    <path d="M 50.672791 470.246188
+L 66.672791 470.246188
+L 66.672791 464.646187
+L 50.672791 464.646187
+L 50.672791 470.246188
 z
 " style="fill: none; stroke: #808080; stroke-width: 1.2; stroke-linejoin: miter"/>
    </g>
    <g id="text_35">
-    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="127.743416" y="470.246188" transform="rotate(-0 127.743416 470.246188)">parameters as inputs</text>
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="73.072791" y="470.246188" transform="rotate(-0 73.072791 470.246188)">parameters as inputs</text>
    </g>
    <g id="patch_83">
-    <path d="M 229.045916 470.246188
-L 245.045916 470.246188
-L 245.045916 464.646187
-L 229.045916 464.646187
+    <path d="M 174.375291 470.246188
+L 190.375291 470.246188
+L 190.375291 464.646187
+L 174.375291 464.646187
 z
 " style="fill: #808080; stroke: #808080; stroke-linejoin: miter"/>
    </g>
    <g id="text_36">
-    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="251.445916" y="470.246188" transform="rotate(-0 251.445916 470.246188)">parameters as constants</text>
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="196.775291" y="470.246188" transform="rotate(-0 196.775291 470.246188)">parameters as constants</text>
    </g>
    <g id="patch_84">
-    <path d="M 366.947166 470.246188
-L 382.947166 470.246188
-L 382.947166 464.646187
-L 366.947166 464.646187
+    <path d="M 312.276541 470.246188
+L 328.276541 470.246188
+L 328.276541 464.646187
+L 312.276541 464.646187
 z
 " style="fill: url(#he82c029376); stroke: #808080; stroke-width: 1.2; stroke-linejoin: miter"/>
    </g>
    <g id="text_37">
-    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="389.347166" y="470.246188" transform="rotate(-0 389.347166 470.246188)">rsdag interpreter</text>
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="334.676541" y="470.246188" transform="rotate(-0 334.676541 470.246188)">rsdag interpreter</text>
    </g>
    <g id="line2d_272">
     <defs>
@@ -2703,11 +2703,11 @@ z
 " style="stroke: #808080"/>
     </defs>
     <g>
-     <use xlink:href="#mfce1c7e6cb" x="481.503416" y="467.446188" style="fill: #808080; stroke: #808080"/>
+     <use xlink:href="#mfce1c7e6cb" x="426.832791" y="467.446188" style="fill: #808080; stroke: #808080"/>
     </g>
    </g>
    <g id="text_38">
-    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="495.903416" y="470.246188" transform="rotate(-0 495.903416 470.246188)">no compile in 1 min</text>
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #808080" x="441.232791" y="470.246188" transform="rotate(-0 441.232791 470.246188)">incomplete (JAX process over 1 min per circuit)</text>
    </g>
   </g>
  </g>
