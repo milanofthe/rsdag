@@ -10,6 +10,35 @@ use rsdag_tape::Program;
 use rsdag_tape::Tape;
 
 #[test]
+fn sine_and_cosine_follow_values_across_chunks_and_slot_reuse() {
+    let mut g = Graph::<F64>::new();
+    let (x, xs) = sym(&mut g, "x");
+    let (y, ys) = sym(&mut g, "y");
+    let sum = g.add(x, y);
+    let mut chain = sum;
+    for _ in 0..6 {
+        let s = g.sin(chain);
+        chain = g.cos(s);
+    }
+    let roots = [g.sin(x), g.cos(y), g.cos(sum), chain, g.cos(x), g.sin(y)];
+    let tape = Tape::compile(&g, &roots, &[xs, ys], &rsdag_tape::Cache::new());
+    for chunk_ops in [1, rsdag_jit::CHUNK_OPS] {
+        let opts = Options {
+            chunk_ops,
+            ..Options::default()
+        };
+        let native = NativeTape::compile_opts(&tape, &opts, &[]).unwrap();
+        let mut work = vec![f64::NAN; native.work_len()];
+        let mut out = [f64::NAN; 6];
+        for x in [-0.0, 0.25, -2.0, f64::MAX, f64::INFINITY, f64::NAN] {
+            let inputs = [x, 0.75];
+            native.eval_into(&inputs, &mut work, &mut out);
+            assert!(common::same(&out, &outputs(&tape, &inputs)), "{x}");
+        }
+    }
+}
+
+#[test]
 fn mixed_outputs_keep_their_order_across_main_passes() {
     let mut g = Graph::<F64>::new();
     let (p, ps) = sym(&mut g, "p");

@@ -453,6 +453,7 @@ pub fn unary_is_arithmetic(op: UnaryOp) -> bool {
 /// `inf`/`NaN`, so a single out-of-range internal node cannot poison the residual
 /// and Jacobian. Every in-range argument evaluates identically to the bare op.
 /// The derivative rules in [`crate::autodiff`] mirror these guards exactly.
+#[inline(always)]
 pub fn unary_f64(op: UnaryOp, x: f64) -> f64 {
     match op {
         UnaryOp::Exp => exp_guarded(x),

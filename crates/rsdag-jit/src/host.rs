@@ -32,6 +32,23 @@ unary_trampolines! {
     h_sinh = Sinh, h_cosh = Cosh, h_tanh = Tanh, h_atan = Atan, h_floor = Floor,
 }
 
+pub(crate) fn paired_addr(op: UnaryOp) -> *const () {
+    match op {
+        UnaryOp::Sin => h_sincos::<true> as *const (),
+        UnaryOp::Cos => h_sincos::<false> as *const (),
+        _ => unreachable!("only a sine and cosine form a pair"),
+    }
+}
+
+unsafe extern "C" fn h_sincos<const SIN_FIRST: bool>(x: f64, saved: *mut f64) -> f64 {
+    let sin = unary_f64(UnaryOp::Sin, x);
+    let cos = unary_f64(UnaryOp::Cos, x);
+    let (first, second) = if SIN_FIRST { (sin, cos) } else { (cos, sin) };
+    // SAFETY: Each pair has its own slot after the scratch area in the checked work buffer.
+    unsafe { saved.write(second) }
+    first
+}
+
 pub(crate) extern "C" fn h_unary_ext(op: u32, x: f64) -> f64 {
     unary_f64(UnaryOp::from_code(op), x)
 }
