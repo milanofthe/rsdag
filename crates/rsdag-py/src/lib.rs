@@ -414,16 +414,26 @@ impl Scope {
     /// The Jacobian `d outputs / d inputs[wrt]` in its nonzeros: a program
     /// whose outputs are the structurally nonzero entries, row by row in
     /// ascending columns, with that pattern (`Program.pattern`).
-    #[pyo3(signature = (outputs, wrt = vec![]))]
+    /// With `include_values=True`, the function values precede the Jacobian
+    /// entries on the same tape. The pattern describes only the Jacobian.
+    #[pyo3(signature = (outputs, wrt = vec![], *, include_values = false))]
     pub fn sparse_jacobian(
         &self,
         outputs: &Bound<'_, PyList>,
         wrt: Vec<usize>,
+        include_values: bool,
     ) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
         let wrt = self.wrt_symbols(&wrt)?;
         let jac = rsdag_graph::Coo::jacobian(&mut self.g.graph.borrow_mut(), &ids, &wrt);
-        let mut p = self.program(&jac.vals);
+        let roots = if include_values {
+            let mut roots = ids;
+            roots.extend(jac.vals);
+            roots
+        } else {
+            jac.vals
+        };
+        let mut p = self.program(&roots);
         p.sparse_jacobian_pattern = Some((jac.rows, jac.cols));
         Ok(p)
     }

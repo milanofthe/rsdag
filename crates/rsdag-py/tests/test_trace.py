@@ -271,3 +271,16 @@ def test_sparse_jacobian_matches_the_dense_one():
         got = np.zeros_like(dense)
         got[rows, cols] = vals
         assert np.array_equal(got, dense)
+
+
+def test_values_and_sparse_jacobian_share_the_output_buffer():
+    from rsdag import Scope
+
+    scope = Scope()
+    x, y = scope.input(), scope.input()
+    program = scope.sparse_jacobian([x * y, x + 1], include_values=True)
+    assert program.pattern == ([0, 0, 1], [0, 1, 0])
+    for native in (False, True):
+        if native:
+            program.compile_native()
+        assert program.eval([2.0, 3.0]) == [6.0, 3.0, 3.0, 2.0, 1.0]
