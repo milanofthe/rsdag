@@ -7,6 +7,7 @@ black on white with the same blue.
 """
 
 BLUE, AMBER, GREEN = "#3b82f6", "#f59e0b", "#22c55e"
+PURPLE = "#a855f7"
 GREY = "#808080"
 BLACK, WHITE = "#000000", "#ffffff"
 FONT = ["DejaVu Sans", "sans-serif"]

@@ -333,7 +333,67 @@ the error bound of the operation.
 
 ## Benchmarks
 
-The first four figures were measured at 479d389 with the examples that
+### Five models with 32 states
+
+One call returns 32 function values and every structurally nonzero entry
+of the Jacobian. Two diode networks have the same number of branches and
+Jacobian entries. One connects the nodes in a chain, the other in a binary
+tree. The other models are a ring of 16 masses with nonlinear springs, a
+Brusselator reaction on a periodic 4 by 4 grid and 32 globally coupled
+Kuramoto oscillators.
+
+![Median nanoseconds per state vector for single calls and batches of 512, with the Jacobian entry count for each model](docs/bench/compare.svg)
+
+Each marker shows the median of 24 rounds on one logical CPU of a
+Threadripper 9980X running Linux. The lines span the middle 50 percent.
+The times include Python dispatch and access to the float64 result on
+the CPU. Compilation happens before timing. The batch column gives
+time per vector for 512 independent inputs.
+
+<details>
+<summary>Methods, checks and reproduction</summary>
+
+The [models](docs/bench/models.py) use fixed parameters. RSDAG 6.0.0
+(4820d55) compiles the values and sparse Jacobian into one native program.
+CasADi 3.8.2 compiles an SX function with common subexpression elimination
+using its C code generator and GCC 13.3 with `-O3`. JAX 0.12.1 uses
+`jit` and `vmap`. Columns with disjoint row sets share a forward
+derivative direction. For the two
+circuits, OpenVAF-Reloaded (5ed9e63a) compiles each network as a single
+Verilog-A device. The [OSDI driver](docs/bench/osdi.c) evaluates it and
+loads its DC residual and Jacobian.
+
+CasADi and OpenVAF use prebound buffers. RSDAG takes NumPy buffers
+through `eval` and `eval_many`. JAX takes a CPU array and returns the
+result to NumPy before the timer stops. Dispatch and internal copies
+contribute to these times, particularly for single vectors.
+
+The [runner](docs/bench/compare.py) pins the process before importing
+the numerical libraries. It changes the inputs and rotates the order of
+the methods each round. Each timed loop repeats calls with the same input.
+NumPy supplies the reference values and a complex-step derivative for
+each column, including the zeros outside the sparse pattern. Each loop
+ends with a check of the values and derivatives. The two runs use
+seeds [42](docs/bench/data/compare-42.csv) and [43](docs/bench/data/compare-43.csv).
+
+To repeat the measurements on Linux with Python 3.12 and NumPy 2.5.5,
+install the RSDAG release wheel built from this checkout, CasADi and
+JAX for CPU. Set `OPENVAF` to the compiler executable and `C_INCLUDE_PATH`
+to the directory containing the [OSDI 0.4 header](https://github.com/OpenVAF/OpenVAF-Reloaded/blob/5ed9e63afe70ac95129a78af7b3732e7d431b1e5/openvaf/osdi/header/osdi_0_4.h).
+Matplotlib draws the figures.
+
+```sh
+for seed in 42 43; do
+    python docs/bench/compare.py "$seed" > "docs/bench/data/compare-$seed.csv"
+done
+python docs/bench/plot.py
+```
+
+</details>
+
+### Compiler and evaluation costs
+
+The next four figures were measured at 479d389 with the examples that
 `scripts/bench.sh` runs, on an AMD Ryzen Threadripper 9980X (Linux) with no
 other job on the machine. Each example ran three times, pinned to one core
 that held 5.4 GHz, and the figures show the median of the three runs per
@@ -419,7 +479,7 @@ with `gt`, `lt`, ... expresses elementwise conditions.
 cargo test --workspace
 scripts/ci.sh                                            # the full gate, locally
 scripts/diagrams.sh                                      # the README diagrams (needs TeX Live or MiKTeX)
-scripts/bench.sh                                         # the README benchmarks, measured afresh (needs matplotlib)
+scripts/bench.sh                                         # the Rust benchmarks and plots (needs matplotlib)
 scripts/social.sh                                        # the cards in docs/social (needs matplotlib)
 maturin build --release -m crates/rsdag-py/Cargo.toml   # the Python wheel
 ```
