@@ -50,6 +50,29 @@ program.compile_native()
 values = program.eval([2.0, 3.0])  # [6.0, 3.0, 3.0, 2.0, 1.0]
 ```
 
+## Repeated evaluation
+
+When the same arrays hold the inputs and results at each step, bind
+them once. Each call reads the current inputs and writes the result
+into `out`. The program above returns two values and three derivatives.
+
+```python
+inputs = np.array([2.0, 3.0])
+out = np.empty(program.n_outputs)
+evaluate = program.bind(inputs, out)
+evaluate()
+inputs[0] = 4.0
+evaluate()
+assert out.tolist() == [12.0, 5.0, 3.0, 4.0, 1.0]
+```
+
+Use C-contiguous float64 buffers, either flat or with one vector per
+row. The binding holds both buffers and reuses its own workspace.
+It copies the inputs before evaluation, so input and output may overlap.
+Keep the storage and layout fixed while bound. For concurrent evaluations
+use separate bindings with independent output buffers and leave the
+inputs unchanged during each call.
+
 ## License
 
 GNU Affero General Public License v3.0. The copyright holder licenses rsdag
