@@ -165,21 +165,40 @@ def modules():
     as inputs and as constants; the twelve BSIM4 amplifiers as their median
     and range. rsdag's interpreter (hatched) runs the same tape as its
     native code."""
-    ours = rows("modules_rsdag.csv")
-    other = rows("modules_other.csv")
-    groups = (("uA741, BJT", lambda m: m == "ua741"),
-              ("PSP103 ring", lambda m: m == "ring_psp103"),
-              ("BSIM4 amplifiers (12)", lambda m: m not in ("ua741", "ring_psp103")))
+    native = rows("modules_rsdag.csv")
+    foreign = rows("modules_other.csv")
+    ours = {x["module"]: x for x in native}
+    other = {(x["module"], x["tool"]): x for x in foreign}
+    cas_in, cas = "CasADi (parameter inputs)", "CasADi"
+    expected = {(m, tool) for m in ours for tool in (cas_in, cas, "JAX")}
+    if not ours or len(ours) != len(native) or len(other) != len(foreign) or other.keys() != expected:
+        raise ValueError("Each circuit needs exactly one row per tool and parameter mode")
+    limits = set()
+    for (m, tool), row in other.items():
+        if row["states"] != ours[m]["states"]:
+            raise ValueError(f"{m} {tool} has a different state count")
+        status = row["status"]
+        if status != "ok":
+            if tool != "JAX" or not status.startswith("over "):
+                raise ValueError(f"{m} {tool} failed: {status}")
+            limits.add(status)
+        for kind in ("f", "j"):
+            setup, call = row[f"setup_{kind}_s"], row[f"call_{kind}_us"]
+            if bool(setup) != bool(call) or (status == "ok" and not setup):
+                raise ValueError(f"{m} {tool} has incomplete {kind} timings")
+    amps = set(ours) - {"ua741", "ring_psp103"}
+    groups = [("uA741, BJT", {"ua741"} & ours.keys()),
+              ("PSP103 ring", {"ring_psp103"} & ours.keys()),
+              (f"BSIM4 amplifiers ({len(amps)})", amps)]
+    groups = [(label, mods) for label, mods in groups if mods]
 
     def ours_col(col, scale=1.0):
-        return lambda m: [float(x[col]) * scale for x in ours if x["module"] == m]
+        return lambda m: [float(ours[m][col]) * scale]
 
     def other_col(tool, col, scale=1.0):
-        return lambda m: [float(x[col]) * scale for x in other
-                          if x["module"] == m and x["tool"] == tool and x[col]]
+        return lambda m: [float(other[m, tool][col]) * scale] if other[m, tool][col] else []
 
     ms = 1e3
-    cas_in, cas = "CasADi (parameter inputs)", "CasADi"
     Bar = namedtuple("Bar", "label color parameters_constant hatch call_f_us call_j_us setup_f_ms setup_j_ms")
     bars = tuple(Bar(*b) for b in (
         ("rsdag", BLUE, False, "////",
@@ -201,18 +220,16 @@ def modules():
          other_col("JAX", "call_f_us"), other_col("JAX", "call_j_us"),
          other_col("JAX", "setup_f_s", ms), other_col("JAX", "setup_j_s", ms)),
     ))
-    modules_ = sorted({x["module"] for x in ours})
     fig, axes = plt.subplots(2, 2, figsize=(9.6, 6.4), sharey="row")
     width = 0.13
     panels = ((axes[0, 0], "Residual, per call", "call_f_us"), (axes[0, 1], "Jacobian, per call", "call_j_us"),
               (axes[1, 0], "Residual, setup", "setup_f_ms"), (axes[1, 1], "Jacobian, setup", "setup_j_ms"))
     for a, title, measure in panels:
-        for gi, (gname, member) in enumerate(groups):
-            mods = [m for m in modules_ if member(m)]
+        for gi, (_, mods) in enumerate(groups):
             for bi, bar in enumerate(bars):
                 vals = [v for m in mods for v in getattr(bar, measure)(m)]
                 x = gi + (bi - (len(bars) - 1) / 2) * width
-                if not vals:
+                if len(vals) != len(mods):
                     a.text(x, 1.2, "x", color=bar.color, ha="center", va="bottom", fontsize=9)
                     continue
                 med = float(np.median(vals))
@@ -229,11 +246,14 @@ def modules():
     axes[0, 0].set_ylabel("microseconds")
     axes[1, 0].set_ylabel("milliseconds")
     key(fig, (("rsdag", BLUE), ("CasADi", AMBER), ("JAX", GREEN)), (), y=-0.015)
-    fig.legend(handles=[Patch(fc="none", ec=GREY, lw=1.2, label="parameters as inputs"),
-                        Patch(fc=GREY, ec=GREY, label="parameters as constants"),
-                        Patch(fc="none", ec=GREY, lw=1.2, hatch="////", label="rsdag interpreter"),
-                        Line2D([], [], color=GREY, marker="$x$", ls="", label="no compile in 1 min")],
-               loc="lower center", ncol=4, frameon=False, fontsize=8, bbox_to_anchor=(0.5, -0.05))
+    handles = [Patch(fc="none", ec=GREY, lw=1.2, label="parameters as inputs"),
+               Patch(fc=GREY, ec=GREY, label="parameters as constants"),
+               Patch(fc="none", ec=GREY, lw=1.2, hatch="////", label="rsdag interpreter")]
+    if limits:
+        label = "incomplete (JAX process " + " or ".join(sorted(limits)) + " per circuit)"
+        handles.append(Line2D([], [], color=GREY, marker="$x$", ls="", label=label))
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False, fontsize=8,
+               bbox_to_anchor=(0.5, -0.05))
     save(fig, "modules")
 
 

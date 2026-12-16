@@ -369,24 +369,13 @@ with the body times its outputs (`rsdag-tape/examples/hierarchy.rs`).
 
 ![A wide body, called once](docs/bench/hierarchy.svg)
 
-Against CasADi and JAX on circuits: the twelve AnalogGym amplifiers
-(BSIM4), a nine-stage PSP103 ring oscillator and the uA741, as SANE exports
-them (rsdag modules; `rsdag-jit/examples/modules.rs`,
-`docs/bench/modules.py`). The residual and its Jacobian on one core, per
-call and the setup before the first call (building and compiling the
-function): the DC residual (the derivatives and time the constant zero,
-rsdag's calls specialized to them), with the parameters as inputs (rsdag
-keeps them in the prolog) and as constants (every instance's parameter
-branches decided at build time). Hatched: rsdag's interpreter on the same
-tape as its native code. The circuits are hierarchical (subcircuits of
-devices); CasADi and JAX get them composed into one function by rsdag
-first, so all three start from the same expressions. CasADi builds SX
-functions and runs through its buffer interface, JAX maps each device body
-over its instances with `vmap` and builds the Jacobian dense; it compiles
-neither the PSP103 nor the BSIM4 Jacobians within a minute. The circuits
-were measured at 8d5ac4b on one core of an AMD Ryzen 9 9900X (Windows 11).
-
-![Against CasADi and JAX](docs/bench/modules.svg)
+The [earlier circuit measurements](docs/bench/modules.svg) at 8d5ac4b
+used SANE exports of the uA741, a PSP103 ring oscillator and twelve BSIM4
+amplifiers on a Ryzen 9 9900X. They used different interfaces and output
+formats. RSDAG ran from Rust, CasADi used the SX interpreter and JAX
+formed a dense Jacobian. The one-minute limit applied to the entire JAX
+process per circuit, including imports and residual timings. It does
+not measure Jacobian compilation time.
 
 ## Rust
 
