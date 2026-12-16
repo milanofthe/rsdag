@@ -12,6 +12,9 @@ publish = false
 name = "_rsdag"
 crate-type = ["cdylib"]
 
+[features]
+bench = []
+
 [dependencies]
 rsdag-graph.workspace = true
 rsdag-tape.workspace = true

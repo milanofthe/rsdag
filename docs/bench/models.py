@@ -3,6 +3,7 @@ import numpy as np
 
 N = 32
 BATCHES = (1, 512)
+ROTATION = 32
 ROUNDS = 30
 BUILDS = 4
 PAIRS = ("RSDAG Tape", "CasADi SX", "RSDAG Native", "CasADi C")

@@ -342,19 +342,36 @@ tree. The other models are a ring of 16 masses with nonlinear springs, a
 Brusselator reaction on a periodic 4 by 4 grid and 32 globally coupled
 Kuramoto oscillators.
 
-The first two plots show warm Python calls on one logical CPU of a
-Threadripper 9980X running Linux. Each marker gives the median of 60
-rounds. The lines span the middle 50 percent. The right column gives
-the time per vector in a batch of 512 independent inputs.
+All measurements ran on one logical CPU of a Threadripper 9980X under
+Linux.
 
-![RSDAG Tape and CasADi SX in nanoseconds per vector](docs/bench/interpreters.svg)
+#### Direct calls from Rust and C
 
-![Native RSDAG, CasADi C, JAX and OpenVAF in nanoseconds per vector](docs/bench/compare.svg)
+A solver usually evaluates one operating point at a time. Here the Rust
+and C loops cycle through 32 inputs, calling the interpreter or the
+compiled function once per input. The loops reuse their work buffers.
+Each marker shows the median of seven process medians, each based on 30
+rounds. The lines span the full range of the seven medians.
 
-For the first call I timed the whole path from the model equations to
-the first result for one input. This includes differentiation, tape
-construction and, for the native versions, code generation and loading.
-The markers show the median of eight fresh builds after imports.
+![Direct Rust and C calls for interpreted and compiled models in nanoseconds per state vector](docs/bench/direct.svg)
+
+#### Calls from Python
+
+The left column measures one state vector per Python call. The right
+column gives the time per vector when a single call evaluates 512
+independent inputs. The markers show the median of 60 rounds and the
+lines span the middle 50 percent.
+
+![RSDAG Tape and CasADi SX from Python in nanoseconds per vector](docs/bench/interpreters.svg)
+
+![Compiled RSDAG, CasADi C, JAX and OpenVAF from Python in nanoseconds per vector](docs/bench/compare.svg)
+
+#### Time to first result
+
+The timer starts before graph construction in Python and stops when the
+first result is available. It includes differentiation, tape construction
+and, for the compiled versions, code generation and loading. Each marker
+shows the median of eight fresh builds after imports.
 
 ![Time to first result for the interpreters and native backends in milliseconds](docs/bench/setup.svg)
 
@@ -362,7 +379,7 @@ The markers show the median of eight fresh builds after imports.
 <summary>Methods, checks and reproduction</summary>
 
 The [models](docs/bench/models.py) use fixed parameters and float64.
-RSDAG (7ffc1f1) puts the values and Jacobian on one tape with
+RSDAG (4079b8b) puts the values and Jacobian on one tape with
 `Scope.sparse_jacobian(..., include_values=True)`. The interpreter runs
 that tape directly. The native backend emits machine code from it.
 CasADi 3.8.2 uses one SX function with common subexpression elimination.
@@ -373,30 +390,41 @@ OpenVAF-Reloaded (5ed9e63a) compiles each network as a single Verilog-A
 device. The [OSDI driver](docs/bench/osdi.c) evaluates it and loads its
 DC residual and Jacobian.
 
-RSDAG, CasADi and OpenVAF bind the input and output buffers before
-the warm calls. In RSDAG, [`program.bind(inputs, out)`](crates/rsdag-py/README.md#repeated-evaluation)
+The [direct benchmark](docs/bench/direct.py) builds the same programs
+as the Python benchmark. The Rust loop calls `Program::eval_into`.
+The [C loop](docs/bench/direct.c) calls the CasADi C API for SX and the
+generated function for compiled code. Python supplies the inputs and
+checks the outputs outside both timers.
+
+For repeated Python calls, RSDAG, CasADi and OpenVAF bind the input
+and output buffers before timing. In RSDAG, [`program.bind(inputs, out)`](crates/rsdag-py/README.md#repeated-evaluation)
 reuses the workspace for input and output copies. JAX takes a CPU array
 and returns the result to NumPy before the timer stops. Dispatch and
 internal copies contribute to these times, particularly for single vectors.
 
 The [runner](docs/bench/compare.py) pins the process before importing
 the numerical libraries. It changes the inputs and rotates the order of
-the methods each round. Each timed loop repeats calls with the same input.
+the methods each round. Each round uses the same inputs for all methods.
 NumPy supplies the reference values and a complex-step derivative for
 each column, including the zeros outside the sparse pattern. Each loop
-ends with a check of the values and derivatives. The two runs use
-seeds 42 and 43. The [raw data](docs/bench/data/) include separate build
-and first-result times as well as the repeated calls.
+ends with a check of the values and derivatives. The [raw data](docs/bench/data/)
+include separate build and first-result times as well as the repeated calls.
 
 To repeat the measurements on Linux with Python 3.12 and NumPy 2.5.5,
-install the RSDAG release wheel built from this checkout, CasADi and
-JAX for CPU. Set `OPENVAF` to the compiler executable and `C_INCLUDE_PATH`
+install CasADi, JAX for CPU and maturin in a virtual environment.
+Set `OPENVAF` to the compiler executable and `C_INCLUDE_PATH`
 to the directory containing the [OSDI 0.4 header](https://github.com/OpenVAF/OpenVAF-Reloaded/blob/5ed9e63afe70ac95129a78af7b3732e7d431b1e5/openvaf/osdi/header/osdi_0_4.h).
-Matplotlib draws the figures.
+Matplotlib draws the figures. The optional `bench` feature adds the
+Rust timing loop to the local Python extension.
 
 ```sh
+maturin develop --release --locked -m crates/rsdag-py/Cargo.toml
 for seed in 42 43; do
     python docs/bench/compare.py "$seed" "docs/bench/data/setup-$seed.csv" > "docs/bench/data/compare-$seed.csv"
+done
+maturin develop --release --locked --features bench -m crates/rsdag-py/Cargo.toml
+for seed in 42 43 44 45 46 47 48; do
+    python docs/bench/direct.py "$seed" > "docs/bench/data/direct-$seed.csv"
 done
 python docs/bench/plot.py
 ```
@@ -405,19 +433,17 @@ python docs/bench/plot.py
 
 ### Compiler and evaluation costs
 
-The next four figures were measured at 479d389 with the examples that
-`scripts/bench.sh` runs, on an AMD Ryzen Threadripper 9980X (Linux) with no
-other job on the machine. Each example ran three times, pinned to one core
-that held 5.4 GHz, and the figures show the median of the three runs per
-value.
+The next four figures use the Rust examples in [bench.sh](scripts/bench.sh)
+at 4079b8b. Each example ran three times on one logical CPU of the same
+Threadripper 9980X. Each point shows the median of the three runs.
 
-Evaluation cost per op, interpreter and native, and compile cost per op,
-tape and native, over program size and op vocabulary. Each compile is the
-best of five on the calling thread:
+The first example varies the program size and the set of operations.
+It measures evaluation and compilation time per operation. Each run
+uses the fastest of five compilations on the calling thread.
 
 ![Evaluation and compile cost per op](docs/bench/ops.svg)
 
-The dense kernels' throughput over the matrix size:
+The second example measures throughput for dense square matrices.
 
 ![Dense kernels](docs/bench/dense.svg)
 

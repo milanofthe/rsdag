@@ -958,6 +958,25 @@ impl Program {
     fn n_ops(&self) -> usize {
         self.tape.n_ops()
     }
+    #[cfg(feature = "bench")]
+    fn _time_scalar(&self, x: Vec<f64>, repeats: usize) -> PyResult<(u128, Vec<f64>)> {
+        let count = self.batch_size(x.len())?;
+        let program = self.backend();
+        let mut work = vec![0.0; program.work_len()];
+        let mut out = vec![0.0; count * self.n_out];
+        let start = std::time::Instant::now();
+        for _ in 0..repeats {
+            for (input, dest) in x
+                .chunks_exact(self.n_in.max(1))
+                .zip(out.chunks_exact_mut(self.n_out.max(1)))
+            {
+                program.eval_into(input, &mut work, dest);
+                std::hint::black_box(dest);
+            }
+        }
+        Ok((start.elapsed().as_nanos(), out))
+    }
+
     fn dump(&self) -> String {
         self.tape.dump()
     }

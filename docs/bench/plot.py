@@ -159,18 +159,18 @@ def hierarchy():
 
 
 def compare():
-    """Medians and interquartile ranges for fresh builds and warm calls."""
-    from models import BATCHES, BUILDS, CIRCUITS, MODELS, PAIRS, ROUNDS
+    """Compare direct scalar calls, warm Python calls and the first result."""
+    from models import BATCHES, BUILDS, CIRCUITS, MODELS, PAIRS, ROTATION, ROUNDS
 
     times = {}
     nnz = {}
-    seeds = (42, 43)
-    for seed in seeds:
-        for kind in ("setup", "compare"):
+    seeds = {"setup": (42, 43), "compare": (42, 43), "direct": range(42, 49)}
+    for kind, runs in seeds.items():
+        for seed in runs:
             for row in rows(f"{kind}-{seed}.csv"):
                 name = row["model"]
                 batch = int(row.get("batch", 0))
-                key = name, row["method"], batch, seed, int(row["round"])
+                key = kind, name, row["method"], batch, seed, int(row["round"])
                 if key in times:
                     raise ValueError(f"Duplicate measurement for {key}")
                 if kind == "setup":
@@ -181,6 +181,12 @@ def compare():
                     times[key] = int(row["ns"]) / int(row["calls"]) / batch
 
     def panel(filename, titles, series, batches, height):
+        kind = "compare" if filename == "interpreters" else filename
+        ticks, unit, decimals = {
+            "direct": ([30, 100, 1000, 10000], "ns per scalar call", 1),
+            "compare": ([100, 1000, 10000], "ns per state vector", 0),
+            "setup": ([0.1, 1, 10, 100], "ms to first result", 2),
+        }[kind]
         fig, axes = plt.subplots(1, 2, figsize=(9.5, height), sharex=True, sharey=True)
         for ax, title, tools, batch in zip(axes, titles, series, batches, strict=True):
             y = 0
@@ -195,13 +201,17 @@ def compare():
                 for tool in methods:
                     color, marker = tools[tool]
                     count = ROUNDS if batch else BUILDS
-                    values = [times.pop((name, tool, batch, seed, r))
-                              for seed in seeds for r in range(1, count + 1)]
-                    lo, med, hi = np.percentile(values, [25, 50, 75])
+                    values = [[times.pop((kind, name, tool, batch, seed, r))
+                               for r in range(1, count + 1)] for seed in seeds[kind]]
+                    if kind == "direct":
+                        runs = np.median(values, axis=1)
+                        lo, med, hi = min(runs), np.median(runs), max(runs)
+                    else:
+                        lo, med, hi = np.percentile(values, [25, 50, 75])
                     ax.hlines(y, lo, hi, color=color, lw=2)
                     ax.plot(med, y, marker, markerfacecolor="none", markeredgecolor=color,
                             markeredgewidth=1.6, ms=7)
-                    label = f"{med:,.0f}" if batch else f"{med:.2f}"
+                    label = f"{med:,.{decimals}f}"
                     ax.text(1.25, y, label, ha="right", va="center", fontsize=11,
                             transform=ax.get_yaxis_transform())
                     y += 1
@@ -210,12 +220,11 @@ def compare():
                     y += 0.8
             ax.set_title(title, fontsize=12, weight="bold", pad=10)
             ax.set_xscale("log")
-            ticks = [100, 1000, 10000] if batch else [0.1, 1, 10, 100]
             ax.set_xticks(ticks, [f"{v:,}" for v in ticks])
             ax.set_ylim(y - 0.25, -0.75)
             ax.set_yticks([])
             ax.spines["left"].set_visible(False)
-            ax.set_xlabel("ns per state vector" if batch else "ms to first result")
+            ax.set_xlabel(unit)
             ax.minorticks_off()
         handles = [Line2D([], [], marker=m, color=c, markerfacecolor="none",
                           markeredgewidth=1.6, ls="", label=k)
@@ -228,6 +237,7 @@ def compare():
     native = {PAIRS[2]: (BLUE, "o"), PAIRS[3]: (AMBER, "s")}
     compiled = native | {"JAX": (GREEN, "^"), "OpenVAF": (PURPLE, "D")}
     titles = ("One state vector", f"Batch of {BATCHES[1]}")
+    panel("direct", ("Interpreted", "Compiled"), (tape, native), (ROTATION, ROTATION), 4.7)
     panel("compare", titles, (compiled, compiled), BATCHES, 6.5)
     panel("interpreters", titles, (tape, tape), BATCHES, 4.7)
     panel("setup", ("Interpreted", "Native"), (tape, native), (0, 0), 4.7)
@@ -341,7 +351,7 @@ if __name__ == "__main__":
     hierarchy()
     names = ["ops", "dense", "matrices", "hierarchy"]
     compare()
-    names.extend(("compare", "interpreters", "setup"))
+    names.extend(("direct", "compare", "interpreters", "setup"))
     if os.path.exists(os.path.join(DATA, "modules_other.csv")):
         modules()
         names.append("modules")

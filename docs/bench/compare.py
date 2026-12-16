@@ -41,13 +41,18 @@ def bound_call(call, out):
     return run
 
 
-def rsdag_fn(model, native):
+def rsdag_program(model, native):
     scope = rsdag.Scope()
     x = np.array([scope.input() for _ in range(N)], dtype=object)
     f = model(x, ops(np))
     program = scope.sparse_jacobian(list(f), include_values=True)
     if native:
         program.compile_native()
+    return program
+
+
+def rsdag_fn(model, native):
+    program = rsdag_program(model, native)
 
     def bind(x, out):
         return bound_call(program.bind(x, out), out)
@@ -55,7 +60,7 @@ def rsdag_fn(model, native):
     return bind
 
 
-def casadi_fn(model, native):
+def casadi_program(model, native):
     x = ca.SX.sym("x", N)
     f = model(x, ops(ca))
     jac = ca.jacobian(f, x)
@@ -63,7 +68,11 @@ def casadi_fn(model, native):
     options = {"cse": True}
     if native:
         options.update(jit=True, compiler="shell", jit_options={"flags": ["-O3"]})
-    fun = ca.Function("joint", [x], [y], options)
+    return ca.Function("joint", [x], [y], options)
+
+
+def casadi_fn(model, native):
+    fun = casadi_program(model, native)
     buffers = {}
 
     def bind(x, out):
@@ -142,7 +151,19 @@ def setup(name, model, bounds, rng, writer):
     return pattern, [(tool, methods[tool]) for tool in PAIRS]
 
 
-def measure(name, batch, methods, model, pattern, bounds, rng, writer):
+def python_timer(bind, x, out):
+    run = bind(x, out)
+
+    def time_calls(count):
+        start = perf_counter_ns()
+        for _ in range(count):
+            result = run()
+        return perf_counter_ns() - start, result
+
+    return time_calls
+
+
+def measure(name, batch, methods, model, pattern, bounds, rng, writer, timer=python_timer):
     counts = {}
     for r in range(ROUNDS + 1):
         x = rng.uniform(*bounds, (batch, N))
@@ -150,16 +171,13 @@ def measure(name, batch, methods, model, pattern, bounds, rng, writer):
         np.testing.assert_array_equal(indices, pattern)
         start = r % len(methods)
         for tool, bind in methods[start:] + methods[:start]:
-            run = bind(x, np.full(expected.shape, np.nan, order="C"))
+            run = timer(bind, x, np.full(expected.shape, np.nan, order="C"))
             if r == 0:
-                run()
+                run(1)
                 counts[tool] = 1
             while True:
                 count = counts[tool]
-                t = perf_counter_ns()
-                for _ in range(count):
-                    result = run()
-                dt = perf_counter_ns() - t
+                dt, result = run(count)
                 if r or dt >= TARGET_NS:
                     break
                 counts[tool] *= 2
@@ -170,12 +188,17 @@ def measure(name, batch, methods, model, pattern, bounds, rng, writer):
             print(f"{name}, batch {batch}, round {r} checked", file=sys.stderr, flush=True)
 
 
+def measurement_writer():
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(("model", "nnz", "batch", "round", "method", "calls", "ns", "scaled_error"))
+    return writer
+
+
 def main(setup_file):
     rng = np.random.default_rng(int(sys.argv[1]))
     builds = csv.writer(setup_file, lineterminator="\n")
     builds.writerow(("model", "round", "method", "build_ns", "total_ns", "scaled_error"))
-    writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("model", "nnz", "batch", "round", "method", "calls", "ns", "scaled_error"))
+    writer = measurement_writer()
     with tempfile.TemporaryDirectory() as tmp:
         for name, (model, *bounds) in MODELS.items():
             print(f"Compiling {name}", file=sys.stderr, flush=True)
