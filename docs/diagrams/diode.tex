@@ -1,0 +1,56 @@
+% The prolog stores k. Differentiating exp(kv) adds the product kE.
+\documentclass[tikz,border=5pt]{standalone}
+\input{style}
+\begin{document}
+\begin{tikzpicture}[
+  line width=1.1pt, >={Stealth[length=6pt,width=5pt]},
+  op/.append style={minimum size=10mm,font=\large},
+  phase/.style={anchor=west,inner sep=0pt,font=\large\bfseries,text=accent},
+  timing/.style={anchor=west,inner sep=0pt},
+  formula/.style={anchor=west,inner sep=0pt,font=\large},
+  shared/.style={op,draw=accent,fill=accent,fill opacity=.09,text opacity=1},
+  result/.style={anchor=west,inner sep=0pt,font=\bfseries},
+]
+  \node[input] (n) at (4.85,.67) {$n$};
+  \node[input] (vt) at (4.85,-.67) {$V_T$};
+  \node[op] (den) at (6.6,0) {$\boldsymbol{\times}$};
+  \node[shared] (inv) at (8.5,0) {$1/x$};
+  \node[formula] at (9.85,0) {$k = \dfrac{1}{n V_T}$};
+  \node[phase] at (-.5,.28) {Prolog};
+  \node[timing] at (-.5,-.29) {Once per parameter binding};
+  \draw[data] (n) -- (den);
+  \draw[data] (vt) -- (den);
+  \draw[data] (den) -- (inv);
+
+  \draw[opacity=.5,line width=.7pt] (-.52,-1.82) -- (13.7,-1.82);
+  \node[phase] at (-.5,-2.43) {Main};
+  \node[timing] at (-.5,-3.00) {Each Newton step};
+  \node[input] (v) at (0,-4.45) {$v$};
+  \node[op] (arg) at (3.15,-4.45) {$\boldsymbol{\times}$};
+  \node[shared] (e) at (4.85,-4.45) {$\exp$};
+  \node[font=\large] at (4.25,-5.72) {$E = \exp(kv)$};
+  \node[op] (de) at (6.6,-3.05) {$\boldsymbol{\times}$};
+  \node[op] (sub) at (6.6,-5.85) {$-1$};
+  \node[input] (is) at (7.55,-4.45) {$I_s$};
+  \node[op] (g) at (8.5,-3.05) {$\boldsymbol{\times}$};
+  \node[op] (i) at (8.5,-5.85) {$\boldsymbol{\times}$};
+  \draw[state,rounded corners=5pt] (inv) -- (8.5,-1.42) -- (3.15,-1.42) -- (arg);
+  \fill[accent] (6.6,-1.42) circle (2pt);
+  \draw[state] (6.6,-1.42) -- (de);
+  \draw[data] (v) -- (arg);
+  \draw[data] (arg) -- (e);
+  \draw[data] (e) -- (de);
+  \draw[data] (e) -- (sub);
+  \draw[data] (de) -- (g);
+  \draw[data] (sub) -- (i);
+  \draw[data] (is) -- (g);
+  \draw[data] (is) -- (i);
+
+  \node[result] at (9.85,-2.58) {Conductance};
+  \node[formula] at (9.85,-3.38) {$G = \dfrac{dI}{dv} = I_s k E$};
+  \node[result] at (9.85,-5.51) {Current};
+  \node[formula] at (9.85,-6.17) {$I = I_s(E-1)$};
+  \draw[data] (g) -- (9.64,-3.05);
+  \draw[data] (i) -- (9.64,-5.85);
+\end{tikzpicture}
+\end{document}
