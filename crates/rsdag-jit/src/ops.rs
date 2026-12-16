@@ -5,6 +5,7 @@
 use rsdag_graph::node::{ReduceOp, UnaryOp};
 use rsdag_tape::tape::{input_index, Op};
 use rsdag_tape::Tape;
+use rustc_hash::FxHashMap;
 
 use crate::constants::{HOST_PRODUCT_MIN_ROWS, INLINE_MINMAX_MAX_TERMS, POWI_INLINE_MAX_EXPONENT};
 use crate::isa::Isa;
@@ -43,7 +44,14 @@ pub(crate) fn routine<I: Isa>(op: &Op) -> Option<*const ()> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Trig {
+    Pair(usize),
+    Saved(usize),
+}
+
 pub(crate) struct Liveness {
+    pub(crate) trig: FxHashMap<u32, Trig>,
     reads: Vec<u32>,
     read_start: Vec<u32>,
     writes: Vec<u32>,
@@ -141,6 +149,7 @@ impl Liveness {
         });
         (
             Liveness {
+                trig: FxHashMap::default(),
                 reads,
                 read_start,
                 writes,
@@ -150,6 +159,32 @@ impl Liveness {
             },
             deferred,
         )
+    }
+
+    pub(crate) fn pair_trig(&mut self, tape: &Tape, cuts: &[usize], next: &mut usize) {
+        let mut pending = FxHashMap::default();
+        for (i, &op) in tape.ops().iter().enumerate() {
+            let Op::Unary(kind @ (UnaryOp::Sin | UnaryOp::Cos), arg) = op else {
+                continue;
+            };
+            let pos = i as u32;
+            if let Some((j, other)) = pending.remove(&arg) {
+                let same_phase = (j < tape.prolog_len()) == (i < tape.prolog_len());
+                let same_piece =
+                    cuts.partition_point(|&c| c <= j) == cuts.partition_point(|&c| c <= i);
+                if kind != other
+                    && same_phase
+                    && same_piece
+                    && (input_index(arg).is_some() || self.death(arg, j as u32, false) >= pos)
+                {
+                    self.trig.insert(j as u32, Trig::Pair(*next));
+                    self.trig.insert(pos, Trig::Saved(*next));
+                    *next += 1;
+                    continue;
+                }
+            }
+            pending.insert(arg, (i, kind));
+        }
     }
 
     pub(crate) fn stores(&self, pos: u32) -> &[u32] {

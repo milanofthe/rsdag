@@ -45,7 +45,7 @@ use crate::constants::{
     LANE_MOVE_COST_OPS, MAX_LANES,
 };
 use crate::host::{self, Bundles};
-use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness};
+use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness, Trig};
 use rsdag_graph::constants::FOLD_LANES;
 
 const F64_BYTES: usize = std::mem::size_of::<f64>();
@@ -692,12 +692,12 @@ impl NativeTape {
         };
         let n_work = tape.n_slots();
         assert!(lanes == 1 || n_out == 0);
-        let (liveness, deferred) = Liveness::new(tape, live, n_out);
+        let (mut liveness, deferred) = Liveness::new(tape, live, n_out);
         let scratch_len = (bundles.iter().map(|b| b.work_len()))
             .chain([tape.lent()])
             .max()
             .unwrap_or(0);
-        let layout = Box::new(Layout {
+        let mut layout = Box::new(Layout {
             gather_start: n_work * lanes,
             scratch_start: n_work * lanes + gather_len,
             scratch_len,
@@ -709,6 +709,9 @@ impl NativeTape {
             .map(|&k| k as usize)
             .collect();
         cuts.sort_unstable();
+        if lanes == 1 {
+            liveness.pair_trig(tape, &cuts, &mut layout.total);
+        }
         let pro = chunked(tape, 0..split, chunk_ops, &cuts);
         let prolog_chunks = pro.len();
         let jobs: Vec<std::ops::Range<usize>> = pro
@@ -1665,6 +1668,26 @@ impl<'a, I: Isa> Emitter<'a, I> {
     }
 
     fn unary(&mut self, dst: u32, uop: UnaryOp, a: u32) {
+        if matches!(uop, UnaryOp::Sin | UnaryOp::Cos) {
+            match self.live.trig.get(&self.pos).copied() {
+                Some(Trig::Pair(at)) => {
+                    let x = self.get(a);
+                    self.call_into(
+                        dst,
+                        host::paired_addr(uop),
+                        &[Arg::F(x), Arg::I(IArg::WorkAddr(at * F64_BYTES))],
+                    );
+                    return;
+                }
+                Some(Trig::Saved(at)) => {
+                    let r = self.fresh_for(dst);
+                    self.isa.load(r, Base::Work, at * F64_BYTES);
+                    self.put(dst, r);
+                    return;
+                }
+                None => {}
+            }
+        }
         let x = self.get(a);
         let inline = match uop {
             UnaryOp::Sqrt => {
@@ -1767,10 +1790,10 @@ impl<'a, I: Isa> Emitter<'a, I> {
     }
 }
 
-fn hot_routines_most_frequent_first<I: Isa>(ops: &[Op]) -> Vec<*const ()> {
+fn hot_routines_most_frequent_first(calls: impl Iterator<Item = *const ()>) -> Vec<*const ()> {
     const MIN_CALLS_WORTH_A_PROLOGUE_LOAD: usize = 2;
     let mut count: Vec<(*const (), usize)> = Vec::new();
-    for h in ops.iter().filter_map(routine::<I>) {
+    for h in calls {
         match count.iter_mut().find(|(a, _)| *a == h) {
             Some(c) => c.1 += 1,
             None => count.push((h, 1)),
@@ -1789,10 +1812,20 @@ fn emit_chunk<A: Isa>(
     bundles: &Bundles,
 ) -> Result<Emitted, JitError> {
     let ops = &tape.ops()[range.clone()];
-    let hot = hot_routines_most_frequent_first::<A>(ops);
+    let call = |k: usize| {
+        if let Op::Unary(u @ (UnaryOp::Sin | UnaryOp::Cos), _) = ops[k] {
+            match live.trig.get(&((range.start + k) as u32)) {
+                Some(Trig::Pair(_)) => return Some(host::paired_addr(u)),
+                Some(Trig::Saved(_)) => return None,
+                None => {}
+            }
+        }
+        routine::<A>(&ops[k])
+    };
+    let hot = hot_routines_most_frequent_first((0..ops.len()).filter_map(call));
     let mut next_host_call_at_or_after = vec![u32::MAX; ops.len() + 1];
     for k in (0..ops.len()).rev() {
-        next_host_call_at_or_after[k] = match routine::<A>(&ops[k]) {
+        next_host_call_at_or_after[k] = match call(k) {
             Some(_) => (range.start + k) as u32,
             None => next_host_call_at_or_after[k + 1],
         };
@@ -1991,6 +2024,7 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::x86_64::X64;
+    use rsdag_graph::constants::EXP_UNDERFLOW;
     use rsdag_graph::semantics::{exp_guarded, ln_guarded, EXP_LIMIT, LN_FLOOR};
     use rsdag_graph::{Graph, Node, F64};
 
@@ -2021,9 +2055,12 @@ mod tests {
             f64::MIN_POSITIVE,
             5e-324,
             f64::MAX,
-            -745.2,
-            -745.1,
-            -745.3,
+            EXP_UNDERFLOW,
+            EXP_UNDERFLOW.next_up(),
+            EXP_UNDERFLOW.next_down(),
+            -EXP_LIMIT,
+            (-EXP_LIMIT).next_up(),
+            (-EXP_LIMIT).next_down(),
             EXP_LIMIT,
             EXP_LIMIT.next_up(),
             EXP_LIMIT.next_down(),

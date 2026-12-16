@@ -766,10 +766,41 @@ impl<const L: usize> X64<L> {
         }
     }
 
+    fn exp_rows(&mut self, index: u8, tail: u8, scale: u8, tmp: u8) {
+        let table = EXP_TABLE.as_ptr().cast();
+        if L == 1 {
+            const _: () = assert!(EXP_INDEX_MASK <= i32::MAX as u64);
+            let row = INDEX_GPRS[0];
+            self.lane_to_gpr(row, index);
+            self.gpr_and(row, EXP_INDEX_MASK as u32);
+            self.gpr_shift(GPR_SHL, row, EXP_ROW_SHIFT);
+            self.rows_from(table, &[tail, scale], tmp);
+        } else {
+            let row = tmp;
+            self.int_c(Int::And, row, index, EXP_INDEX_MASK);
+            self.shift(true, row, row, EXP_ROW_SHIFT);
+            self.rows(table, row, &[tail, scale], row);
+        }
+    }
+
+    fn skip_exp_guards(&mut self, x: u8) -> Option<usize> {
+        const _: () = assert!(-EXP_LIMIT >= EXP_UNDERFLOW);
+        (L == 1).then(|| {
+            let magnitude = RAX;
+            let limit = RCX;
+            self.lane_to_gpr(magnitude, x);
+            self.gpr_shift(GPR_SHL, magnitude, 1);
+            self.mov_imm(limit, EXP_LIMIT.to_bits() << 1);
+            self.gpr_rr(GPR_CMP, magnitude, limit);
+            self.bytes(&JB_REL32);
+            self.bytes(&[0; DISP32_BYTES]);
+            self.code.len()
+        })
+    }
+
     fn exp_inline(&mut self, d: u8, x: u8, [a, b, c, e, f]: [u8; 5]) {
         use Arith::*;
         use Operand::{C, R};
-        let s = XMM1;
         let t = a;
         self.madd(t, x, C(EXP_INV_LN2_N), C(MAGIC));
         let kd = b;
@@ -777,13 +808,10 @@ impl<const L: usize> X64<L> {
         let r = c;
         self.madd(r, kd, C(-EXP_LN2_HI_N), R(x));
         self.madd(r, kd, C(-EXP_LN2_LO_N), R(r));
-        let row = e;
-        self.int_c(Int::And, row, t, EXP_INDEX_MASK);
-        self.shift(true, row, row, EXP_ROW_SHIFT);
         let ki_into_exponent = b;
         self.shift(true, ki_into_exponent, t, EXP_SHIFT);
         let (tail, scale) = (f, d);
-        self.rows(EXP_TABLE.as_ptr().cast(), row, &[tail, scale], row);
+        self.exp_rows(t, tail, scale, e);
         self.int(Int::Add, scale, scale, ki_into_exponent);
         let [c2, c3, c4, c5] = EXP_POLY;
         let r2 = a;
@@ -800,18 +828,26 @@ impl<const L: usize> X64<L> {
         self.madd(p, r4, R(p45), R(p));
         self.madd(d, scale, R(p), R(scale));
         self.fc(Mul, d, d, EXP_UNBIAS);
-        let zero = s;
-        self.zero(zero);
+        let skip = self.skip_exp_guards(x);
         self.cmp_c(x, EXP_UNDERFLOW, LT_OQ);
-        self.keep_clobbering_t(d, zero);
+        if self.avx {
+            self.vex_rr(VEX_PP_66, ANDNPD, d, XMM0, d);
+        } else {
+            self.sse(PFX_66, ANDNPD, XMM0, d);
+            self.mov(d, XMM0);
+        }
         self.cmp_mask_into_xmm0(x, x, UNORD_Q);
         self.keep_preserving_x(d, x);
-        let linear_tail = s;
+        let linear_tail = XMM1;
         self.fc(Sub, linear_tail, x, EXP_LIMIT);
         self.fc(Add, linear_tail, linear_tail, 1.0);
         self.fc(Mul, linear_tail, linear_tail, EXP_AT_LIMIT);
         self.cmp_c(x, EXP_LIMIT, GT_OQ);
         self.keep_clobbering_t(d, linear_tail);
+        if let Some(end) = skip {
+            let disp = i32::try_from(self.code.len() - end).expect("exp guards fit a rel32");
+            self.code[end - DISP32_BYTES..end].copy_from_slice(&disp.to_le_bytes());
+        }
     }
 
     fn ln_inline(&mut self, d: u8, x: u8, [a, b, c, e, f]: [u8; 5]) {
@@ -905,6 +941,8 @@ enum Operand {
 }
 
 const GPR_MOV: u8 = 0x89;
+const GPR_CMP: u8 = 0x39;
+const JB_REL32: [u8; 2] = [ESCAPE_0F, 0x82];
 const GPR_SUB: u8 = 0x29;
 const GPR_SHL: u8 = 4;
 const GPR_SHR: u8 = 5;
