@@ -1,6 +1,6 @@
 //! AArch64 encodings (AAPCS64, which Windows on ARM shares).
 //!
-//! `x19` work, `x20` inputs, `x21` layout; `x9` holds the current 32 KB
+//! `x19` work, `x20` inputs, `x21` layout, `x28` output. `x9` holds the current 32 KB
 //! window of the work array, `x10` is scratch, `x16` the call target, and
 //! `x22` to `x27` hold the chunk's frequent host routines; `d0` and `d1`
 //! carry call arguments and `d0` the result. The cache is `d8` to `d15`,
@@ -23,6 +23,7 @@ use rsdag_graph::semantics::exp_ln::*;
 const WORK: u32 = 19;
 const INPUTS: u32 = 20;
 const LAYOUT: u32 = 21;
+const OUTPUT: u32 = 28;
 const WINDOW_X9: u32 = 9;
 const SCRATCH_X10: u32 = 10;
 const CALL_TARGET_X16: u32 = 16;
@@ -96,6 +97,7 @@ const STP_D14_D15_PRE: u32 = 0x6DBF_3FEE;
 const MOV_X19_X0: u32 = 0xAA00_03F3;
 const MOV_X20_X1: u32 = 0xAA01_03F4;
 const MOV_X21_X2: u32 = 0xAA02_03F5;
+const MOV_X28_X3: u32 = 0xAA03_03FC;
 const LDP_D14_D15_POST: u32 = 0x6CC1_3FEE;
 const LDP_D12_D13_POST: u32 = 0x6CC1_37EC;
 const LDP_D10_D11_POST: u32 = 0x6CC1_2FEA;
@@ -170,7 +172,13 @@ impl A64 {
         } else {
             (LDR_D_IMM, 0xFC60_6800)
         };
-        self.mem(opc_imm, opc_reg, r as u32, base.register(WORK, INPUTS), off);
+        self.mem(
+            opc_imm,
+            opc_reg,
+            r as u32,
+            base.register(WORK, INPUTS, OUTPUT),
+            off,
+        );
     }
     fn fbin(&mut self, opc: u32, dd: u32, dn: u32, dm: u32) {
         self.w(opc | (dm << 16) | (dn << 5) | dd);
@@ -451,6 +459,7 @@ impl Isa for A64 {
             MOV_X19_X0,
             MOV_X20_X1,
             MOV_X21_X2,
+            MOV_X28_X3,
         ] {
             self.w(word);
         }

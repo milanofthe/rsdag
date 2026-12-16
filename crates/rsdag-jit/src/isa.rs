@@ -16,13 +16,15 @@ use rsdag_graph::node::{CmpOp, ReduceOp};
 pub(crate) enum Base {
     Work,
     Inputs,
+    Output,
 }
 
 impl Base {
-    pub(crate) fn register<R>(self, work: R, inputs: R) -> R {
+    pub(crate) fn register<R>(self, work: R, inputs: R, output: R) -> R {
         match self {
             Base::Work => work,
             Base::Inputs => inputs,
+            Base::Output => output,
         }
     }
 }
@@ -74,9 +76,8 @@ pub(crate) trait Isa {
     fn new(hot: &[*const ()]) -> Self;
     fn finish(self) -> Result<Vec<u8>, crate::JitError>;
 
-    /// Function entry: `fn(work: *mut f64, inputs: *const f64, layout: *const _)`
-    /// in the platform's C convention, the three pointers kept in callee-saved
-    /// registers for the chunk's lifetime.
+    /// The chunk takes `(work, inputs, layout, output)` in the platform's C
+    /// convention and keeps all four pointers in callee-saved registers.
     fn prologue(&mut self);
     fn epilogue(&mut self);
 

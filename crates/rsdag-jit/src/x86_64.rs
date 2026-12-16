@@ -1,7 +1,7 @@
 //! x86-64 encodings, System V and Windows x64.
 //!
-//! `rbx` work, `r13` inputs, `r14` layout; `rax` scratch; `xmm0` and
-//! `xmm1` carry call arguments, the result and the masks of a select. The
+//! `rbx` work, `r13` inputs, `r14` layout, `r15` output. `rax` is scratch.
+//! `xmm0` and `xmm1` carry call arguments, the result and select masks. The
 //! cache is `xmm2` to `xmm15`. Under System V every vector register is
 //! caller-saved, so nothing survives a host call; under Windows `xmm6` to
 //! `xmm15` are callee-saved, so the chunk preserves them and they come
@@ -55,6 +55,7 @@ const XMM1: u8 = 1;
 const WORK: u8 = RBX;
 const INPUTS: u8 = R13;
 const LAYOUT: u8 = R14;
+const OUTPUT: u8 = R15;
 const WIN: bool = cfg!(windows);
 // System V: https://gitlab.com/x86-psABIs/x86-64-ABI
 // Windows x64: https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
@@ -92,9 +93,11 @@ const ADD_RSP_ALIGN_PAD: [u8; 4] = [0x48, 0x83, 0xC4, CALL_ALIGN_PAD_BYTES as u8
 const MOV_RBX_RCX: [u8; 3] = [0x48, 0x89, 0xCB];
 const MOV_R13_RDX: [u8; 3] = [0x49, 0x89, 0xD5];
 const MOV_R14_R8: [u8; 3] = [0x4D, 0x89, 0xC6];
+const MOV_R15_R9: [u8; 3] = [0x4D, 0x89, 0xCF];
 const MOV_RBX_RDI: [u8; 3] = [0x48, 0x89, 0xFB];
 const MOV_R13_RSI: [u8; 3] = [0x49, 0x89, 0xF5];
 const MOV_R14_RDX: [u8; 3] = [0x49, 0x89, 0xD6];
+const MOV_R15_RCX: [u8; 3] = [0x49, 0x89, 0xCF];
 const VZEROUPPER: [u8; 3] = [0xC5, 0xF8, 0x77];
 const INT3: u8 = 0xCC;
 
@@ -190,7 +193,7 @@ pub(crate) struct X64<const L: usize> {
     fixups: Vec<RipFixup>,
 }
 
-const HOT_REGS: [u8; 2] = [R12, R15];
+const HOT_REGS: [u8; 1] = [R12];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Features {
@@ -276,7 +279,7 @@ impl<const L: usize> X64<L> {
         } else {
             MOV_UNALIGNED_LOAD
         };
-        let b = base.register(WORK, INPUTS);
+        let b = base.register(WORK, INPUTS, OUTPUT);
         self.mov_mem(PFX_F2, VEX_PP_F2, VEX_128, op, r, b, off);
     }
     fn unary_rr(&mut self, prefix: u8, pp: u8, op: u8, d: u8, a: u8) {
@@ -1028,11 +1031,13 @@ impl<const L: usize> Isa for X64<L> {
             self.bytes(&MOV_RBX_RCX);
             self.bytes(&MOV_R13_RDX);
             self.bytes(&MOV_R14_R8);
+            self.bytes(&MOV_R15_R9);
         } else {
             self.bytes(&SUB_RSP_ALIGN_PAD);
             self.bytes(&MOV_RBX_RDI);
             self.bytes(&MOV_R13_RSI);
             self.bytes(&MOV_R14_RDX);
+            self.bytes(&MOV_R15_RCX);
         }
         for k in 0..self.hot.len() {
             let a = self.hot[k] as usize as u64;
@@ -1057,11 +1062,11 @@ impl<const L: usize> Isa for X64<L> {
     }
 
     fn load(&mut self, r: u8, base: Base, off: usize) {
-        let b = base.register(WORK, INPUTS);
+        let b = base.register(WORK, INPUTS, OUTPUT);
         self.mov_mem(Self::PFX, Self::PP, Self::VL, MOV_UNALIGNED_LOAD, r, b, off);
     }
     fn store(&mut self, r: u8, base: Base, off: usize) {
-        let b = base.register(WORK, INPUTS);
+        let b = base.register(WORK, INPUTS, OUTPUT);
         self.mov_mem(
             Self::PFX,
             Self::PP,
@@ -1117,7 +1122,7 @@ impl<const L: usize> Isa for X64<L> {
     }
     const MEM_OPERANDS: bool = !Self::LEGACY_PACKED || WORK_ARRAY_ALIGN >= LEGACY_MEM_OPERAND_ALIGN;
     fn arith_mem(&mut self, op: Arith, d: u8, a: u8, base: Base, off: usize) {
-        let base = base.register(WORK, INPUTS);
+        let base = base.register(WORK, INPUTS, OUTPUT);
         if self.avx {
             self.vex(Self::PP, VEX_MAP_0F, d, a, base);
         } else {
