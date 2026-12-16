@@ -33,6 +33,14 @@ def ops(xp):
                            sin=xp.sin, cos=xp.cos, exp=xp.exp)
 
 
+def bound_call(call, out):
+    def run():
+        call()
+        return out
+
+    return run
+
+
 def rsdag_fn(model, native):
     scope = rsdag.Scope()
     x = np.array([scope.input() for _ in range(N)], dtype=object)
@@ -42,14 +50,7 @@ def rsdag_fn(model, native):
         program.compile_native()
 
     def bind(x, out):
-        evaluate = program.eval if len(x) == 1 else program.eval_many
-        data, target = x.ravel(), out.ravel()
-
-        def run():
-            evaluate(data, out=target)
-            return out
-
-        return run
+        return bound_call(program.bind(x, out), out)
 
     return bind
 
@@ -72,11 +73,7 @@ def casadi_fn(model, native):
         buf.set_arg(0, memoryview(x.ravel()))
         buf.set_res(0, memoryview(out.ravel()))
 
-        def run():
-            call()
-            return out
-
-        return run
+        return bound_call(call, out)
 
     return bind
 

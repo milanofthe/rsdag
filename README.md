@@ -362,7 +362,7 @@ The markers show the median of eight fresh builds after imports.
 <summary>Methods, checks and reproduction</summary>
 
 The [models](docs/bench/models.py) use fixed parameters and float64.
-RSDAG (894df0e) puts the values and Jacobian on one tape with
+RSDAG (7ffc1f1) puts the values and Jacobian on one tape with
 `Scope.sparse_jacobian(..., include_values=True)`. The interpreter runs
 that tape directly. The native backend emits machine code from it.
 CasADi 3.8.2 uses one SX function with common subexpression elimination.
@@ -373,10 +373,11 @@ OpenVAF-Reloaded (5ed9e63a) compiles each network as a single Verilog-A
 device. The [OSDI driver](docs/bench/osdi.c) evaluates it and loads its
 DC residual and Jacobian.
 
-CasADi and OpenVAF use prebound buffers. RSDAG takes NumPy buffers
-through `eval` and `eval_many`. JAX takes a CPU array and returns the
-result to NumPy before the timer stops. Dispatch and internal copies
-contribute to these times, particularly for single vectors.
+RSDAG, CasADi and OpenVAF bind the input and output buffers before
+the warm calls. In RSDAG, [`program.bind(inputs, out)`](crates/rsdag-py/README.md#repeated-evaluation)
+reuses the workspace for input and output copies. JAX takes a CPU array
+and returns the result to NumPy before the timer stops. Dispatch and
+internal copies contribute to these times, particularly for single vectors.
 
 The [runner](docs/bench/compare.py) pins the process before importing
 the numerical libraries. It changes the inputs and rotates the order of
