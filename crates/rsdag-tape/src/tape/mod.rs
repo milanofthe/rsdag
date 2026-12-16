@@ -1837,7 +1837,7 @@ static OUTPUT_GATHER_RATE: rspool::Rate = rspool::Rate::new(crate::constants::OU
 /// tagged inputs), into `out`: in blocks on the installed pool
 /// ([`rspool`]) when there are enough of them (a circuit's
 /// Jacobian entries, gathered from all over the slots), one after the other
-/// otherwise. Every backend writes its outputs so.
+/// otherwise. Native code uses this for outputs that remain in memory.
 #[inline]
 pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f64]) {
     let n = outputs.len().min(out.len());
