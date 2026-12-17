@@ -186,16 +186,19 @@ pub(crate) struct InterpretedBody {
     pub(crate) tape: Tape,
     n_out: usize,
     pure: Vec<bool>,
+    reads: Vec<u32>,
     pub(crate) backends: BackendCache,
     rate: rspool::Rate,
 }
 
 impl InterpretedBody {
     pub(crate) fn new(tape: Tape, n_out: usize, pure: Vec<bool>) -> InterpretedBody {
+        let reads = tape.main_reads();
         InterpretedBody {
             tape,
             n_out,
             pure,
+            reads,
             backends: Default::default(),
             rate: rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
         }
@@ -288,7 +291,7 @@ impl ExternBundle for InterpretedBody {
         self.tape.main_batch(args, states, out, self.n_out, at);
     }
     fn main_reads(&self) -> Option<Vec<u32>> {
-        Some(self.tape.main_reads())
+        Some(self.reads.clone())
     }
 }
 

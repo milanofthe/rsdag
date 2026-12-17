@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use rsprobe::Instant;
 
-use crate::choices::{ChoicePolicy, Specializer};
+use crate::choices::{Action, ChoiceDriver, ChoicePolicy, Outcome};
 use crate::{Program, SpecializedTape, Tape};
 
 /// Native code for [`Adaptive`], from outside the core: `rsdag-jit`
@@ -50,7 +50,6 @@ pub trait Compiler: Send + Sync {
 }
 
 type Native = Arc<dyn Program>;
-type Job = Box<dyn FnOnce() + Send>;
 
 /// When to compile and when to specialize. The defaults are what a circuit
 /// simulator's Newton loop measured best with.
@@ -98,21 +97,9 @@ struct Jit {
     kicked_at: OnceLock<Instant>,
 }
 
-struct Spec {
-    learned: Specializer,
-    spec: Option<(u64, Arc<SpecializedTape>, Option<Native>)>,
-}
-
-struct SpecCache {
-    off: AtomicBool,
-    state: Mutex<Spec>,
-}
-
-impl Spec {
-    fn current(&self) -> Option<(u64, Arc<SpecializedTape>, Option<Native>)> {
-        let v = self.learned.current()?;
-        self.spec.clone().filter(|(at, ..)| *at == v)
-    }
+struct SpecEntry {
+    tape: SpecializedTape,
+    native: OnceLock<Native>,
 }
 
 fn with_work(
@@ -191,8 +178,8 @@ pub struct Episode {
 #[derive(Clone)]
 enum Kind {
     Full,
-    SpecInterp(Arc<SpecializedTape>, u64),
-    SpecNative(Native, Arc<SpecializedTape>, u64),
+    SpecInterp(Arc<SpecEntry>, u64),
+    SpecNative(Native, Arc<SpecEntry>, u64),
 }
 
 /// A tape and its accelerated forms, arbitrated per call.
@@ -200,7 +187,7 @@ pub struct Adaptive {
     tape: Arc<Tape>,
     policy: Policy,
     compiler: Option<Arc<dyn Compiler>>,
-    spec: Option<Arc<SpecCache>>,
+    spec: Option<Arc<ChoiceDriver<Arc<SpecEntry>>>>,
     jit: Arc<Jit>,
 }
 
@@ -220,16 +207,8 @@ impl Adaptive {
             }),
             ..crate::BodyBackend::default()
         });
-        let learned = Specializer::new(tape.n_selects());
-        let spec = learned.eligible(&policy.choices).then(|| {
-            Arc::new(SpecCache {
-                off: AtomicBool::new(false),
-                state: Mutex::new(Spec {
-                    learned,
-                    spec: None,
-                }),
-            })
-        });
+        let driver = ChoiceDriver::new(tape.n_selects());
+        let spec = driver.eligible(&policy.choices).then(|| Arc::new(driver));
         let (pass_prior, compile_expected) = expected(&tape);
         Adaptive {
             tape: Arc::new(tape),
@@ -272,11 +251,15 @@ impl Adaptive {
             native: self.native().is_some(),
             ..Stats::default()
         };
-        if let Some(Ok(st)) = self.spec.as_ref().map(|c| c.state.try_lock()) {
-            s.specializations = st.learned.built;
-            s.flips = st.learned.flips;
-            s.spec_native = st.current().is_some_and(|(.., native)| native.is_some());
-            s.spec_off = st.learned.off;
+        if let Some(driver) = &self.spec {
+            if let Some((built, flips, off)) = driver.try_stats() {
+                s.specializations = built;
+                s.flips = flips;
+                s.spec_off = off;
+            }
+            s.spec_native = driver
+                .current()
+                .is_some_and(|(_, entry)| entry.native.get().is_some());
         }
         s
     }
@@ -311,30 +294,76 @@ impl Adaptive {
         self.eval_into(inputs, work, out);
     }
 
+    fn observe_spec(
+        &self,
+        driver: &Arc<ChoiceDriver<Arc<SpecEntry>>>,
+        outcome: Outcome,
+        blocking: bool,
+        can_compile: bool,
+    ) -> bool {
+        match driver.observe(&self.policy.choices, outcome, blocking, can_compile, |e| {
+            (e.native.get().is_some(), self.interpreted_serves(&e.tape))
+        }) {
+            Action::Trace => true,
+            Action::Compile(ver, entry) => {
+                self.submit_compile(driver, ver, entry);
+                false
+            }
+            Action::None => false,
+        }
+    }
+
     // https://github.com/milanofthe/rsdag/issues/242
     fn eval_rung_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
-        if let Some(cache) = self
-            .spec
-            .as_ref()
-            .filter(|c| !c.off.load(Ordering::Acquire))
-        {
-            let mut compile = None;
-            let served = match cache.state.try_lock() {
-                Ok(mut st) => {
-                    let s = self.eval_spec(&mut st, cache, (inputs, work, out), &mut compile);
-                    if st.learned.off {
-                        cache.off.store(true, Ordering::Release);
-                    }
-                    s
-                }
-                Err(_) => false,
+        let Some(driver) = self.spec.as_ref().filter(|d| !d.is_off()) else {
+            self.eval_full_into(inputs, work, out);
+            return;
+        };
+        let can_compile = self.policy.jit && self.compiler.is_some();
+        let Some((ver, entry)) = driver.current() else {
+            let outcome = Outcome::Full {
+                evals: 1,
+                may_trace: true,
             };
-            self.submit(compile);
-            if served {
-                return;
+            if self.observe_spec(driver, outcome, false, can_compile) {
+                self.retrace(driver, inputs, work, out);
+            } else {
+                self.eval_full_into(inputs, work, out);
             }
+            return;
+        };
+        let (held, compiled) = if let Some(native) = entry.native.get() {
+            rsprobe::add!("evals specialized", 1);
+            (
+                eval_spec_native_into(&**native, &entry.tape, false, inputs, work, out),
+                true,
+            )
+        } else if self.interpreted_serves(&entry.tape) {
+            rsprobe::add!("evals specialized", 1);
+            let mut ok = false;
+            with_work(entry.tape.tape().work_len(), 0, false, false, work, |w| {
+                ok = entry.tape.eval_into(inputs, w, out);
+            });
+            (ok, false)
+        } else {
+            let outcome = Outcome::Full {
+                evals: 1,
+                may_trace: false,
+            };
+            self.observe_spec(driver, outcome, false, can_compile);
+            self.eval_full_into(inputs, work, out);
+            return;
+        };
+        if held {
+            let outcome = Outcome::Held {
+                ver,
+                evals: 1,
+                compiled,
+            };
+            self.observe_spec(driver, outcome, false, can_compile);
+        } else {
+            self.on_flip(driver, ver, 1, inputs, work, out);
         }
-        self.eval_full_into(inputs, work, out);
     }
 
     fn eval_full_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
@@ -357,51 +386,11 @@ impl Adaptive {
         }
     }
 
-    fn eval_spec(
-        &self,
-        st: &mut Spec,
-        cache: &Arc<SpecCache>,
-        (inputs, work, out): (&[f64], &mut [f64], &mut [f64]),
-        compile: &mut Option<Job>,
-    ) -> bool {
-        st.learned.ran(1);
-        let Some((ver, sp, native)) = st.current() else {
-            if !st.learned.due(&self.policy.choices) {
-                return false;
-            }
-            self.retrace(st, inputs, work, out);
-            return true;
-        };
-        let held = match native {
-            Some(native) => {
-                rsprobe::add!("evals specialized", 1);
-                eval_spec_native_into(&*native, &sp, false, inputs, work, out)
-            }
-            None if !self.interpreted_serves(&sp) => {
-                *compile = self.maybe_compile_spec(st, cache);
-                return false;
-            }
-            None => {
-                rsprobe::add!("evals specialized", 1);
-                let mut ok = false;
-                with_work(sp.tape().work_len(), 0, false, false, work, |w| {
-                    ok = sp.eval_into(inputs, w, out);
-                });
-                ok
-            }
-        };
-        if held {
-            st.learned.held(ver, 1);
-            *compile = self.maybe_compile_spec(st, cache);
-        } else {
-            self.on_flip(st, ver, inputs, work, out);
-        }
-        true
-    }
-
     fn interpreted_serves(&self, sp: &SpecializedTape) -> bool {
         let (ops, full) = (sp.n_ops(), self.tape.n_ops());
-        Specializer::interpreted_serves(&self.policy.choices, ops, full, self.native().is_some())
+        self.policy
+            .choices
+            .interpreted_serves(ops, full, self.native().is_some())
     }
 
     /// Phase 1 of an episode into a caller-owned `work` slice with no
@@ -426,22 +415,12 @@ impl Adaptive {
 
     fn prolog_rung_into(&self, inputs: &[f64], work: &mut [f64]) -> Episode {
         let forms_epoch_before_prolog = self.forms_epoch();
-        if let Some(cache) = self
-            .spec
-            .as_ref()
-            .filter(|c| !c.off.load(Ordering::Acquire))
-        {
-            if let Ok(mut st) = cache.state.try_lock() {
-                let kind = self.spec_prolog_into(&mut st, inputs, work);
-                if st.learned.off {
-                    cache.off.store(true, Ordering::Release);
-                }
-                if let Some(kind) = kind {
-                    return Episode {
-                        kind,
-                        forms_epoch: forms_epoch_before_prolog,
-                    };
-                }
+        if let Some(driver) = self.spec.as_ref().filter(|d| !d.is_off()) {
+            if let Some(kind) = self.spec_prolog_into(driver, inputs, work) {
+                return Episode {
+                    kind,
+                    forms_epoch: forms_epoch_before_prolog,
+                };
             }
         }
         self.full_prolog_into(inputs, work);
@@ -451,31 +430,46 @@ impl Adaptive {
         }
     }
 
-    fn spec_prolog_into(&self, st: &mut Spec, inputs: &[f64], work: &mut [f64]) -> Option<Kind> {
-        st.learned.ran(1);
-        if st.current().is_none() {
-            if !st.learned.due(&self.policy.choices) {
-                return None;
+    fn spec_prolog_into(
+        &self,
+        driver: &Arc<ChoiceDriver<Arc<SpecEntry>>>,
+        inputs: &[f64],
+        work: &mut [f64],
+    ) -> Option<Kind> {
+        let (ver, entry) = match driver.current() {
+            Some(cur) => {
+                driver.ran(1);
+                cur
             }
-            rsdag_graph::scratch::with_len(self.out_len(), 0.0, |o| {
-                self.retrace(st, inputs, work, o);
-            });
-        }
-        let (ver, sp, native) = st.current()?;
+            None => {
+                let outcome = Outcome::Full {
+                    evals: 1,
+                    may_trace: true,
+                };
+                if !self.observe_spec(driver, outcome, false, false) {
+                    return None;
+                }
+                rsdag_graph::scratch::with_len(self.out_len(), 0.0, |o| {
+                    self.retrace(driver, inputs, work, o);
+                });
+                driver.current()?
+            }
+        };
+        let sp = &entry.tape;
         let sp_state = sp.tape().state_len();
         if work.len() < sp_state {
             return None;
         }
-        if let Some(native) = native {
+        if let Some(native) = entry.native.get() {
             let mut ok = false;
             with_work(native.work_len(), sp_state, false, true, work, |w| {
                 native.eval_prolog_into(inputs, w);
                 ok = sp.check_prolog_guards(inputs, w);
             });
             if ok {
-                return Some(Kind::SpecNative(native, sp, ver));
+                return Some(Kind::SpecNative(native.clone(), entry, ver));
             }
-        } else if !self.interpreted_serves(&sp) {
+        } else if !self.interpreted_serves(sp) {
             return None;
         } else {
             let mut ok = false;
@@ -483,11 +477,11 @@ impl Adaptive {
                 ok = sp.eval_prolog_into(inputs, w);
             });
             if ok {
-                return Some(Kind::SpecInterp(sp, ver));
+                return Some(Kind::SpecInterp(entry, ver));
             }
         }
         rsdag_graph::scratch::with_len(self.out_len(), 0.0, |o| {
-            self.on_flip(st, ver, inputs, work, o);
+            self.on_flip(driver, ver, 0, inputs, work, o);
         });
         Some(Kind::Full)
     }
@@ -550,33 +544,34 @@ impl Adaptive {
             *ep = self.eval_prolog_into(inputs, work);
         }
         match &ep.kind {
-            Kind::SpecNative(native, sp, ver) => {
+            Kind::SpecNative(native, entry, ver) => {
                 rsprobe::add!("evals specialized", 1);
-                if eval_spec_native_into(&**native, sp, true, inputs, work, out) {
+                if eval_spec_native_into(&**native, &entry.tape, true, inputs, work, out) {
                     return;
                 }
                 self.flip_retrace(*ver, inputs, work, out);
                 ep.kind = Kind::Full;
             }
-            Kind::SpecInterp(sp, ver) => {
+            Kind::SpecInterp(entry, ver) => {
                 rsprobe::add!("evals specialized", 1);
                 let mut ok = false;
                 with_work(
-                    sp.tape().work_len(),
-                    sp.tape().state_len(),
+                    entry.tape.tape().work_len(),
+                    entry.tape.tape().state_len(),
                     true,
                     false,
                     work,
-                    |w| ok = sp.eval_main_into(inputs, w, out),
+                    |w| ok = entry.tape.eval_main_into(inputs, w, out),
                 );
                 if ok {
-                    if let Some(cache) = &self.spec {
-                        let compile = cache.state.try_lock().ok().and_then(|mut st| {
-                            st.learned.ran(1);
-                            st.learned.held(*ver, 1);
-                            self.maybe_compile_spec(&mut st, cache)
-                        });
-                        self.submit(compile);
+                    if let Some(driver) = &self.spec {
+                        let outcome = Outcome::Held {
+                            ver: *ver,
+                            evals: 1,
+                            compiled: false,
+                        };
+                        let can_compile = self.policy.jit && self.compiler.is_some();
+                        self.observe_spec(driver, outcome, false, can_compile);
                     }
                     return;
                 }
@@ -603,73 +598,84 @@ impl Adaptive {
         }
     }
 
-    fn retrace(&self, st: &mut Spec, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
+    fn retrace(
+        &self,
+        driver: &ChoiceDriver<Arc<SpecEntry>>,
+        inputs: &[f64],
+        work: &mut [f64],
+        out: &mut [f64],
+    ) {
         rsdag_graph::scratch::with(|fresh: &mut Vec<u8>| {
             fresh.clear();
             rsprobe::add!("evals interpreted", 1);
             self.tape.eval_with_into(inputs, work, out, fresh);
             let tape = &self.tape;
-            let built =
-                st.learned
-                    .learn(&self.policy.choices, [&fresh[..]], tape.n_ops(), |t, p| {
-                        let sp = tape.specialize(t, p);
-                        let ops = sp.n_ops();
-                        (sp, ops)
-                    });
-            if let Some((ver, sp)) = built {
-                st.spec = Some((ver, Arc::new(sp), None));
-            }
+            driver.learn(&self.policy.choices, [&fresh[..]], tape.n_ops(), |t, p| {
+                let sp = tape.specialize(t, p);
+                let ops = sp.n_ops();
+                (
+                    Arc::new(SpecEntry {
+                        tape: sp,
+                        native: OnceLock::new(),
+                    }),
+                    ops,
+                )
+            });
         });
     }
 
     fn flip_retrace(&self, ver: u64, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
-        match self.spec.as_ref().map(|c| (c, c.state.lock())) {
-            Some((cache, Ok(mut st))) => {
-                self.on_flip(&mut st, ver, inputs, work, out);
-                if st.learned.off {
-                    cache.off.store(true, Ordering::Release);
-                }
-            }
-            _ => {
+        match &self.spec {
+            Some(driver) => self.on_flip(driver, ver, 0, inputs, work, out),
+            None => {
                 rsprobe::add!("evals interpreted", 1);
                 self.tape.eval_into(inputs, work, out)
             }
         }
     }
 
-    fn on_flip(&self, st: &mut Spec, ver: u64, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
-        if st.learned.failed(&self.policy.choices, ver, 1) {
-            self.retrace(st, inputs, work, out);
+    fn on_flip(
+        &self,
+        driver: &Arc<ChoiceDriver<Arc<SpecEntry>>>,
+        ver: u64,
+        evals: u64,
+        inputs: &[f64],
+        work: &mut [f64],
+        out: &mut [f64],
+    ) {
+        let outcome = Outcome::Failed {
+            ver,
+            evals,
+            flips: 1,
+        };
+        if self.observe_spec(driver, outcome, true, false) {
+            self.retrace(driver, inputs, work, out);
         } else {
             self.eval_full_into(inputs, work, out);
         }
     }
 
-    fn submit(&self, job: Option<Job>) {
-        if let (Some(compiler), Some(job)) = (&self.compiler, job) {
-            compiler.submit(job);
-        }
-    }
-
     // https://github.com/milanofthe/rspool/pull/39
-    fn maybe_compile_spec(&self, st: &mut Spec, cache: &Arc<SpecCache>) -> Option<Job> {
-        let c = self.compiler.clone().filter(|_| self.policy.jit)?;
-        let (at, sp, native) = st.current()?;
-        let (have, serves) = (native.map(|_| at), self.interpreted_serves(&sp));
-        let ver = st.learned.compile_due(&self.policy.choices, have, serves)?;
-        let cache = cache.clone();
-        Some(Box::new(move || {
+    fn submit_compile(
+        &self,
+        driver: &Arc<ChoiceDriver<Arc<SpecEntry>>>,
+        ver: u64,
+        entry: Arc<SpecEntry>,
+    ) {
+        let Some(compiler) = self.compiler.clone().filter(|_| self.policy.jit) else {
+            return;
+        };
+        let c = compiler.clone();
+        let driver = driver.clone();
+        compiler.submit(Box::new(move || {
             let materialized_guard_slots: Vec<u32> =
-                sp.prolog_guards().iter().map(|&(s, _)| s).collect();
-            let compiled = c.compile(sp.tape(), &materialized_guard_slots);
-            let mut st = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let (true, Some(compiled)) = (st.learned.landed(ver), compiled) {
+                entry.tape.prolog_guards().iter().map(|&(s, _)| s).collect();
+            let compiled = c.compile(entry.tape.tape(), &materialized_guard_slots);
+            if let (true, Some(compiled)) = (driver.landed(ver), compiled) {
                 rsprobe::debug!("specialized tape compiled, native backend active");
-                if let Some((_, _, native)) = &mut st.spec {
-                    *native = Some(Arc::from(compiled));
-                }
+                let _ = entry.native.set(Arc::from(compiled));
             }
-        }))
+        }));
     }
 
     fn pass(&self) -> Duration {

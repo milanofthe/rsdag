@@ -44,7 +44,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::choices::{ChoicePolicy, Specializer};
+use crate::choices::{Action, ChoiceDriver, ChoicePolicy, Outcome};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -103,25 +103,10 @@ struct Shared {
     epoch: AtomicU64,
 }
 
-struct Choice {
-    n_selects: usize,
-    learned: Mutex<Specializer>,
-    shortened_main: RwLock<Option<(u64, Arc<InterpretedBody>)>>,
-    has_shortened: AtomicBool,
-    off: AtomicBool,
-}
+type Choice = ChoiceDriver<Arc<InterpretedBody>>;
 
-impl Choice {
-    fn new(body: &InterpretedBody) -> Arc<Choice> {
-        let n_selects = body.tape.n_main_selects();
-        Arc::new(Choice {
-            n_selects,
-            learned: Mutex::new(Specializer::new(n_selects)),
-            shortened_main: RwLock::new(None),
-            has_shortened: AtomicBool::new(false),
-            off: AtomicBool::new(false),
-        })
-    }
+fn new_choice(body: &InterpretedBody) -> Arc<Choice> {
+    Arc::new(ChoiceDriver::new(body.tape.n_main_selects()))
 }
 
 fn main_ops(t: &Tape) -> usize {
@@ -147,7 +132,7 @@ impl Shared {
 
     fn keep(&self, body: InterpretedBody) -> u32 {
         let mut bodies = self.bodies.write().unwrap();
-        self.choices.write().unwrap().push(Choice::new(&body));
+        self.choices.write().unwrap().push(new_choice(&body));
         bodies.push(Arc::new(body));
         bodies.len() as u32 - 1
     }
@@ -203,30 +188,18 @@ impl Shared {
 
     fn learn(&self, v: usize, traces: &[Vec<u8>], policy: &ChoicePolicy) {
         let choice = self.choice(v);
-        let mut learned = choice.learned.lock().unwrap();
         let body = self.body(v as u32);
         let t = &body.tape;
         let traces = traces.iter().map(Vec::as_slice);
-        let built = learned.learn(policy, traces, main_ops(t), |trace, pin| {
+        choice.learn(policy, traces, main_ops(t), |trace, pin| {
             let spec = t.specialize_main(trace, pin, Guards::Count);
             let ops = main_ops(spec.tape());
-            (spec, ops)
-        });
-        let mut spec = choice.shortened_main.write().unwrap();
-        if let Some((ver, sp)) = built {
             let (n_out, pure) = (body.n_outputs() + 1, body.pure_args().to_vec());
-            *spec = Some((
-                ver,
-                Arc::new(InterpretedBody::new(sp.into_tape(), n_out, pure)),
-            ));
-            choice.has_shortened.store(true, Ordering::Release);
-        } else if learned.current().is_none() {
-            *spec = None;
-            choice.has_shortened.store(false, Ordering::Release);
-        }
-        if learned.off {
-            choice.off.store(true, Ordering::Release);
-        }
+            (
+                Arc::new(InterpretedBody::new(spec.into_tape(), n_out, pure)),
+                ops,
+            )
+        });
     }
 
     fn pattern_into(
@@ -349,9 +322,6 @@ impl Form {
             form.advance(&rows);
             form.shared
                 .choice(FULL_BODY as usize)
-                .learned
-                .lock()
-                .unwrap()
                 .cool(&form.policy.choices);
             form.shared.epoch.fetch_add(1, Ordering::Release);
         }));
@@ -366,7 +336,7 @@ impl Form {
         let full = self.shared.body(v as u32);
         let full = main_ops(&full.tape);
         let compiled = self.compile.is_some();
-        Specializer::interpreted_serves(&self.policy.choices, ops, full, compiled)
+        self.policy.choices.interpreted_serves(ops, full, compiled)
     }
 
     fn compiled(&self, body: &InterpretedBody) -> Option<Arc<dyn ExternBundle>> {
@@ -374,21 +344,22 @@ impl Form {
         body.backends.get(self.key)
     }
 
-    fn compile_due(
+    fn spec_status(&self, v: usize, body: &Arc<InterpretedBody>) -> (bool, bool) {
+        (self.compiled(body).is_some(), self.serves(v, body))
+    }
+
+    fn compile_job(
         &self,
         v: usize,
-        learned: &mut Specializer,
+        ver: u64,
+        body: Arc<InterpretedBody>,
     ) -> Option<impl FnOnce() + Send + 'static> {
-        learned.current()?;
         let compile = self.compile.clone()?;
         let choice = self.shared.choice(v);
-        let (at, body) = choice.shortened_main.read().unwrap().clone()?;
-        let (have, serves) = (self.compiled(&body).map(|_| at), self.serves(v, &body));
-        let ver = learned.compile_due(&self.policy.choices, have, serves)?;
         let key = self.key;
         Some(move || {
             form(&body, key, &*compile);
-            choice.learned.lock().unwrap().landed(ver);
+            choice.landed(ver);
         })
     }
 
@@ -431,7 +402,7 @@ pub struct VariantBody {
 impl VariantBody {
     pub(crate) fn new(full: InterpretedBody) -> VariantBody {
         let t = &full.tape;
-        let choice = Choice::new(&full);
+        let choice = new_choice(&full);
         let shared = Arc::new(Shared {
             found: OnceLock::new(),
             full_ops: t.n_ops(),
@@ -560,11 +531,7 @@ impl VariantBody {
         if !self.specializes() {
             return None;
         }
-        let choice = self.choice(v);
-        if !choice.has_shortened.load(Ordering::Acquire) {
-            return None;
-        }
-        let (ver, body) = choice.shortened_main.read().unwrap().clone()?;
+        let (ver, body) = self.choice(v).current()?;
         if let Some(form) = self.form.compiled(&body) {
             return Some((ver, form, true));
         }
@@ -621,47 +588,45 @@ impl VariantBody {
     ) {
         let policy = self.policy.choices;
         let choice = self.choice(v);
-        if choice.n_selects < policy.min_selects || choice.off.load(Ordering::Acquire) {
+        if !choice.eligible(&policy) {
             return;
         }
-        let Ok(mut learned) = choice.learned.try_lock() else {
-            return;
+        let outcome = match ran {
+            Some((ver, failed)) if !failed.is_empty() => Outcome::Failed {
+                ver,
+                evals: at.len() as u64,
+                flips: failed.len() as u64,
+            },
+            Some((ver, _)) => Outcome::Held {
+                ver,
+                evals: at.len() as u64,
+                compiled,
+            },
+            None => Outcome::Full {
+                evals: at.len() as u64,
+                may_trace: !(v == FULL_BODY as usize && self.form.advancing()),
+            },
         };
-        learned.ran(at.len() as u64);
-        let traced: Vec<u32> = match ran {
-            Some((ver, failed)) if !failed.is_empty() => {
-                let trace = learned.failed(&policy, ver, failed.len() as u64);
-                if learned.current().is_none() {
-                    *choice.shortened_main.write().unwrap() = None;
-                    choice.has_shortened.store(false, Ordering::Release);
+        let action = choice.observe(
+            &policy,
+            outcome,
+            false,
+            self.form.compile.is_some(),
+            |body| self.form.spec_status(v, body),
+        );
+        let traced: Vec<u32> = match action {
+            Action::None => return,
+            Action::Compile(ver, body) => {
+                if let Some(job) = self.form.compile_job(v, ver, body) {
+                    self.later_keeping_epoch(job);
                 }
-                if learned.off {
-                    choice.off.store(true, Ordering::Release);
-                }
-                if !trace {
-                    return;
-                }
-                spread(failed.len(), |k| failed[k])
+                return;
             }
-            ran => {
-                if let Some((ver, _)) = ran {
-                    learned.held(ver, at.len() as u64);
-                }
-                let full_body_instances_move_soon =
-                    v == FULL_BODY as usize && learned.current().is_none() && self.form.advancing();
-                if !full_body_instances_move_soon && learned.due(&policy) {
-                    spread(at.len(), |k| at.at(k) as u32)
-                } else {
-                    let compile = (!compiled).then(|| self.form.compile_due(v, &mut learned));
-                    drop(learned);
-                    if let Some(job) = compile.flatten() {
-                        self.later_keeping_epoch(job);
-                    }
-                    return;
-                }
-            }
+            Action::Trace => match ran {
+                Some((_, failed)) if !failed.is_empty() => spread(failed.len(), |k| failed[k]),
+                _ => spread(at.len(), |k| at.at(k) as u32),
+            },
         };
-        drop(learned);
         let body = self.shared.body(v as u32);
         let (na, st, sl) = (at.n_args, at.stride, body.state_len());
         let copied_rows: Vec<(Vec<f64>, Vec<f64>)> = traced
@@ -689,9 +654,14 @@ impl VariantBody {
                 })
                 .collect();
             form.shared.learn(v, &traces, &policy);
-            let job = form.compile_due(v, &mut form.shared.choice(v).learned.lock().unwrap());
-            if let Some(job) = job {
-                job();
+            if let Some((ver, body)) = form
+                .shared
+                .choice(v)
+                .compile_due(&policy, |b| form.spec_status(v, b))
+            {
+                if let Some(job) = form.compile_job(v, ver, body) {
+                    job();
+                }
             }
         });
     }

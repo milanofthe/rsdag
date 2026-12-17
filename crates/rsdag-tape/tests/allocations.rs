@@ -216,3 +216,73 @@ fn an_adaptive_program_and_its_session_do_not_allocate_once_warm() {
         "SpecializedTape::eval_main_into matches eval"
     );
 }
+
+#[test]
+fn a_thread_gives_back_the_tables_of_its_passes() {
+    use common::allocs::live_bytes;
+    use rsdag_graph::SymbolId;
+
+    const TERMS: usize = 20_000;
+    const BYTES_OF_A_TABLE_PER_NODE: usize = 2 * std::mem::size_of::<u32>();
+    let nodes = {
+        let mut g: Graph<F64> = Graph::new();
+        let x = g.sym("x");
+        let mut sum = g.zero();
+        for k in 0..TERMS {
+            let c = g.konst_f64(1.0 + k as f64);
+            let term = g.mul(c, x);
+            let moved = g.sin(term);
+            sum = g.add(sum, moved);
+        }
+        let s = SymbolId(0);
+        let d = rsdag_graph::differentiate(&mut g, sum, s);
+        let tape = Tape::compile(&g, &[sum, d], &[s], &rsdag_tape::Cache::new());
+        assert!(tape.n_ops() > TERMS);
+        g.len()
+    };
+    let kept = live_bytes();
+    rsdag_graph::scratch::release();
+    let released = kept - live_bytes();
+    assert!(
+        released >= (nodes * BYTES_OF_A_TABLE_PER_NODE) as isize,
+        "a table of the passes holds two words per node of the graph: {released} bytes of {nodes} nodes"
+    );
+}
+
+#[test]
+fn a_compile_nothing_records_reads_no_clock() {
+    use rsprobe::{Context, Level};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static READS: AtomicU64 = AtomicU64::new(0);
+    fn clock_counting_its_reads() -> u64 {
+        READS.fetch_add(1, Relaxed);
+        0
+    }
+    let compile_and_eval = || {
+        let mut g: Graph<F64> = Graph::new();
+        let x = g.sym("x");
+        let e = g.mul(x, x);
+        let s = symbol_of(&g, x);
+        let tape = Tape::compile(&g, &[e], &[s], &rsdag_tape::Cache::new());
+        let (mut work, mut out) = (Vec::new(), Vec::new());
+        tape.eval(&[3.0], &mut work, &mut out);
+        assert_eq!(out, vec![9.0]);
+    };
+    let idle = Context::builder()
+        .threshold(Level::TRACE)
+        .clock(clock_counting_its_reads)
+        .build();
+    let before = READS.load(Relaxed);
+    compile_and_eval();
+    assert_eq!(READS.load(Relaxed), before);
+    drop(idle);
+    let quiet = Context::builder()
+        .threshold(Level::ERROR)
+        .clock(clock_counting_its_reads)
+        .build();
+    let _on = quiet.enter();
+    let reads_after_the_entry = READS.load(Relaxed);
+    compile_and_eval();
+    assert_eq!(READS.load(Relaxed), reads_after_the_entry);
+}

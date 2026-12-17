@@ -1107,6 +1107,25 @@ impl Tape {
         self.prolog_ops
     }
 
+    #[cold]
+    #[inline(never)]
+    fn run_missing_inputs<S: TraceSink>(
+        &self,
+        inputs: &[f64],
+        work: &mut [f64],
+        lo: usize,
+        hi: usize,
+        sink: &mut S,
+    ) {
+        let inputs_read_len = self.interp.inputs_read_len;
+        rsdag_graph::scratch::with(|all: &mut Vec<f64>| {
+            all.clear();
+            all.extend_from_slice(inputs);
+            all.resize(inputs_read_len, f64::NAN);
+            self.run_range(all, work, lo, hi, sink)
+        });
+    }
+
     fn run_range<S: TraceSink>(
         &self,
         inputs: &[f64],
@@ -1116,17 +1135,38 @@ impl Tape {
         sink: &mut S,
     ) {
         debug_assert!(work.len() >= self.work_len());
-        let inputs_read_len = self.interp.inputs_read_len;
-        let missing_inputs_read_as_nan = inputs.len() < inputs_read_len;
-        if missing_inputs_read_as_nan {
-            return rsdag_graph::scratch::with(|all: &mut Vec<f64>| {
-                all.clear();
-                all.extend_from_slice(inputs);
-                all.resize(inputs_read_len, f64::NAN);
-                self.run_range(all, work, lo, hi, sink)
-            });
+        if inputs.len() < self.interp.inputs_read_len {
+            return self.run_missing_inputs(inputs, work, lo, hi, sink);
         }
         let (work, scratch) = work.split_at_mut(self.n_work);
+        if !self.interp.has_kernel && self.regions.is_empty() && self.stages.is_empty() {
+            // SAFETY: `work` holds the slots, the inputs reach `inputs_read_len`,
+            // and the tape contains no kernels, regions, or stages.
+            unsafe {
+                self.lanes::<S, 1, AllLanes>(
+                    lo..hi,
+                    work.as_mut_ptr(),
+                    inputs.as_ptr(),
+                    scratch,
+                    sink,
+                    AllLanes,
+                );
+            }
+            return;
+        }
+        self.run_structured(inputs, work, scratch, lo, hi, sink);
+    }
+
+    #[inline(never)]
+    fn run_structured<S: TraceSink>(
+        &self,
+        inputs: &[f64],
+        work: &mut [f64],
+        scratch: &mut [f64],
+        lo: usize,
+        hi: usize,
+        sink: &mut S,
+    ) {
         let mut next = self.stages.partition_point(|st| (st.lo as usize) < lo);
         let mut next_region = self.regions.partition_point(|r| (r.lo() as usize) < lo);
         let mut i = lo;
@@ -1138,29 +1178,7 @@ impl Tape {
             {
                 next_region += 1;
                 if !S::RECORDS && r.hi as usize <= hi {
-                    let _s = rsprobe::scope!(TRACE, "region");
-                    let slots = Shared::new(work);
-                    let piece = |k: usize| {
-                        rsdag_graph::scratch::with_len(self.max_args, 0.0, |s| {
-                            let ops = r.piece(k);
-                            // SAFETY: a region's pieces hold no kernel and
-                            // write slots no other piece reads or writes
-                            // (`emit`); the inputs reach `inputs_read_len`.
-                            unsafe {
-                                let (p, ins) = (slots.ptr(), inputs.as_ptr());
-                                self.lanes::<NoTrace, 1, AllLanes>(
-                                    ops,
-                                    p,
-                                    ins,
-                                    s,
-                                    &mut NoTrace,
-                                    AllLanes,
-                                )
-                            };
-                        })
-                    };
-                    rspool::Work::of(r.ops() as f64, &INTERPRETED_OP_RATE)
-                        .run(r.starts.len(), &piece);
+                    self.run_region(r, inputs, work);
                     i = r.hi as usize;
                     continue;
                 }
@@ -1168,17 +1186,7 @@ impl Tape {
             if let Some(st) = self.stages.get(next).filter(|st| st.lo as usize == i) {
                 next += 1;
                 if st.hi as usize <= hi {
-                    let _s = rsprobe::scope!(TRACE, "stage");
-                    let (slots, gather) = (
-                        Shared::new(work),
-                        Shared::new(&mut scratch[..self.max_args]),
-                    );
-                    let (lo, n) = (st.lo as usize, (st.hi - st.lo) as usize);
-                    let call = |k| self.call(lo + k);
-                    // SAFETY: `plan_stages` admits a call to a stage only if
-                    // it reads no slot another call of the stage writes and
-                    // writes no slot another one reads or writes.
-                    unsafe { calls::run_stage(n, call, slots, gather, inputs) };
+                    self.run_stage(st, inputs, work, scratch);
                     i = st.hi as usize;
                     continue;
                 }
@@ -1202,35 +1210,75 @@ impl Tape {
                 };
                 continue;
             }
-            let d = self.dst(i) as usize;
-            match self.ops[i] {
-                Op::Call { .. } | Op::CallProlog { .. } => {
-                    let c = self.call(i);
-                    let (gather, lent) = scratch.split_at_mut(self.max_args);
-                    let (slots, gather) = (Shared::new(work), Shared::new(gather));
-                    // SAFETY: one call at a time, over its own regions.
-                    unsafe { calls::run_call(&c, slots, gather, inputs, 0..c.n_groups, lent) };
-                }
-                Op::Gemv { a, x, m, n, acc } => {
-                    self.run_product(inputs, work, scratch, d, a, x, (m, None, n), acc);
-                }
-                Op::Gemm { a, b, m, k, n, acc } => {
-                    self.run_product(inputs, work, scratch, d, a, b, (m, Some(k), n), acc);
-                }
-                Op::Sums { start, counts, n } => {
-                    let counts = self.pool(counts, n + 1);
-                    let terms = self.pool(start, counts[n as usize]);
-                    // SAFETY: the entries are fresh slots, apart from every
-                    // slot a term reads.
-                    unsafe { sums(terms, counts, d, Shared::new(work), inputs) };
-                }
-                _ => unreachable!("not a kernel"),
-            }
+            self.run_kernel(i, inputs, work, scratch);
             i += 1;
         }
     }
 
+    #[inline(never)]
+    fn run_region(&self, r: &Region, inputs: &[f64], work: &mut [f64]) {
+        let _s = rsprobe::scope!(TRACE, "region");
+        let slots = Shared::new(work);
+        let piece = |k: usize| {
+            rsdag_graph::scratch::with_len(self.max_args, 0.0, |s| {
+                let ops = r.piece(k);
+                // SAFETY: a region's pieces hold no kernel and
+                // write slots no other piece reads or writes
+                // (`emit`); the inputs reach `inputs_read_len`.
+                unsafe {
+                    let (p, ins) = (slots.ptr(), inputs.as_ptr());
+                    self.lanes::<NoTrace, 1, AllLanes>(ops, p, ins, s, &mut NoTrace, AllLanes)
+                };
+            })
+        };
+        rspool::Work::of(r.ops() as f64, &INTERPRETED_OP_RATE).run(r.starts.len(), &piece);
+    }
+
+    #[inline(never)]
+    fn run_stage(&self, st: &Stage, inputs: &[f64], work: &mut [f64], scratch: &mut [f64]) {
+        let _s = rsprobe::scope!(TRACE, "stage");
+        let (slots, gather) = (
+            Shared::new(work),
+            Shared::new(&mut scratch[..self.max_args]),
+        );
+        let (lo, n) = (st.lo as usize, (st.hi - st.lo) as usize);
+        let call = |k| self.call(lo + k);
+        // SAFETY: `plan_stages` admits a call to a stage only if
+        // it reads no slot another call of the stage writes and
+        // writes no slot another one reads or writes.
+        unsafe { calls::run_stage(n, call, slots, gather, inputs) };
+    }
+
+    #[inline(never)]
+    fn run_kernel(&self, i: usize, inputs: &[f64], work: &mut [f64], scratch: &mut [f64]) {
+        let d = self.dst(i) as usize;
+        match self.ops[i] {
+            Op::Call { .. } | Op::CallProlog { .. } => {
+                let c = self.call(i);
+                let (gather, lent) = scratch.split_at_mut(self.max_args);
+                let (slots, gather) = (Shared::new(work), Shared::new(gather));
+                // SAFETY: one call at a time, over its own regions.
+                unsafe { calls::run_call(&c, slots, gather, inputs, 0..c.n_groups, lent) };
+            }
+            Op::Gemv { a, x, m, n, acc } => {
+                self.run_product(inputs, work, scratch, d, a, x, (m, None, n), acc);
+            }
+            Op::Gemm { a, b, m, k, n, acc } => {
+                self.run_product(inputs, work, scratch, d, a, b, (m, Some(k), n), acc);
+            }
+            Op::Sums { start, counts, n } => {
+                let counts = self.pool(counts, n + 1);
+                let terms = self.pool(start, counts[n as usize]);
+                // SAFETY: the entries are fresh slots, apart from every
+                // slot a term reads.
+                unsafe { sums(terms, counts, d, Shared::new(work), inputs) };
+            }
+            _ => unreachable!("not a kernel"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn run_product(
         &self,
         inputs: &[f64],
@@ -1996,21 +2044,27 @@ static OUTPUT_GATHER_RATE: rspool::Rate = rspool::Rate::new(crate::constants::OU
 #[inline]
 pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f64]) {
     let n = outputs.len().min(out.len());
-    let block = |o: &mut [f64], ks: &[u32]| {
-        for (o, &k) in o.iter_mut().zip(ks) {
+    if n <= OUTPUT_BLOCK {
+        for (o, &k) in out[..n].iter_mut().zip(&outputs[..n]) {
             *o = read(inputs, work, k);
         }
-    };
-    let pieces = n.div_ceil(OUTPUT_BLOCK);
-    let single_block = pieces <= 1;
-    if single_block {
-        return block(&mut out[..n], &outputs[..n]);
+        return;
     }
+    write_outputs_parallel(&outputs[..n], inputs, work, &mut out[..n]);
+}
+
+#[inline(never)]
+fn write_outputs_parallel(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f64]) {
+    let n = outputs.len();
+    let pieces = n.div_ceil(OUTPUT_BLOCK);
     let dst = Shared::new(out);
     let piece = |p: usize| {
         let (lo, hi) = (p * OUTPUT_BLOCK, ((p + 1) * OUTPUT_BLOCK).min(n));
         // SAFETY: the pieces write disjoint outputs.
-        block(unsafe { dst.slice_mut(lo, hi - lo) }, &outputs[lo..hi])
+        let slice = unsafe { dst.slice_mut(lo, hi - lo) };
+        for (o, &k) in slice.iter_mut().zip(&outputs[lo..hi]) {
+            *o = read(inputs, work, k);
+        }
     };
     rspool::Work::of(n as f64, &OUTPUT_GATHER_RATE).run(pieces, &piece);
 }
