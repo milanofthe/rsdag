@@ -32,7 +32,7 @@ use pyo3::basic::CompareOp;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyList, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
 
 use rsdag_graph::{
     BinOp, CmpOp, Crossing, Elementary, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp,
@@ -431,6 +431,40 @@ impl Tracer {
         Err(PyTypeError::new_err(
             "a traced value cannot be converted to float during tracing",
         ))
+    }
+    /// numpy's ufuncs with a tracer among their arguments (NEP 13). The
+    /// package answers with its own functions for `sign`, `heaviside`, the
+    /// extrema and the comparisons, for which numpy's loops over objects
+    /// take the truth value of a comparison, which a traced value does not
+    /// have. Every other ufunc runs numpy's loop over objects, which calls
+    /// the operators and the methods of the tracers.
+    #[pyo3(signature = (ufunc, method, *inputs, **kwargs))]
+    fn __array_ufunc__<'py>(
+        &self,
+        py: Python<'py>,
+        ufunc: &Bound<'py, PyAny>,
+        method: &Bound<'py, PyAny>,
+        inputs: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        py.import("rsdag")?
+            .getattr("_array_ufunc")?
+            .call1((ufunc, method, inputs, kwargs))
+    }
+    /// numpy's functions with a tracer among their arguments (NEP 18):
+    /// `where` and `clip` are the functions of the package, every other one
+    /// is numpy's own implementation.
+    fn __array_function__<'py>(
+        &self,
+        py: Python<'py>,
+        func: &Bound<'py, PyAny>,
+        _types: &Bound<'py, PyAny>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: &Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        py.import("rsdag")?
+            .getattr("_array_function")?
+            .call1((func, args, kwargs))
     }
     /// `cond != 0 ? self : other` (the select node).
     pub fn select(&self, cond: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<Tracer> {
