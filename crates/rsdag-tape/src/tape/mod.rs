@@ -285,6 +285,7 @@ impl Interp {
             .collect();
         main_reads.sort_unstable();
         main_reads.dedup();
+        main_reads.shrink_to_fit();
         Interp {
             ins,
             inputs_read_len,
@@ -664,7 +665,6 @@ pub fn csr(len: usize, each: impl Fn(&mut dyn FnMut(u32, u32))) -> (Vec<u32>, Ve
 pub struct Tape {
     ops: Vec<Op>,
     interp: Interp,
-    dst: Vec<u32>,
     n_selects: usize,
     arg_pool: Vec<u32>,
     outputs: Vec<u32>,
@@ -742,51 +742,68 @@ pub trait Program: Send + Sync {
         grow_work_and_size_out(self.work_len(), work, Some((self.out_len(), &mut *out)));
         self.eval_main_into(inputs, work, out);
     }
-    /// Instances of `stride` inputs back to back, their outputs back to back
-    /// into `out`, each instance's as [`eval_into`](Program::eval_into)
-    /// computes them, bit for bit (a `NaN` up to its sign and payload). An
-    /// instance's inputs past `stride` read as `NaN`. The instances run one
-    /// after the other over `work`; a [`Tape`] without a call or a kernel,
-    /// whose ops outnumber the inputs it reads and the outputs it writes,
-    /// runs two or more side by side in blocks ([`Tape::batch_lanes`]) over
-    /// buffers of its thread.
-    /// [`eval_many`](Self::eval_many) runs the instances on the lent pool.
-    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+    /// Serial or SIMD-block evaluation of one chunk of instances over `work`,
+    /// called by [`eval_many_into`](Self::eval_many_into) and
+    /// [`eval_many`](Self::eval_many).
+    fn eval_many_chunk(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         one_after_another(self, inputs, stride, work, out)
     }
+    /// Instances of `stride` inputs back to back, their outputs back to back
+    /// into caller-owned `out`, each instance's as
+    /// [`eval_into`](Program::eval_into) computes them, bit for bit (a `NaN`
+    /// up to its sign and payload). An instance's inputs past `stride` read
+    /// as `NaN`. Runs on the lent pool when one is installed and the batch
+    /// is worth splitting (each thread over its own scratch), and serially
+    /// over `work` otherwise. Once the threads' buffers have their size,
+    /// nothing is allocated.
+    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+        eval_many_dispatch(self, inputs, stride, Some(work), out)
+    }
     /// [`eval_many_into`](Self::eval_many_into) of the `inputs.len() /
-    /// stride` instances, `out` sized to their outputs: instances share
-    /// nothing, so ranges of them run on as many threads of the lent pool
-    /// as their [`cost`](Self::cost) is worth, each over a work buffer of
-    /// its thread's, and serially on the calling thread where none is lent.
-    /// The ranges are handed out in groups of instances, a group the share
-    /// of one of these threads up to the
-    /// [`widest_block`](Self::widest_block), so that a thread runs its
-    /// instances side by side and a long batch runs in whole blocks. The
-    /// outputs are those of the serial form, bit for bit, at any width. A
-    /// batch of identical devices, a parameter sweep or an ensemble is this.
-    /// Once `out` and the threads' buffers have their size, nothing is
-    /// allocated.
+    /// stride` instances, resizing `out` to their outputs.
     fn eval_many(&self, inputs: &[f64], stride: usize, out: &mut Vec<f64>) {
         let n = inputs.len().checked_div(stride).unwrap_or(0);
         let n_out = self.out_len();
         out.resize(n * n_out, 0.0);
-        if n == 0 || n_out == 0 {
-            return;
-        }
-        let work = rspool::Work::ns(n as f64 * self.cost().time());
-        let group = match self.widest_block() {
-            0 | 1 => 1,
-            block => n.div_ceil(work.width(n)).min(block),
-        };
-        rspool::chunks_mut(out, group * n_out, work, |g, dst| {
-            let first = g * group;
-            let ins = &inputs[first * stride..(first + dst.len() / n_out) * stride];
-            rsdag_graph::scratch::with_len(self.work_len(), 0.0, |work| {
-                self.eval_many_into(ins, stride, work, dst)
-            });
-        });
+        eval_many_dispatch(self, inputs, stride, None, out);
     }
+}
+
+fn eval_many_dispatch<P: Program + ?Sized>(
+    p: &P,
+    inputs: &[f64],
+    stride: usize,
+    work: Option<&mut [f64]>,
+    out: &mut [f64],
+) {
+    let n_out = p.out_len();
+    let n = instance_count(inputs, stride, n_out, out);
+    if n == 0 {
+        return;
+    }
+    let out = &mut out[..n * n_out];
+    let cost = rspool::Work::ns(n as f64 * p.cost().time());
+    let width = cost.width(n);
+    if width <= 1 {
+        match work {
+            Some(w) => p.eval_many_chunk(inputs, stride, w, out),
+            None => rsdag_graph::scratch::with_len(p.work_len(), 0.0, |w| {
+                p.eval_many_chunk(inputs, stride, w, out)
+            }),
+        }
+        return;
+    }
+    let group = match p.widest_block() {
+        0 | 1 => 1,
+        block => n.div_ceil(width).min(block),
+    };
+    rspool::chunks_mut(out, group * n_out, cost, |g, dst| {
+        let first = g * group;
+        let ins = &inputs[first * stride..(first + dst.len() / n_out) * stride];
+        rsdag_graph::scratch::with_len(p.work_len(), 0.0, |w| {
+            p.eval_many_chunk(ins, stride, w, dst)
+        });
+    });
 }
 
 fn instance_count(inputs: &[f64], stride: usize, n_out: usize, out: &[f64]) -> usize {
@@ -816,7 +833,7 @@ fn one_after_another<P: Program + ?Sized>(
     }
 }
 
-fn grow_work_and_size_out(
+pub(crate) fn grow_work_and_size_out(
     work_len: usize,
     work: &mut Vec<f64>,
     out: Option<(usize, &mut Vec<f64>)>,
@@ -866,7 +883,7 @@ impl Program for Tape {
             false => 1,
         }
     }
-    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+    fn eval_many_chunk(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         let n_out = self.out_len();
         match instance_count(inputs, stride, n_out, out) {
             n if n > 1 && self.widest_block() > 1 => {
@@ -1018,7 +1035,7 @@ impl Tape {
                     format!("Sums({}) -> {n}", entries.join(", "))
                 }
             };
-            out.push_str(&format!("{i:5}: s{} <- {text}\n", self.dst[i]));
+            out.push_str(&format!("{i:5}: s{} <- {text}\n", self.dst(i)));
         }
         let outs: Vec<String> = self.outputs.iter().map(|&k| name(k)).collect();
         out.push_str(&format!("outputs [{}]\n", outs.join(", ")));
@@ -1028,6 +1045,19 @@ impl Tape {
     /// Number of `Select` ops in the tape (the length of a choice trace).
     pub fn n_selects(&self) -> usize {
         self.n_selects
+    }
+
+    /// [`eval_into`](Program::eval_into) with every `Select` decision
+    /// reported to `sink`; a `Vec<u8>` sink is the choice trace
+    /// [`specialize`](Self::specialize) takes (the caller clears it first).
+    pub fn eval_with_into<S: TraceSink>(
+        &self,
+        inputs: &[f64],
+        work: &mut [f64],
+        out: &mut [f64],
+        sink: &mut S,
+    ) {
+        self.run_with(0, inputs, work, out, sink)
     }
 
     /// [`eval`](Program::eval) with every `Select` decision reported to
@@ -1041,7 +1071,7 @@ impl Tape {
         sink: &mut S,
     ) {
         grow_work_and_size_out(self.work_len(), work, Some((self.out_len(), &mut *out)));
-        self.run_with(0, inputs, work, out, sink)
+        self.eval_with_into(inputs, work, out, sink)
     }
 
     /// [`eval_main_into`](Program::eval_main_into), each `Select` of the
@@ -1172,7 +1202,7 @@ impl Tape {
                 };
                 continue;
             }
-            let d = self.dst[i] as usize;
+            let d = self.dst(i) as usize;
             match self.ops[i] {
                 Op::Call { .. } | Op::CallProlog { .. } => {
                     let c = self.call(i);
@@ -1718,7 +1748,7 @@ impl Tape {
             operands: self.operands(start, n_groups, n_in),
             contiguous,
             places,
-            out: self.dst[i] as usize,
+            out: self.dst(i) as usize,
             state: state as usize,
             ops: n_groups as u64 * call_ops(b, op),
         }
@@ -1742,7 +1772,7 @@ impl Tape {
 
     /// The destination slot of op `i` (the first of a kernel's block).
     pub fn dst(&self, i: usize) -> u32 {
-        self.dst[i]
+        self.interp.ins[i].d
     }
 
     /// The inputs the ops `ops` read, ascending. Marked by index, so linear

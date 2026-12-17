@@ -2,7 +2,7 @@
 //! function body that is a tape itself, which a backend compiles and which
 //! may run tapes of its own besides (its per-binding variants).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::Tape;
 use rsdag_graph::extern_fn::ExternBundle;
@@ -81,12 +81,19 @@ impl Bundle {
 /// program that calls it shares them (a native body is emitted once, not
 /// once per calling program). Keyed by the backend's options.
 #[derive(Default)]
-pub struct BackendCache(std::sync::Mutex<Vec<(u64, Arc<dyn ExternBundle>)>>);
+pub struct BackendCache {
+    first: OnceLock<(u64, Arc<dyn ExternBundle>)>,
+    rest: Mutex<Vec<(u64, Arc<dyn ExternBundle>)>>,
+}
 
 impl BackendCache {
     /// The form compiled under `key`, if any.
     pub fn get(&self, key: u64) -> Option<Arc<dyn ExternBundle>> {
-        let v = self.0.lock().unwrap();
+        let (k, b) = self.first.get()?;
+        if *k == key {
+            return Some(b.clone());
+        }
+        let v = self.rest.lock().unwrap();
         v.iter().find(|(k, _)| *k == key).map(|(_, b)| b.clone())
     }
 
@@ -101,7 +108,15 @@ impl BackendCache {
             return Ok(b);
         }
         let made_before_locking = make()?;
-        let mut v = self.0.lock().unwrap();
+        let mut v = self.rest.lock().unwrap();
+        if let Some((k, b)) = self.first.get() {
+            if *k == key {
+                return Ok(b.clone());
+            }
+        } else {
+            let _ = self.first.set((key, made_before_locking.clone()));
+            return Ok(made_before_locking);
+        }
         if let Some((_, first)) = v.iter().find(|(k, _)| *k == key) {
             return Ok(first.clone());
         }

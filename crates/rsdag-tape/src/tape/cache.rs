@@ -209,10 +209,24 @@ impl ExternBundle for InterpretedBody {
     fn rate(&self) -> &rspool::Rate {
         &self.rate
     }
+    fn work_len(&self) -> usize {
+        self.tape.work_len() + self.pure.len()
+    }
     fn batch_lanes(&self) -> usize {
         self.tape.batch_lanes()
     }
-    fn call_into(&self, args: &[f64], _work: &mut [f64], out: &mut [f64]) {
+    fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
+        if self.n_out == self.tape.out_len() {
+            let needed = self.tape.work_len();
+            if work.len() >= needed {
+                self.tape.eval_into(args, work, &mut out[..self.n_out]);
+            } else {
+                rsdag_graph::scratch::with_len(needed, 0.0, |w| {
+                    self.tape.eval_into(args, w, &mut out[..self.n_out]);
+                });
+            }
+            return;
+        }
         let at = rsdag_graph::Instances::first(1, args.len(), 0);
         self.tape.eval_batch(args, out, self.n_out, &at);
     }
@@ -226,14 +240,41 @@ impl ExternBundle for InterpretedBody {
     fn pure_args(&self) -> &[bool] {
         &self.pure
     }
-    fn prolog_into(&self, pure: &[f64], _work: &mut [f64], state: &mut [f64]) {
-        let at = rsdag_graph::Instances::first(1, pure.len(), self.tape.state_len());
-        self.prolog_batch(pure, state, &at);
+    fn prolog_into(&self, pure: &[f64], work: &mut [f64], state: &mut [f64]) {
+        let tape_work = self.tape.work_len();
+        let sl = self.tape.state_len();
+        let mut run = |buf: &mut [f64]| {
+            let (w, a) = buf.split_at_mut(tape_work);
+            let a = &mut a[..self.pure.len()];
+            rsdag_graph::extern_fn::spread_pure(&self.pure, pure, a);
+            self.tape.eval_prolog_into(a, w);
+            state[..sl].copy_from_slice(&w[..sl]);
+        };
+        let needed = self.work_len();
+        if work.len() >= needed {
+            run(work);
+        } else {
+            rsdag_graph::scratch::with_len(needed, 0.0, run);
+        }
     }
     fn prolog_batch(&self, pure: &[f64], states: &mut [f64], at: &rsdag_graph::Instances) {
         self.tape.prolog_batch(&self.pure, pure, states, at);
     }
-    fn main_into(&self, args: &[f64], state: &[f64], _work: &mut [f64], out: &mut [f64]) {
+    fn main_into(&self, args: &[f64], state: &[f64], work: &mut [f64], out: &mut [f64]) {
+        if self.n_out == self.tape.out_len() {
+            let needed = self.tape.work_len();
+            let sl = self.tape.state_len();
+            let mut run = |w: &mut [f64]| {
+                w[..sl].copy_from_slice(&state[..sl]);
+                self.tape.eval_main_into(args, w, &mut out[..self.n_out]);
+            };
+            if work.len() >= needed {
+                run(work);
+            } else {
+                rsdag_graph::scratch::with_len(needed, 0.0, run);
+            }
+            return;
+        }
         let at = rsdag_graph::Instances::first(1, args.len(), self.tape.state_len());
         self.main_batch(args, state, out, &at);
     }

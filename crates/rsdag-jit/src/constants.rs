@@ -13,10 +13,12 @@ pub(crate) const MAX_LANES: usize = AVX_REGISTER_BYTES / std::mem::size_of::<f64
 
 /// The cost of a host call in lane code, in ops of the code, as
 /// `lane_costs` counts it. The value was measured on SANE's device bodies.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const LANE_HOST_CALL_COST_OPS: usize = 6;
 
 /// The cost of moving one value into or out of the lanes, in ops, in the
 /// same unit and from the same measurement as [`LANE_HOST_CALL_COST_OPS`].
+#[cfg(target_arch = "x86_64")]
 pub(crate) const LANE_MOVE_COST_OPS: usize = 2;
 
 /// A call with this many arguments or more over all its instances has the
@@ -62,6 +64,7 @@ pub(crate) const LANE_HOST_CALL_VALUES: usize = 3;
 /// The cost of the scalar code per instance when the lanes are forced, so
 /// that the scalar code is never the cheaper way. The division leaves
 /// headroom for the multiples of the lane count.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const FORCED_LANES_SCALAR_COST: usize = usize::MAX / 16;
 
 /// AArch64 code prefetches the code ahead (`prfm plil2keep`) every this

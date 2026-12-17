@@ -1331,7 +1331,7 @@ impl Tape {
                 Some(j) => Ref::Input(j),
                 None => {
                     let j = op_holding_slot[k as usize];
-                    Ref::Value(j, k - self.dst[j as usize])
+                    Ref::Value(j, k - self.dst(j as usize))
                 }
             }
         };
@@ -1429,7 +1429,7 @@ impl Tape {
                 n_out: width,
                 pure: i < self.prolog_ops,
             });
-            let d = self.dst[i];
+            let d = self.dst(i);
             op_holding_slot[d as usize..(d + width) as usize].fill(i as u32);
         }
         if uses_placeholder {
@@ -3662,10 +3662,21 @@ impl Program {
         {
             piece_of[order[k] as usize] = p as u32;
         }
-        let (mut piece, mut freed_for_this_piece_only, mut freed_for_after_the_region) =
-            (u32::MAX, Vec::<u32>::new(), Vec::<u32>::new());
+        let (
+            mut piece,
+            mut freed_for_this_piece_only,
+            mut freed_for_after_the_region,
+            mut after_region_blocks,
+        ) = (
+            u32::MAX,
+            Vec::<u32>::new(),
+            Vec::<u32>::new(),
+            Vec::<(u32, u32)>::new(),
+        );
         let mut base = vec![u32::MAX; m];
         let mut free: Vec<u32> = Vec::new();
+        let mut free_blocks: Vec<(u32, u32)> = Vec::new();
+        let mut pending_call_blocks: Vec<(u32, u32)> = Vec::new();
         let mut ops: Vec<Op> = Vec::with_capacity(m);
         let mut dst: Vec<u32> = Vec::with_capacity(m);
         let mut arg_pool: Vec<u32> = Vec::new();
@@ -3682,11 +3693,16 @@ impl Program {
         let n_out_of: Vec<u32> = self.insts.iter().map(|inst| inst.n_out).collect();
         for (k, &i) in order.iter().enumerate() {
             let inst = &self.insts[i as usize];
+            let is_call = matches!(inst.kind, Kind::Call { .. } | Kind::CallProlog { .. });
+            if !is_call && !pending_call_blocks.is_empty() {
+                free_blocks.append(&mut pending_call_blocks);
+            }
             if piece_of[i as usize] != piece {
                 piece = piece_of[i as usize];
                 freed_for_after_the_region.append(&mut freed_for_this_piece_only);
                 if piece == u32::MAX {
                     free.append(&mut freed_for_after_the_region);
+                    free_blocks.append(&mut after_region_blocks);
                 }
             }
             let ins = self.ins(i as usize);
@@ -3705,13 +3721,42 @@ impl Program {
             }));
             dying.sort_unstable();
             dying.dedup();
-            for &j in &dying {
-                let slots = base[j as usize]..base[j as usize] + n_out_of[j as usize];
-                match piece {
-                    u32::MAX => free.extend(slots),
-                    p if piece_of[j as usize] == p => freed_for_this_piece_only.extend(slots),
-                    _ => freed_for_after_the_region.extend(slots),
-                }
+            let free_dying =
+                |dying: &[u32],
+                 free: &mut Vec<u32>,
+                 free_blocks: &mut Vec<(u32, u32)>,
+                 pending_call_blocks: &mut Vec<(u32, u32)>,
+                 freed_for_this_piece_only: &mut Vec<u32>,
+                 freed_for_after_the_region: &mut Vec<u32>,
+                 after_region_blocks: &mut Vec<(u32, u32)>| {
+                    for &j in dying {
+                        let s = base[j as usize];
+                        let w = n_out_of[j as usize];
+                        if w == 1 {
+                            match piece {
+                                u32::MAX => free.push(s),
+                                p if piece_of[j as usize] == p => freed_for_this_piece_only.push(s),
+                                _ => freed_for_after_the_region.push(s),
+                            }
+                        } else if w > 1 {
+                            match piece {
+                                u32::MAX if is_call => pending_call_blocks.push((s, w)),
+                                u32::MAX => free_blocks.push((s, w)),
+                                _ => after_region_blocks.push((s, w)),
+                            }
+                        }
+                    }
+                };
+            if inst.n_out == 1 {
+                free_dying(
+                    &dying,
+                    &mut free,
+                    &mut free_blocks,
+                    &mut pending_call_blocks,
+                    &mut freed_for_this_piece_only,
+                    &mut freed_for_after_the_region,
+                    &mut after_region_blocks,
+                );
             }
             let d = if state_base[i as usize] != u32::MAX {
                 state_base[i as usize]
@@ -3720,16 +3765,53 @@ impl Program {
             } else if inst.n_out == 1 {
                 (freed_for_this_piece_only.pop())
                     .or_else(|| free.pop())
+                    .or_else(|| {
+                        if piece != u32::MAX {
+                            return None;
+                        }
+                        let (s, w) = free_blocks.pop()?;
+                        if w > 2 {
+                            free_blocks.push((s + 1, w - 1));
+                        } else if w == 2 {
+                            free.push(s + 1);
+                        }
+                        Some(s)
+                    })
                     .unwrap_or_else(|| {
                         let s = next;
                         next += 1;
                         s
                     })
+            } else if let Some((idx, &(s, w))) = free_blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, &(_, w))| w >= inst.n_out)
+                .min_by_key(|(_, &(_, w))| w)
+            {
+                free_blocks.swap_remove(idx);
+                let rem = w - inst.n_out;
+                if rem > 1 {
+                    free_blocks.push((s + inst.n_out, rem));
+                } else if rem == 1 {
+                    free.push(s + inst.n_out);
+                }
+                s
             } else {
                 let s = next;
                 next += inst.n_out;
                 s
             };
+            if inst.n_out != 1 {
+                free_dying(
+                    &dying,
+                    &mut free,
+                    &mut free_blocks,
+                    &mut pending_call_blocks,
+                    &mut freed_for_this_piece_only,
+                    &mut freed_for_after_the_region,
+                    &mut after_region_blocks,
+                );
+            }
             base[i as usize] = d;
             let gather = |arg_pool: &mut Vec<u32>, max_args: &mut usize, ops: &[u32]| -> u32 {
                 let start = arg_pool.len() as u32;
@@ -3774,7 +3856,15 @@ impl Program {
                     super::Accum { c, codes: start }
                 });
                 // https://github.com/milanofthe/rsdag/issues/241
-                *max_args = (*max_args).max(a_len + b_len + out_len);
+                let needs_scratch = |src: Src, len: usize| match src {
+                    Src::Slots(_) => 0,
+                    Src::Inputs(_) | Src::Pool(_) => len,
+                };
+                let c_need = acc
+                    .and_then(|f| f.c)
+                    .map_or(0, |c| needs_scratch(c, out_len));
+                *max_args =
+                    (*max_args).max(needs_scratch(a, a_len) + needs_scratch(b, b_len) + c_need);
                 (a, b, acc)
             };
             let o = &operand_slots_before_freeing;
@@ -3919,7 +4009,6 @@ impl Program {
             call_contiguous,
             lent: lent_to_one_borrower_at_a_time,
             ops,
-            dst,
             n_selects,
             arg_pool,
             outputs,
