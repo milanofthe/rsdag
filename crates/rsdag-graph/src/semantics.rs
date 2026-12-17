@@ -280,7 +280,7 @@ pub const LN_SHIFT: u32 = F64_FRAC_BITS - LN_TABLE_BITS;
 /// The sign and exponent bits of an `f64`.
 pub const LN_EXP_MASK: u64 = u64::MAX << F64_FRAC_BITS;
 
-/// Binary floating-point operations used by [`emit_exp`] and [`emit_ln`].
+/// Binary floating-point operations used by [`emit_exp_ln`].
 #[derive(Clone, Copy)]
 pub enum ExpLnOp {
     Add,
@@ -306,7 +306,7 @@ pub enum ExpLnGuard<V> {
     CIfLe(f64, f64),
 }
 
-/// Primitive operations over which [`emit_exp`] and [`emit_ln`] express the
+/// Primitive operations over which [`emit_exp_ln`] express the
 /// exponential and the logarithm once for the Rust reference and every native
 /// code generator.
 pub trait ExpLnBackend {
