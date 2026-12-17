@@ -141,11 +141,12 @@ def test_a_call_takes_the_tracers_of_its_own_scope():
     assert s.compile([u, v]).eval(0.0) == pair(0.5, 2.0)
 
 
+@pytest.mark.parametrize("function", [pair, lambda a, b: np.array(pair(a, b))])
 @pytest.mark.parametrize("native", [False, True])
-def test_central_differences_are_within_their_bound(native):
+def test_central_differences_are_within_their_bound(native, function):
     s = Scope()
     x, y = s.input(), s.input()
-    u, v = s.extern(pair, 2, 2)(x, y)
+    u, v = s.extern(function, 2, 2)(x, y)
     J = s.jacobian([u, v])
     S = s.sparse_jacobian([u, v])
     G = s.gradient(u * v)

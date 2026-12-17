@@ -82,8 +82,10 @@ impl Callable {
             out[0] = x.value();
             return Ok(());
         }
-        if buffer_into(&r, &[self.n_out], out)? {
-            return Ok(());
+        if let Some(to) = out.get_mut(..self.n_out) {
+            if buffer_into(&r, &[self.n_out], to)? {
+                return Ok(());
+            }
         }
         let items = match r.try_iter() {
             Ok(items) => items,
