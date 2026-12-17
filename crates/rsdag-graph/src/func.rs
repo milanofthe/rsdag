@@ -23,7 +23,11 @@
 //! An *extern* function has no symbolic body: its outputs, including the
 //! derivative outputs it can supply, are slots of a numeric
 //! [`crate::extern_fn::ExternBundle`] (a compiled OSDI model).
-//! A derivative an extern cannot supply is the zero output.
+//! A derivative an extern cannot supply is the zero output. An output of an
+//! extern function may also be an expression over its parameters, such as a
+//! call of another extern function that computes the derivatives, so that a
+//! program that reads only the values does not run that function: a call of
+//! such an output is the expression with the arguments in place.
 
 use std::sync::Arc;
 
@@ -47,7 +51,9 @@ pub struct OutputId(pub u32);
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Output {
-    /// A symbolic expression over the function's parameters.
+    /// A symbolic expression over the function's parameters. A call of
+    /// one in an extern function is the expression itself, over the call's
+    /// arguments.
     Expr(ExprId),
     /// Output slot `k` of an extern body.
     Slot(u32),
