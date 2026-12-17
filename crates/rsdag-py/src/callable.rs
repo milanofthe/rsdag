@@ -8,8 +8,9 @@
 //! whose calls are the derivative outputs of the first (an expression
 //! output of an extern function, see [`Output::Expr`]), so a program that
 //! reads no derivative computes none. That function calls the Jacobian
-//! callable, or the callable itself at the points of central differences
-//! ([`FINITE_DIFFERENCE_STEP`]). Its own derivatives are a call of a third
+//! callable for the arguments that it covers, and the callable itself at
+//! the points of central differences ([`FINITE_DIFFERENCE_STEP`]) for the
+//! other arguments. Its own derivatives are a call of a third
 //! function that no program may read, so that a second derivative is an
 //! error when the program is built and not a silent zero.
 //!
@@ -94,12 +95,18 @@ impl Callable {
         }
     }
 
-    fn jacobian(&self, py: Python<'_>, args: &[f64], out: &mut [f64]) -> PyResult<()> {
-        let (n_in, n_out) = (self.n_in, self.n_out);
+    fn jacobian(
+        &self,
+        py: Python<'_>,
+        args: &[f64],
+        n_cols: usize,
+        out: &mut [f64],
+    ) -> PyResult<()> {
+        let n_out = self.n_out;
         let r = self.call(py, args)?;
         let wrong = || {
             PyValueError::new_err(format!(
-                "the jacobian of extern function '{}' returned {}, expected {n_out} rows of {n_in} floats",
+                "the jacobian of extern function '{}' returned {}, expected {n_out} rows of {n_cols} floats",
                 self.name,
                 type_name(&r)
             ))
@@ -107,10 +114,10 @@ impl Callable {
         let mut rows = 0;
         for row in r.try_iter().map_err(|_| wrong())? {
             let to = out
-                .get_mut(rows * n_in..(rows + 1) * n_in)
+                .get_mut(rows * n_cols..(rows + 1) * n_cols)
                 .ok_or_else(wrong)?;
             let items = row?.try_iter().map_err(|_| wrong())?;
-            if floats_into(items, to).map_err(|_| wrong())? != n_in {
+            if floats_into(items, to).map_err(|_| wrong())? != n_cols {
                 return Err(wrong());
             }
             rows += 1;
@@ -158,9 +165,31 @@ impl ExternBundle for Values {
 struct Derivatives {
     values: Arc<Callable>,
     jacobian: Option<Callable>,
+    given: Vec<usize>,
+    differenced: Vec<usize>,
 }
 
 impl Derivatives {
+    fn given(
+        &self,
+        py: Python<'_>,
+        args: &[f64],
+        work: &mut [f64],
+        out: &mut [f64],
+    ) -> PyResult<()> {
+        let (n_in, n_cols) = (self.values.n_in, self.given.len());
+        let (Some(jacobian), true) = (&self.jacobian, n_cols > 0) else {
+            return Ok(());
+        };
+        jacobian.jacobian(py, args, n_cols, work)?;
+        for (row, to) in work.chunks(n_cols).zip(out.chunks_mut(n_in)) {
+            for (&d, &i) in row.iter().zip(&self.given) {
+                to[i] = d;
+            }
+        }
+        Ok(())
+    }
+
     fn central_differences(
         &self,
         py: Python<'_>,
@@ -172,7 +201,7 @@ impl Derivatives {
         let (x, values) = work.split_at_mut(n_in);
         let (up, down) = values.split_at_mut(n_out);
         x.copy_from_slice(args);
-        for i in 0..n_in {
+        for &i in &self.differenced {
             let h = FINITE_DIFFERENCE_STEP * args[i].abs().max(1.0);
             let (above, below) = (args[i] + h, args[i] - h);
             x[i] = above;
@@ -193,15 +222,16 @@ impl ExternBundle for Derivatives {
         self.values.n_out * self.values.n_in
     }
     fn work_len(&self) -> usize {
-        self.values.n_in + 2 * self.values.n_out
+        self.values.n_out * self.given.len() + self.values.n_in + 2 * self.values.n_out
     }
     fn ordered(&self) -> bool {
         true
     }
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
-        end_evaluation_on_error(Python::attach(|py| match &self.jacobian {
-            Some(j) => j.jacobian(py, args, out),
-            None => self.central_differences(py, args, work, out),
+        let (given, differenced) = work.split_at_mut(self.values.n_out * self.given.len());
+        end_evaluation_on_error(Python::attach(|py| {
+            self.given(py, args, given, out)?;
+            self.central_differences(py, args, differenced, out)
         }));
     }
 }
@@ -224,9 +254,29 @@ pub(crate) fn define(
     g: &mut Graph<F64>,
     func: &Bound<'_, PyAny>,
     jacobian: Option<&Bound<'_, PyAny>>,
+    wrt: Option<Vec<usize>>,
     n_in: usize,
     n_out: usize,
 ) -> PyResult<FuncId> {
+    let given = match (jacobian, wrt) {
+        (None, None) => Vec::new(),
+        (Some(_), None) => (0..n_in).collect(),
+        (None, Some(_)) => {
+            return Err(PyValueError::new_err("wrt names the inputs of a jacobian"));
+        }
+        (Some(_), Some(wrt)) => {
+            let mut distinct = wrt.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() != wrt.len() || distinct.last().is_some_and(|&i| i >= n_in) {
+                return Err(PyValueError::new_err(format!(
+                    "wrt takes distinct indices of the {n_in} inputs"
+                )));
+            }
+            wrt
+        }
+    };
+    let differenced = (0..n_in).filter(|i| !given.contains(i)).collect();
     let name = match func.getattr("__qualname__") {
         Ok(n) => n.extract::<String>()?,
         Err(_) => type_name(func),
@@ -247,6 +297,8 @@ pub(crate) fn define(
     let derivatives = Derivatives {
         values: values.clone(),
         jacobian,
+        given,
+        differenced,
     };
     let f = g.define_extern_func(&name, &roles, Arc::new(Values(values)), slots(n_out));
     let jac_name = format!("{name}.jacobian");

@@ -130,7 +130,10 @@ jacobian = s.jacobian([u, v])  # central differences of pair
 
 The derivatives of the outputs come from `jacobian`, a function that
 returns the `n_outputs` by `n_inputs` matrix, or from central differences
-of the function without it. Only a program that reads a derivative
+of the function without it. With `wrt`, a list of input indices, the
+matrix has one column for each of these inputs, and the derivatives with
+respect to the other inputs come from central differences. Only a program
+that reads a derivative
 computes it, and a program that reads a second derivative is refused when
 it is built. The calls of one evaluation run one after the other in the
 order of the program, also on the thread pool, so a function may keep
