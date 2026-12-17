@@ -1274,6 +1274,30 @@ fn reduce(op: &str, xs: &Bound<'_, PyAny>) -> PyResult<Tracer> {
     Ok(t.wrap(id))
 }
 
+/// The root of the residuals of `function` as a function: it takes the
+/// parameters of `function`, the guess at each `Free` one, followed by the
+/// absolute and the relative tolerance, and gives the unknowns at the root
+/// and the scaled residual `max_k |r_k| / (atol + rtol |z_k|)`. A call
+/// takes Newton steps while the scaled residual is above 1, at most
+/// `iterations` of them.
+#[pyfunction]
+fn root(function: &Function, iterations: u32) -> PyResult<Function> {
+    let mut graph = Graph::new();
+    let f = graph.import(
+        &function.sym.graph,
+        function.sym.func,
+        &mut Default::default(),
+    );
+    let func = (graph.root(f, iterations)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Function {
+        sym: Arc::new(Symbolic {
+            graph,
+            func,
+            program_id: NEXT_PROGRAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }),
+    })
+}
+
 #[pyfunction]
 fn solve(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<Tracer>> {
     let (a, b) = (items(a)?, items(b)?);
@@ -1320,6 +1344,7 @@ fn _rsdag(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(matmul, m)?)?;
     m.add_function(wrap_pyfunction!(reduce, m)?)?;
     m.add_function(wrap_pyfunction!(solve, m)?)?;
+    m.add_function(wrap_pyfunction!(root, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     Ok(())

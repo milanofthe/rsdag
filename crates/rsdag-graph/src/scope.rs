@@ -121,7 +121,13 @@ impl<'g, K: Field> Scope<'g, K> {
             }
         }
         let outputs = exprs.into_iter().map(Output::Expr).zip(roles);
-        (self.graph).define(&self.name, self.params, &self.roles, None, outputs)
+        (self.graph).define(
+            &self.name,
+            self.params,
+            &self.roles,
+            crate::func::Body::Exprs,
+            outputs,
+        )
     }
 }
 
