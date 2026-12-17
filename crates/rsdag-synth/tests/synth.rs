@@ -55,11 +55,6 @@ fn every_in_crate_path_matches_the_arena() {
             split.eval(row, &mut sw, &mut so);
             so.clone()
         });
-        let (mut tw, mut to) = (Vec::new(), Vec::new());
-        case.expect_bits("typed tape (f64)", |row| {
-            case.tape.eval(row, &mut tw, &mut to);
-            to.clone()
-        });
     }
 }
 

@@ -49,57 +49,75 @@ impl Join for bool {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Debug)]
-pub(crate) struct Set(Option<Ids>);
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Set(Ids);
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Default, Debug)]
 enum Ids {
-    Bits(Rc<[u64]>),
+    #[default]
+    Empty,
+    One(u32),
     Sorted(Rc<[u32]>),
+    Bits(Rc<[u64]>),
 }
 
-use crate::constants::BITS_MAX;
+impl PartialEq for Set {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+use crate::constants::{BITS_MAX, BITS_MIN_LEN};
 
 const BITS_PER_WORD: usize = u64::BITS as usize;
 
+fn iter_bits(bits: &[u64]) -> impl Iterator<Item = u32> + '_ {
+    bits.iter().enumerate().flat_map(|(i, &w)| {
+        let mut w = w;
+        std::iter::from_fn(move || {
+            (w != 0).then(|| {
+                let b = w.trailing_zeros();
+                w &= w - 1;
+                i as u32 * u64::BITS + b
+            })
+        })
+    })
+}
+
+fn set_bit(bits: &mut Vec<u64>, k: u32) {
+    let w = k as usize / BITS_PER_WORD;
+    if bits.len() <= w {
+        bits.resize(w + 1, 0);
+    }
+    bits[w] |= 1u64 << (k % u64::BITS);
+}
+
 impl Set {
-    pub(crate) fn one(k: u32, universe: usize) -> Set {
-        if universe <= BITS_MAX {
-            let mut w = vec![0u64; k as usize / BITS_PER_WORD + 1];
-            w[k as usize / BITS_PER_WORD] = 1 << (k % u64::BITS);
-            Set(Some(Ids::Bits(w.into())))
-        } else {
-            Set(Some(Ids::Sorted(Rc::from([k]))))
-        }
+    pub(crate) fn one(k: u32) -> Set {
+        Set(Ids::One(k))
     }
 
     pub(crate) fn contains(&self, k: u32) -> bool {
         match &self.0 {
-            None => false,
-            Some(Ids::Bits(w)) => w
+            Ids::Empty => false,
+            Ids::One(x) => *x == k,
+            Ids::Bits(w) => w
                 .get(k as usize / BITS_PER_WORD)
                 .is_some_and(|&b| b >> (k % u64::BITS) & 1 == 1),
-            Some(Ids::Sorted(v)) => v.binary_search(&k).is_ok(),
+            Ids::Sorted(v) => v.binary_search(&k).is_ok(),
         }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        let (bits, sorted): (&[u64], &[u32]) = match &self.0 {
-            None => (&[], &[]),
-            Some(Ids::Bits(w)) => (w, &[]),
-            Some(Ids::Sorted(v)) => (&[], v),
+        let (one, bits, sorted): (Option<u32>, &[u64], &[u32]) = match &self.0 {
+            Ids::Empty => (None, &[], &[]),
+            Ids::One(k) => (Some(*k), &[], &[]),
+            Ids::Bits(w) => (None, w, &[]),
+            Ids::Sorted(v) => (None, &[], v),
         };
-        let from_bits = bits.iter().enumerate().flat_map(|(i, &w)| {
-            let mut w = w;
-            std::iter::from_fn(move || {
-                (w != 0).then(|| {
-                    let b = w.trailing_zeros();
-                    w &= w - 1;
-                    i as u32 * u64::BITS + b
-                })
-            })
-        });
-        from_bits.chain(sorted.iter().copied())
+        one.into_iter()
+            .chain(iter_bits(bits))
+            .chain(sorted.iter().copied())
     }
 }
 
@@ -108,14 +126,15 @@ impl Join for Set {
         let mut first: Option<&Set> = None;
         let (mut bits, mut sorted): (Vec<u64>, Vec<u32>) = (Vec::new(), Vec::new());
         let add = |p: &Set, bits: &mut Vec<u64>, sorted: &mut Vec<u32>| match &p.0 {
-            Some(Ids::Bits(w)) => {
+            Ids::Empty => {}
+            Ids::One(k) => sorted.push(*k),
+            Ids::Sorted(v) => sorted.extend_from_slice(v),
+            Ids::Bits(w) => {
                 if bits.len() < w.len() {
                     bits.resize(w.len(), 0);
                 }
                 bits.iter_mut().zip(w.iter()).for_each(|(a, &b)| *a |= b);
             }
-            Some(Ids::Sorted(v)) => sorted.extend_from_slice(v),
-            None => {}
         };
         let mut many = false;
         for p in parts.filter(|p| !p.is_bottom()) {
@@ -133,19 +152,38 @@ impl Join for Set {
         if !many {
             return first.cloned().unwrap_or_default();
         }
-        if sorted.is_empty() {
-            return Set(Some(Ids::Bits(bits.into())));
+        if !bits.is_empty() {
+            if sorted.iter().all(|&k| (k as usize) < BITS_MAX) {
+                for &k in &sorted {
+                    set_bit(&mut bits, k);
+                }
+                return Set(Ids::Bits(bits.into()));
+            }
+            sorted.extend(iter_bits(&bits));
+            sorted.sort_unstable();
+            sorted.dedup();
+            return Set(Ids::Sorted(sorted.into()));
         }
-        sorted.extend(Set(Some(Ids::Bits(bits.into()))).iter());
         sorted.sort_unstable();
         sorted.dedup();
-        Set(Some(Ids::Sorted(sorted.into())))
+        if sorted.len() == 1 {
+            return Set(Ids::One(sorted[0]));
+        }
+        if sorted.len() >= BITS_MIN_LEN && (*sorted.last().unwrap() as usize) < BITS_MAX {
+            let max_word = *sorted.last().unwrap() as usize / BITS_PER_WORD;
+            let mut bits = vec![0u64; max_word + 1];
+            for &k in &sorted {
+                bits[k as usize / BITS_PER_WORD] |= 1u64 << (k % u64::BITS);
+            }
+            return Set(Ids::Bits(bits.into()));
+        }
+        Set(Ids::Sorted(sorted.into()))
     }
     fn bottom() -> Set {
-        Set(None)
+        Set(Ids::Empty)
     }
     fn is_bottom(&self) -> bool {
-        self.0.is_none()
+        matches!(self.0, Ids::Empty)
     }
     fn join(&mut self, other: &Set) {
         if other.is_bottom() {
@@ -284,6 +322,30 @@ impl<K: Field> Graph<K> {
         Cone { nodes, at }
     }
 
+    pub(crate) fn has_call_in(&self, roots: &[ExprId]) -> bool {
+        let mut seen = NodeTable::<u32>::new(self.len());
+        let mut stack: Pooled<Vec<ExprId>> = Pooled::take_uncleared();
+        stack.clear();
+        stack.extend_from_slice(roots);
+        while let Some(e) = stack.pop() {
+            if seen.contains(e) {
+                continue;
+            }
+            seen.set(e, 1);
+            match *self.node(e) {
+                Node::Call(..) | Node::Scatter(..) => return true,
+                ref node => {
+                    for &a in node.operands(&self.arg_pool).iter() {
+                        if !seen.contains(a) {
+                            stack.push(a);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The symbol nodes `f`'s body reads that are not its parameters, its
     /// calls' included, ascending: the globals every call of `f` reads
     /// besides its arguments. A call's operand `p` is its argument `p`, and
@@ -333,27 +395,19 @@ impl<K: Field> Graph<K> {
         let mut vals: Vec<V> = Vec::with_capacity(cone.nodes.len());
         let mut reads_per_instance: HashMap<(FuncId, u32, ArgList), Arc<[Arc<[u32]>]>> =
             HashMap::default();
+        let mut moving: Vec<u32> = Vec::new();
         for &e in cone.nodes.iter() {
-            let val = |c: &ExprId| &vals[cone.pos(*c)];
+            let val = |c: ExprId| &vals[cone.pos(c)];
             let node = *self.node(e);
             let mut output_of_site = |f: FuncId, ctx: u32, l: ArgList, k: u32| -> V {
-                let (args, globals) = (self.site_args(ctx, l), self.globals(f));
-                let operand = |p: u32| match args.get(p as usize) {
-                    Some(a) => a,
-                    None => &globals[p as usize - args.len()],
-                };
+                let operand = |p: u32| self.site_operand(f, ctx, l, p);
                 let site = (f, ctx, l);
-                let reads = match reads_per_instance.get(&site) {
-                    Some(r) => r.clone(),
-                    None => {
-                        let moving: Vec<u32> = (0..(args.len() + globals.len()) as u32)
-                            .filter(|&p| !val(operand(p)).is_bottom())
-                            .collect();
-                        let r = self.reads(f, through, &moving);
-                        reads_per_instance.insert(site, r.clone());
-                        r
-                    }
-                };
+                let reads = reads_per_instance.entry(site).or_insert_with(|| {
+                    moving.clear();
+                    let n_ops = self.funcs[f.0 as usize].params().len() + self.globals_of(f).len();
+                    moving.extend((0..n_ops as u32).filter(|&p| !val(operand(p)).is_bottom()));
+                    self.reads(f, through, &moving)
+                });
                 let read = reads.get(k as usize).map_or(&[][..], |r| &r[..]);
                 V::join_all(read.iter().map(|&p| val(operand(p))))
             };
@@ -376,7 +430,7 @@ impl<K: Field> Graph<K> {
                     } else {
                         0
                     };
-                    V::join_all(ops[skip..].iter().map(val))
+                    V::join_all(ops[skip..].iter().map(|&c| val(c)))
                 }
             };
             vals.push(v);
@@ -388,8 +442,7 @@ impl<K: Field> Graph<K> {
     pub fn reads(&self, f: FuncId, through: Through, moving: &[u32]) -> Arc<[Arc<[u32]>]> {
         let func = &self.funcs[f.0 as usize];
         let outputs = func.outputs();
-        let key = (through, Box::<[u32]>::from(moving));
-        let known = func.cached_reads(&key);
+        let known = func.cached_reads(through, moving);
         let done = known.as_ref().map_or(0, |r| r.len());
         debug_assert!(
             done <= outputs.len(),
@@ -402,7 +455,6 @@ impl<K: Field> Graph<K> {
             .iter()
             .map(|&p| (self.operand_symbol(f, p), p))
             .collect();
-        let universe = moving.iter().max().map_or(0, |&p| p as usize + 1);
         let exprs: Vec<ExprId> = outputs[done..]
             .iter()
             .filter_map(|o| match *o {
@@ -412,9 +464,7 @@ impl<K: Field> Graph<K> {
             .collect();
         let found = (!moving.is_empty() && !exprs.is_empty()).then(|| {
             self.flow(&exprs, through, |n| match *n {
-                Node::Symbol(s) => index
-                    .get(&s)
-                    .map_or(Set::bottom(), |&p| Set::one(p, universe)),
+                Node::Symbol(s) => index.get(&s).map_or(Set::bottom(), |&p| Set::one(p)),
                 _ => Set::bottom(),
             })
         });
@@ -430,7 +480,7 @@ impl<K: Field> Graph<K> {
             .flat_map(|k| k.iter().cloned())
             .chain(fresh)
             .collect();
-        func.cache_reads(key, r.clone());
+        func.cache_reads(through, moving, r.clone());
         r
     }
 }

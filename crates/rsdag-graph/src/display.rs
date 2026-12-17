@@ -14,13 +14,13 @@ pub fn to_string<K: Field>(ctx: &Graph<K>, id: ExprId) -> String {
     let cone = ctx.cone(&[id], false);
     let mut len: Vec<usize> = Vec::with_capacity(cone.nodes.len());
     for &e in cone.nodes.iter() {
-        let ops = ctx.operands(e);
-        let own = if ops.is_empty() {
+        let total = if is_leaf(ctx, e) {
             leaf(ctx, e).len()
         } else {
-            INFIX_OP_BYTES
+            (ctx.operands(e).iter()).fold(INFIX_OP_BYTES, |acc, &c| {
+                acc.saturating_add(len[cone.pos(c)])
+            })
         };
-        let total = (ops.iter()).fold(own, |acc, &c| acc.saturating_add(len[cone.pos(c)]));
         len.push(total.min(INFIX_MAX + 1));
     }
     let mut out = String::new();
@@ -29,7 +29,7 @@ pub fn to_string<K: Field>(ctx: &Graph<K>, id: ExprId) -> String {
         return out;
     }
     let mut operand = |c: ExprId, _: bool, out: &mut String| {
-        if ctx.operands(c).is_empty() {
+        if is_leaf(ctx, c) {
             out.push_str(&leaf(ctx, c));
         } else {
             out.push_str(&format!("%{}", c.0));
@@ -37,13 +37,17 @@ pub fn to_string<K: Field>(ctx: &Graph<K>, id: ExprId) -> String {
     };
     let mut in_id_order = cone.nodes;
     in_id_order.sort_unstable();
-    for &e in in_id_order.iter().filter(|&&e| !ctx.operands(e).is_empty()) {
+    for &e in in_id_order.iter().filter(|&&e| !is_leaf(ctx, e)) {
         out.push_str(&format!("%{} = ", e.0));
         write_node(ctx, e, &mut out, &mut operand);
         out.push('\n');
     }
     operand(id, false, &mut out);
     out
+}
+
+fn is_leaf<K: Field>(ctx: &Graph<K>, e: ExprId) -> bool {
+    matches!(ctx.node(e), Node::Const(_) | Node::Symbol(_))
 }
 
 fn leaf<K: Field>(ctx: &Graph<K>, e: ExprId) -> String {
@@ -55,7 +59,7 @@ fn leaf<K: Field>(ctx: &Graph<K>, e: ExprId) -> String {
 }
 
 fn infix<K: Field>(ctx: &Graph<K>, id: ExprId, out: &mut String) {
-    if ctx.operands(id).is_empty() {
+    if is_leaf(ctx, id) {
         out.push_str(&leaf(ctx, id));
         return;
     }

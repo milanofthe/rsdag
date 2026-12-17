@@ -110,7 +110,7 @@ impl rsdag_tape::Compiler for InterpreterOnACopyOfTheTape {
         ))
     }
     fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(job);
+        rspool::background::submit(job);
     }
 }
 
@@ -162,11 +162,11 @@ fn a_specialization_is_compiled_where_the_interpreted_one_does_not_serve() {
         a.eval(&[x], &mut w, &mut o);
         a.tape().eval(&[x], &mut rw, &mut ro);
         assert!(same(&o, &ro), "call {k}");
-        while k == 3 && a.native().is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        if k % 8 == 3 {
+            rspool::background::drain();
         }
-        std::thread::sleep(std::time::Duration::from_micros(200));
     }
+    rspool::background::drain();
     let st = a.stats();
     let mut trace = Vec::new();
     a.tape().eval_with(&[0.0], &mut rw, &mut ro, &mut trace);

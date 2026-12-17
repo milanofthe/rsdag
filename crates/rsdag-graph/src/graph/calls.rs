@@ -72,7 +72,7 @@ impl<K: Field> Graph<K> {
         self.inline_where(roots, &mut |g, f| {
             *composite
                 .entry(f)
-                .or_insert_with(|| !g.free_calls_in(&g.funcs[f.0 as usize].exprs()).is_empty())
+                .or_insert_with(|| g.has_call_in(&g.funcs[f.0 as usize].exprs()))
         })
     }
 
@@ -195,12 +195,10 @@ impl<K: Field> Graph<K> {
         if let Some(s) = func.cached_support(out) {
             return s;
         }
-        let n = func.params().len() + self.globals(f).len();
+        let n = func.params().len() + self.globals_of(f).len();
         let all: Vec<u32> = (0..n as u32).collect();
         let reads = self.reads(f, Through::Carries, &all);
-        for (k, r) in reads.iter().enumerate() {
-            func.cache_support(k as u32, r.clone());
-        }
+        func.cache_all_support(&reads);
         reads[out as usize].clone()
     }
 
@@ -543,8 +541,8 @@ impl<K: Field> Graph<K> {
 
     // https://github.com/milanofthe/rsdag/issues/242
     pub(crate) fn vjp_function(&mut self, f: FuncId, outs: &[u32], params: &[u32]) -> FuncId {
-        let key = (f, Box::<[u32]>::from(outs), Box::<[u32]>::from(params));
-        if let Some(&g) = self.vjps.get(&key) {
+        let lookup: &(dyn VjpKeyRef + '_) = &(f, outs, params);
+        if let Some(&g) = self.vjps.get(lookup) {
             return g;
         }
         let func = &self.funcs[f.0 as usize];
@@ -576,7 +574,14 @@ impl<K: Field> Graph<K> {
             .into_iter()
             .map(|e| (Output::Expr(e), OutputRole::Plain));
         let g = self.define(&name, formal, &roles, None, outputs);
-        self.vjps.insert(key, g);
+        self.vjps.insert(
+            VjpKey {
+                f,
+                outs: Box::<[u32]>::from(outs),
+                params: Box::<[u32]>::from(params),
+            },
+            g,
+        );
         g
     }
 
@@ -653,7 +658,7 @@ impl<K: Field> Graph<K> {
         let roots: Vec<ExprId> = outs.iter().map(|&(_, e)| e).collect();
         let n = params.len();
         let flow = self.flow(&roots, Through::Carries, |node| match *node {
-            Node::Symbol(s) => col.get(&s).map_or(Set::bottom(), |&c| Set::one(c, n)),
+            Node::Symbol(s) => col.get(&s).map_or(Set::bottom(), |&c| Set::one(c)),
             _ => Set::bottom(),
         });
         let mut by_col = vec![Vec::new(); n];

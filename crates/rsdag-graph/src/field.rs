@@ -199,7 +199,7 @@ impl serde::Serialize for F64 {
 impl<'de> serde::Deserialize<'de> for F64 {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<F64, D::Error> {
         let bits = <u64 as serde::Deserialize>::deserialize(de)?;
-        Ok(F64(f64::from_bits(bits)))
+        Ok(F64::new(f64::from_bits(bits)))
     }
 }
 

@@ -173,19 +173,26 @@ impl<K> Module<K> {
             }
         }
         let mut definable_from_node = Vec::with_capacity(self.funcs.len());
+        let mut output_prefix_req: Vec<Vec<usize>> = Vec::with_capacity(self.funcs.len());
         let mut at = 0;
         for (fi, f) in self.funcs.iter().enumerate() {
             let bad = |what| Err(ModuleError::Function { func: fi, what });
             if f.params.iter().any(|s| s.0 as usize >= self.symbols.len()) {
                 return bad("parameter symbol out of range");
             }
-            let dangling = f.outputs.iter().any(|o| match *o {
-                Output::Expr(e) => e.0 as usize >= n_nodes,
-                _ => false,
-            });
-            if dangling {
-                return bad("output node out of range");
+            let mut prefix_req = Vec::with_capacity(f.outputs.len());
+            let mut max_req = 0usize;
+            for o in &f.outputs {
+                if let Output::Expr(e) = *o {
+                    let idx = e.0 as usize;
+                    if idx >= n_nodes {
+                        return bad("output node out of range");
+                    }
+                    max_req = max_req.max(idx + 1);
+                }
+                prefix_req.push(max_req);
             }
+            output_prefix_req.push(prefix_req);
             if f.param_roles.len() > f.params.len() || f.output_roles.len() > f.outputs.len() {
                 return bad("more roles than slots");
             }
@@ -203,6 +210,11 @@ impl<K> Module<K> {
                 what: "the call contexts do not match the call outputs",
             });
         }
+        let arg_slice = |l: &crate::node::ArgList| {
+            let start = l.start as usize;
+            let end = start.checked_add(l.len as usize)?;
+            self.arg_pool.get(start..end)
+        };
         for (&(f, k), c) in self.call_outputs.iter().zip(&self.call_contexts) {
             match self.funcs.get(f.0 as usize) {
                 Some(data) if (k as usize) < data.outputs.len() => {
@@ -210,7 +222,7 @@ impl<K> Module<K> {
                         at.len() == l.len as usize
                             && at.windows(2).all(|w| w[0] < w[1])
                             && at.iter().all(|&p| (p as usize) < data.params.len())
-                            && (l.start + l.len) as usize <= self.arg_pool.len()
+                            && arg_slice(l).is_some()
                     });
                     if !fits {
                         return Err(ModuleError::Function {
@@ -231,10 +243,7 @@ impl<K> Module<K> {
             let dangling = |what| Err(ModuleError::Dangling { node: i, what });
             let shape = |what| Err(ModuleError::Shape { node: i, what });
             let before = |e: &ExprId| (e.0 as usize) < i;
-            let list = |l: &crate::node::ArgList| {
-                let (a, n) = (l.start as usize, l.len as usize);
-                self.arg_pool.get(a..a + n)
-            };
+            let list = arg_slice;
             match *node {
                 Node::Const(c) if c.0 as usize >= self.consts.len() => return dangling("constant"),
                 Node::Symbol(s) if s.0 as usize >= self.symbols.len() => return dangling("symbol"),
@@ -337,11 +346,7 @@ impl<K> Module<K> {
                             if definable_from_node[f.0 as usize] > i {
                                 return dangling("callee parameter after its call");
                             }
-                            let late = data.outputs[..=k as usize].iter().any(|o| match o {
-                                Output::Expr(e) => !before(e),
-                                _ => false,
-                            });
-                            if late {
+                            if output_prefix_req[f.0 as usize][k as usize] > i {
                                 return dangling("callee output after its call");
                             }
                         }
@@ -490,11 +495,13 @@ impl<K: Field> Graph<K> {
                 None => None,
             });
         }
-        let mut map = LoadMap {
+        let mut map = IdMap {
             exprs: Vec::with_capacity(module.nodes.len()),
             symbols: vec![SymbolId(u32::MAX); module.symbols.len()],
             funcs: Vec::with_capacity(module.funcs.len()),
         };
+        let mut bound_by_output: Vec<Option<crate::graph::Bound>> =
+            vec![None; module.call_outputs.len()];
         let mut ops: Vec<ExprId> = Vec::new();
         let mut entries: Vec<ExprId> = Vec::new();
         for node in &module.nodes {
@@ -522,15 +529,24 @@ impl<K: Field> Graph<K> {
                     match &module.call_contexts[o.0 as usize] {
                         None => self.call(id, k, &ops),
                         Some((at, l)) => {
-                            let exprs =
-                                &module.arg_pool[l.start as usize..(l.start + l.len) as usize];
-                            let pairs: Vec<(u32, ExprId)> = at
-                                .iter()
-                                .zip(exprs)
-                                .map(|(&p, x)| (p, map.exprs[x.0 as usize]))
-                                .collect();
-                            let b = self.bind(id, &pairs);
-                            self.calls_bound(b, &[k], &ops)[0]
+                            let b = match bound_by_output[o.0 as usize] {
+                                Some(b) => b,
+                                None => {
+                                    let start = l.start as usize;
+                                    let exprs = &module.arg_pool[start..start + l.len as usize];
+                                    let pairs: Vec<(u32, ExprId)> = at
+                                        .iter()
+                                        .zip(exprs)
+                                        .map(|(&p, x)| (p, map.exprs[x.0 as usize]))
+                                        .collect();
+                                    let b = self.bind(id, &pairs);
+                                    bound_by_output[o.0 as usize] = Some(b);
+                                    b
+                                }
+                            };
+                            debug_assert_eq!(ops.len(), self.bound_arity(b), "call arity");
+                            let l = self.intern_args(&ops);
+                            self.call_list_in(b.func, k, b.ctx, l)
                         }
                     }
                 }
@@ -548,25 +564,22 @@ impl<K: Field> Graph<K> {
             };
             map.exprs.push(e);
         }
-        if let Some(last) = module.funcs.len().checked_sub(1) {
-            self.sync_loaded(module, FuncId(last as u32), &mut map, &bodies);
+        for g in 0..module.funcs.len() {
+            self.sync_one(module, g, &mut map, &bodies);
         }
-        Ok(IdMap {
-            exprs: map.exprs,
-            symbols: map.symbols,
-            funcs: map.funcs,
-        })
+        Ok(map)
     }
 
     fn load_scatter(
         &mut self,
         module: &Module<K>,
         data: &ScatterData,
-        map: &mut LoadMap,
+        map: &mut IdMap,
         bodies: &[Option<Arc<dyn ExternBundle>>],
     ) -> Vec<ExprId> {
-        let list = |l: &ArgList, map: &LoadMap| -> Vec<ExprId> {
-            module.arg_pool[l.start as usize..(l.start + l.len) as usize]
+        let list = |l: &ArgList, map: &IdMap| -> Vec<ExprId> {
+            let start = l.start as usize;
+            module.arg_pool[start..start + l.len as usize]
                 .iter()
                 .map(|x| map.exprs[x.0 as usize])
                 .collect()
@@ -612,10 +625,10 @@ impl<K: Field> Graph<K> {
         &mut self,
         module: &Module<K>,
         f: FuncId,
-        map: &mut LoadMap,
+        map: &mut IdMap,
         bodies: &[Option<Arc<dyn ExternBundle>>],
     ) -> FuncId {
-        for g in 0..f.0 as usize {
+        for g in map.funcs.len()..f.0 as usize {
             self.sync_one(module, g, map, bodies);
         }
         self.sync_one(module, f.0 as usize, map, bodies)
@@ -625,7 +638,7 @@ impl<K: Field> Graph<K> {
         &mut self,
         module: &Module<K>,
         g: usize,
-        map: &mut LoadMap,
+        map: &mut IdMap,
         bodies: &[Option<Arc<dyn ExternBundle>>],
     ) -> FuncId {
         let data = &module.funcs[g];
@@ -662,10 +675,4 @@ impl<K: Field> Graph<K> {
         }
         id
     }
-}
-
-struct LoadMap {
-    exprs: Vec<ExprId>,
-    symbols: Vec<SymbolId>,
-    funcs: Vec<FuncId>,
 }

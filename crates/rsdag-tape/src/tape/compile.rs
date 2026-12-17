@@ -425,6 +425,7 @@ pub(crate) struct Program {
     pub(super) state: Option<(Vec<u32>, u32)>,
 }
 
+#[derive(Clone)]
 struct Table<T> {
     n_groups: u32,
     own: Vec<u32>,
@@ -756,6 +757,27 @@ impl Program {
         order
     }
 
+    fn call_depths(&self, is_barrier: impl Fn(usize) -> bool) -> Vec<u32> {
+        let m = self.insts.len();
+        let mut depth = vec![0u32; m];
+        for i in 0..m {
+            let below = self
+                .ins(i)
+                .iter()
+                .filter_map(|r| match *r {
+                    Ref::Value(j, _) => {
+                        debug_assert!((j as usize) < i, "operands come before their reader");
+                        Some(depth[j as usize])
+                    }
+                    Ref::Input(_) => None,
+                })
+                .max()
+                .unwrap_or(0);
+            depth[i] = below + u32::from(is_barrier(i));
+        }
+        depth
+    }
+
     // https://github.com/milanofthe/rsdag/issues/241
     pub(super) fn merge_calls(&mut self) {
         #[derive(PartialEq, Eq, Hash)]
@@ -768,22 +790,7 @@ impl Program {
             depth: u32,
         }
         let m = self.insts.len();
-        let mut depth = vec![0u32; m];
-        for i in 0..m {
-            let d = self
-                .ins(i)
-                .iter()
-                .filter_map(|r| match *r {
-                    Ref::Value(j, _) => {
-                        debug_assert!((j as usize) < i, "operands come before their reader");
-                        Some(depth[j as usize])
-                    }
-                    Ref::Input(_) => None,
-                })
-                .max()
-                .unwrap_or(0);
-            depth[i] = d + u32::from(matches!(self.insts[i].kind, Kind::Call { .. }));
-        }
+        let depth = self.call_depths(|i| matches!(self.insts[i].kind, Kind::Call { .. }));
         let mut index: HashMap<Key, usize> = HashMap::default();
         let mut groups: Vec<Vec<u32>> = Vec::new();
         for i in 0..m {
@@ -927,6 +934,9 @@ impl Program {
             for (c, map) in maps {
                 moved.insert(c, (at, map, out_g));
             }
+        }
+        if moved.is_empty() {
+            return;
         }
         dead.resize(self.insts.len(), false);
         let resolve = |r: Ref| match r {
@@ -1277,7 +1287,7 @@ impl Program {
             .filter(|r| r.len() < n_args as usize)
             .map(Into::into);
         let main = match &reads {
-            None => args.select(&(0..n_args).collect::<Vec<u32>>()),
+            None => args.clone(),
             Some(r) => args.select(r),
         };
         let mut ins = main.operands;
@@ -2615,11 +2625,11 @@ struct Lowering {
     template_consts_by_bits: HashMap<u64, Ref>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PlanRef {
     Input(u32),
-    Const(u32),
     Out(u32, u32),
+    Const(u32),
 }
 
 enum StageKind {
@@ -2631,6 +2641,9 @@ enum StageKind {
     },
     Sums {
         starts: Arc<[u32]>,
+    },
+    Inline {
+        body: Program,
     },
 }
 
@@ -2677,20 +2690,7 @@ impl Plan {
                 _ => Role::Between,
             })
             .collect();
-        let mut depth = vec![0u32; m];
-        for i in 0..m {
-            let below = (t.ins(i).iter())
-                .filter_map(|r| match *r {
-                    Ref::Value(j, _) => {
-                        debug_assert!((j as usize) < i, "operands come before their reader");
-                        Some(depth[j as usize])
-                    }
-                    Ref::Input(_) => None,
-                })
-                .max()
-                .unwrap_or(0);
-            depth[i] = below + u32::from(role[i] == Role::Stage);
-        }
+        let depth = t.call_depths(|i| role[i] == Role::Stage);
         let body_of = |i: usize| (depth[i], !t.insts[i].pure);
         let mut read_from_outside: HashSet<(u32, u32)> = HashSet::default();
         for i in 0..m {
@@ -2722,13 +2722,32 @@ impl Plan {
                 Role::Prolog => unreachable!("only its call reads a prolog"),
             },
         };
+        let deepest = depth.iter().copied().max().unwrap_or(0) as usize;
+        let mut between_buckets: Vec<[Vec<usize>; 2]> = vec![[Vec::new(), Vec::new()]; deepest + 1];
+        let mut stage_buckets: Vec<Vec<usize>> = vec![Vec::new(); deepest + 1];
+        let mut has_stages = false;
+        let mut total_between_ops = 0usize;
+        for i in 0..m {
+            match role[i] {
+                Role::Between => {
+                    between_buckets[depth[i] as usize][usize::from(!t.insts[i].pure)].push(i);
+                    total_between_ops += 1;
+                }
+                Role::Stage => {
+                    has_stages = true;
+                    stage_buckets[depth[i] as usize - 1].push(i);
+                }
+                Role::Const(_) | Role::Prolog => {}
+            }
+        }
+        let inline_between = !has_stages && total_between_ops <= INLINE_MAX_OPS;
         let mut stages: Vec<Stage> = Vec::new();
-        let deepest = depth.iter().copied().max().unwrap_or(0);
         for d in 0..=deepest {
             for impure in [false, true] {
-                let members: Vec<usize> = (0..m)
-                    .filter(|&i| role[i] == Role::Between && body_of(i) == (d, impure))
-                    .collect();
+                let members = &between_buckets[d][usize::from(impure)];
+                if members.is_empty() {
+                    continue;
+                }
                 let mut body = Program {
                     insts: Vec::new(),
                     pool: Vec::new(),
@@ -2740,7 +2759,7 @@ impl Plan {
                 let mut local: HashMap<u32, u32> = HashMap::default();
                 let mut input_of: HashMap<Ref, u32> = HashMap::default();
                 let (mut inputs, mut pure_in): (Vec<PlanRef>, Vec<bool>) = (Vec::new(), Vec::new());
-                for &i in &members {
+                for &i in members {
                     let mut ins = Vec::with_capacity(t.ins(i).len());
                     for &r in t.ins(i) {
                         ins.push(match r {
@@ -2770,7 +2789,7 @@ impl Plan {
                     local.insert(i as u32, at);
                 }
                 let stage = stages.len() as u32;
-                for &i in &members {
+                for &i in members {
                     for o in 0..t.insts[i].n_out {
                         if read_from_outside.contains(&(i as u32, o)) {
                             slot_of.insert((i as u32, o), body.roots.len() as u32);
@@ -2781,36 +2800,56 @@ impl Plan {
                 if body.roots.is_empty() {
                     continue;
                 }
-                for &i in &members {
+                if !inputs.is_sorted() {
+                    let mut order: Vec<u32> = (0..inputs.len() as u32).collect();
+                    order.sort_unstable_by_key(|&k| inputs[k as usize]);
+                    let mut remap = vec![0u32; inputs.len()];
+                    for (new_k, &old_k) in order.iter().enumerate() {
+                        remap[old_k as usize] = new_k as u32;
+                    }
+                    inputs = order.iter().map(|&k| inputs[k as usize]).collect();
+                    pure_in = order.iter().map(|&k| pure_in[k as usize]).collect();
+                    for r in body.pool.iter_mut().chain(body.roots.iter_mut()) {
+                        if let Ref::Input(k) = r {
+                            *k = remap[*k as usize];
+                        }
+                    }
+                }
+                for &i in members {
                     stage_of[i] = stage;
                 }
                 let width = body.roots.len();
-                let split = pure_inputs.is_some();
-                let bundle = Between::bundle(body.clone(), &pure_in, split);
-                let whole = Arc::new(Between {
-                    body,
-                    pure_in,
-                    split,
-                    narrowed: Default::default(),
-                    bundle: bundle.clone(),
-                });
-                between
-                    .lock()
-                    .unwrap()
-                    .insert(Bundle::address(&bundle), whole);
-                stages.push(Stage {
-                    kind: StageKind::Call {
+                let kind = if inline_between {
+                    StageKind::Inline { body }
+                } else {
+                    let split = pure_inputs.is_some();
+                    let bundle = Between::bundle(body.clone(), &pure_in, split);
+                    let whole = Arc::new(Between {
+                        body,
+                        pure_in,
+                        split,
+                        narrowed: Default::default(),
+                        bundle: bundle.clone(),
+                    });
+                    between
+                        .lock()
+                        .unwrap()
+                        .insert(Bundle::address(&bundle), whole);
+                    StageKind::Call {
                         bundle,
                         func: NO_FUNC,
                         groups: 1,
                         n_args: inputs.len() as u32,
-                    },
+                    }
+                };
+                stages.push(Stage {
+                    kind,
                     ins: inputs,
                     width: width as u32,
                     pure: !impure,
                 });
             }
-            for i in (0..m).filter(|&i| role[i] == Role::Stage && depth[i] == d + 1) {
+            for &i in &stage_buckets[d] {
                 let inst = &t.insts[i];
                 let (kind, ins) = match inst.kind {
                     Kind::Call {
@@ -2943,9 +2982,14 @@ impl Between {
     }
 }
 
+enum StageOut {
+    Inst(u32),
+    Refs(Vec<Ref>),
+}
+
 struct Batch {
     plan: Arc<Plan>,
-    insts: Vec<u32>,
+    stages: Vec<StageOut>,
     consts: Vec<Ref>,
     args: Vec<Ref>,
 }
@@ -2996,7 +3040,11 @@ impl Lowering {
             PlanRef::Const(c) => b.consts[c as usize],
             PlanRef::Out(s, o) => {
                 let width = b.plan.stages[s as usize].width;
-                Ref::Value(b.insts[s as usize], site * width + o)
+                let idx = site * width + o;
+                match &b.stages[s as usize] {
+                    StageOut::Inst(inst) => Ref::Value(*inst, idx),
+                    StageOut::Refs(refs) => refs[idx as usize],
+                }
             }
         }
     }
@@ -3017,12 +3065,12 @@ impl Lowering {
         let batch = self.batches.len() as u32;
         self.batches.push(Batch {
             plan: plan.clone(),
-            insts: Vec::with_capacity(plan.stages.len()),
+            stages: Vec::with_capacity(plan.stages.len()),
             consts,
             args,
         });
         for stage in &plan.stages {
-            let inst = match &stage.kind {
+            let out = match &stage.kind {
                 StageKind::Sums { starts } => {
                     let terms_of_a_site = starts[starts.len() - 1];
                     let of_every_site: Vec<u32> = std::iter::once(0)
@@ -3039,7 +3087,7 @@ impl Lowering {
                         .flat_map(|site| stage.ins.iter().map(move |&r| (site, r)))
                         .map(|(site, r)| self.planned(batch, site, r))
                         .collect();
-                    self.push(kind, terms, n_sites * stage.width, stage.pure)
+                    StageOut::Inst(self.push(kind, terms, n_sites * stage.width, stage.pure))
                 }
                 StageKind::Call {
                     bundle,
@@ -3053,10 +3101,20 @@ impl Lowering {
                         let r = stage.ins[(g % groups) * n + j];
                         self.planned(batch, (g / groups) as u32, r)
                     });
-                    (self.p).call((b, *func), &args, stage.pure, pure_inputs)
+                    StageOut::Inst((self.p).call((b, *func), &args, stage.pure, pure_inputs))
+                }
+                StageKind::Inline { body } => {
+                    let mut refs = Vec::with_capacity(n_sites as usize * stage.width as usize);
+                    let mut site_args = Vec::with_capacity(stage.ins.len());
+                    for site in 0..n_sites {
+                        site_args.clear();
+                        site_args.extend(stage.ins.iter().map(|&r| self.planned(batch, site, r)));
+                        refs.extend(self.expand(bodies, body, &site_args));
+                    }
+                    StageOut::Refs(refs)
                 }
             };
-            self.batches[batch as usize].insts.push(inst);
+            self.batches[batch as usize].stages.push(out);
         }
         batch
     }
@@ -3251,29 +3309,20 @@ impl Program {
             dep_start.push(dep_list.len() as u32);
         }
         let deps = |i: usize| &dep_list[dep_start[i] as usize..dep_start[i + 1] as usize];
-        let mut user_count = vec![0u32; m];
+        let (users, user_start) = super::csr(m, |f| {
+            for i in 0..m {
+                for &x in deps(i) {
+                    f(x, i as u32);
+                }
+            }
+        });
         let mut pending = vec![0u32; m];
         for i in 0..m {
             pending[i] = (deps(i).iter())
                 .filter(|&&x| !placed_before_first_consumer(x as usize))
                 .count() as u32;
-            for &x in deps(i) {
-                user_count[x as usize] += 1;
-            }
         }
-        let mut user_start = vec![0u32; m + 1];
-        for i in 0..m {
-            user_start[i + 1] = user_start[i] + user_count[i];
-        }
-        let mut users = vec![0u32; user_start[m] as usize];
-        let mut fill = user_start.clone();
-        for i in 0..m {
-            for &x in deps(i) {
-                users[fill[x as usize] as usize] = i as u32;
-                fill[x as usize] += 1;
-            }
-        }
-        let mut remaining = user_count.clone();
+        let mut remaining: Vec<u32> = (0..m).map(|i| user_start[i + 1] - user_start[i]).collect();
         let kills_of = |i: usize, remaining: &[u32]| -> u32 {
             deps(i)
                 .iter()
@@ -3706,6 +3755,28 @@ impl Program {
                     _ => Src::Pool(gather(arg_pool, max_args, ops)),
                 }
             };
+            let emit_product = |arg_pool: &mut Vec<u32>,
+                                max_args: &mut usize,
+                                o: &[u32],
+                                a_len: usize,
+                                b_len: usize,
+                                out_len: usize,
+                                acc: Option<&[u32]>| {
+                let (a, rest) = o.split_at(a_len);
+                let (b, c) = rest.split_at(b_len);
+                let a = dense(arg_pool, max_args, a);
+                let b = dense(arg_pool, max_args, b);
+                let acc = acc.map(|codes| {
+                    let reads = codes.iter().any(|&code| Fold(code).reads_operand());
+                    let c = reads.then(|| dense(arg_pool, max_args, c));
+                    let start = arg_pool.len() as u32;
+                    arg_pool.extend_from_slice(codes);
+                    super::Accum { c, codes: start }
+                });
+                // https://github.com/milanofthe/rsdag/issues/241
+                *max_args = (*max_args).max(a_len + b_len + out_len);
+                (a, b, acc)
+            };
             let o = &operand_slots_before_freeing;
             let op = match inst.kind {
                 Kind::Const(v) => Op::Const(v),
@@ -3780,20 +3851,15 @@ impl Program {
                     n,
                     ref acc,
                 } => {
-                    let (a, rest) = o.split_at((rows * n) as usize);
-                    let (x, c) = rest.split_at(n as usize);
-                    let a = dense(&mut arg_pool, &mut max_args, a);
-                    let x = dense(&mut arg_pool, &mut max_args, x);
-                    let acc = acc.as_ref().map(|codes| {
-                        let reads = codes.iter().any(|&code| Fold(code).reads_operand());
-                        let c = reads.then(|| dense(&mut arg_pool, &mut max_args, c));
-                        let start = arg_pool.len() as u32;
-                        arg_pool.extend_from_slice(codes);
-                        super::Accum { c, codes: start }
-                    });
-                    // https://github.com/milanofthe/rsdag/issues/241
-                    let scratch_holds_every_operand = (rows * n + n + rows) as usize;
-                    max_args = max_args.max(scratch_holds_every_operand);
+                    let (a, x, acc) = emit_product(
+                        &mut arg_pool,
+                        &mut max_args,
+                        o,
+                        (rows * n) as usize,
+                        n as usize,
+                        rows as usize,
+                        acc.as_deref(),
+                    );
                     Op::Gemv {
                         a,
                         x,
@@ -3808,18 +3874,15 @@ impl Program {
                     n,
                     ref acc,
                 } => {
-                    let (a, rest) = o.split_at((rows * k) as usize);
-                    let (b, c) = rest.split_at((n * k) as usize);
-                    let a = dense(&mut arg_pool, &mut max_args, a);
-                    let b = dense(&mut arg_pool, &mut max_args, b);
-                    let acc = acc.as_ref().map(|codes| {
-                        let reads = codes.iter().any(|&code| Fold(code).reads_operand());
-                        let c = reads.then(|| dense(&mut arg_pool, &mut max_args, c));
-                        let start = arg_pool.len() as u32;
-                        arg_pool.extend_from_slice(codes);
-                        super::Accum { c, codes: start }
-                    });
-                    max_args = max_args.max((rows * k + n * k + rows * n) as usize);
+                    let (a, b, acc) = emit_product(
+                        &mut arg_pool,
+                        &mut max_args,
+                        o,
+                        (rows * k) as usize,
+                        (n * k) as usize,
+                        (rows * n) as usize,
+                        acc.as_deref(),
+                    );
                     Op::Gemm {
                         a,
                         b,
@@ -3848,10 +3911,12 @@ impl Program {
         let lent_to_one_borrower_at_a_time =
             self.bundles.iter().map(|b| b.work_len()).max().unwrap_or(0);
         let stages = super::plan_stages(&ops, &dst, &arg_pool, &self.bundles, prolog_ops);
+        let call_contiguous = super::compute_call_contiguous(&ops, &arg_pool);
         Tape {
             interp: super::Interp::new(&ops, &dst, &arg_pool, &outputs, next as usize, prolog_ops),
             stages,
             regions,
+            call_contiguous,
             lent: lent_to_one_borrower_at_a_time,
             ops,
             dst,

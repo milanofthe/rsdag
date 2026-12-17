@@ -172,13 +172,8 @@ fn carded(g: &mut Graph<F64>) -> FuncId {
     let (v, vs) = sym(g, "dev.v");
     let (c, cs) = sym(g, "dev.c");
     let (q, qs) = sym(g, "dev.q");
-    let mut k = g.mul(c, q);
-    for i in 0..10 {
-        let a = g.konst_f64(1.0 + 0.01 * i as f64);
-        let e = g.exp(k);
-        let t = g.mul(a, e);
-        k = g.ln(t);
-    }
+    let pq = g.mul(c, q);
+    let k = common::exp_ln_chain(g, pq, 10);
     let tv = g.tanh(v);
     let o = g.mul(tv, k);
     let mut s = Scope::new(g, "dev");

@@ -70,11 +70,10 @@ fn ring_over_two_alternating_cards(n: usize, card_through_a_binding: bool) -> Bu
             g.bind(d, &pairs)
         })
         .collect();
-    let mut terms: Vec<Vec<ExprId>> = vec![Vec::new(); n];
-    for k in 0..n {
+    let (roots, _) = common::ring_kcl(&mut g, n, true, |g, k| {
         let b = if k == 3 { zero } else { v[(k + 1) % n].0 };
         let card = k % 2;
-        let outs = if card_through_a_binding {
+        if card_through_a_binding {
             g.calls_bound(binds[card], &[0, 1], &[v[k].0, b, w[k].0])
         } else {
             let args: Vec<ExprId> = [v[k].0, b]
@@ -83,16 +82,8 @@ fn ring_over_two_alternating_cards(n: usize, card_through_a_binding: bool) -> Bu
                 .chain([w[k].0])
                 .collect();
             g.calls(d, &[0, 1], &args)
-        };
-        terms[k].push(outs[0]);
-        terms[k].push(outs[1]);
-        let n1 = g.neg(outs[0]);
-        terms[(k + 1) % n].push(n1);
-    }
-    let roots = terms
-        .into_iter()
-        .map(|t| g.reduce(ReduceOp::Sum, t))
-        .collect();
+        }
+    });
     Built {
         g,
         roots,

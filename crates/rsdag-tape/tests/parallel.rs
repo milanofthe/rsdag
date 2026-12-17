@@ -3,22 +3,18 @@
 //! the instances' states, and calls without state.
 
 mod common;
-use common::{bits, outputs as eval, pool, sym};
+use common::{bits, outputs as eval, pool, ring_network, two_port_scope};
 
 use rsdag_tape::Program;
 
-use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, Scope, SymbolId, F64};
+use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, SymbolId, F64};
 
 use rsdag_tape::Tape;
 
 const N: usize = 64;
 
 fn device(g: &mut Graph<F64>, name: &str, k: f64) -> FuncId {
-    let mut s = Scope::new(g, name);
-    let a = s.param("a", ParamRole::State { id: 0 });
-    let b = s.param("b", ParamRole::State { id: 1 });
-    let p0 = s.param("p0", ParamRole::Param);
-    let p1 = s.param("p1", ParamRole::Param);
+    let (mut s, a, b, p0, p1) = two_port_scope(g, name);
     let kk = s.konst_f64(k);
     let p1k = s.mul(p1, kk);
     let e = s.exp(p1k);
@@ -35,28 +31,7 @@ fn device(g: &mut Graph<F64>, name: &str, k: f64) -> FuncId {
 }
 
 fn ring() -> (Graph<F64>, Vec<ExprId>, Vec<SymbolId>, Vec<bool>) {
-    let mut g: Graph<F64> = Graph::new();
-    let (fa, fb) = (device(&mut g, "na", 1.0), device(&mut g, "nb", 0.5));
-    let v: Vec<(ExprId, SymbolId)> = (0..N).map(|k| sym(&mut g, &format!("v{k}"))).collect();
-    let p: Vec<(ExprId, SymbolId)> = (0..2 * N).map(|k| sym(&mut g, &format!("p{k}"))).collect();
-    let mut node: Vec<Vec<ExprId>> = vec![Vec::new(); N];
-    for k in 0..N {
-        let f = if k % 2 == 0 { fa } else { fb };
-        let (a, b) = (v[k].0, v[(k + 1) % N].0);
-        let out = g.calls(f, &[0, 1], &[a, b, p[2 * k].0, p[2 * k + 1].0]);
-        let (i, q) = (out[0], out[1]);
-        node[k].push(i);
-        node[k].push(q);
-        let ni = g.neg(i);
-        node[(k + 1) % N].push(ni);
-    }
-    let roots = node
-        .into_iter()
-        .map(|terms| g.reduce(ReduceOp::Sum, terms))
-        .collect();
-    let syms: Vec<SymbolId> = v.iter().chain(&p).map(|&(_, s)| s).collect();
-    let pure = (0..3 * N).map(|k| k >= N).collect();
-    (g, roots, syms, pure)
+    ring_network(N, |g| vec![device(g, "na", 1.0), device(g, "nb", 0.5)])
 }
 
 fn inputs() -> Vec<f64> {

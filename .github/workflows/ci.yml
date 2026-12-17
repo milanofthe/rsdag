@@ -2,6 +2,9 @@ name: ci
 on:
   pull_request:
   workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   rust:
     name: Lint and test
@@ -14,11 +17,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude rsdag-py --all-targets --features 'rsdag-graph/serde' -- -D warnings
+      - name: Check default features (rsprobe off) and rsdag-graph feature matrix
+        run: |
+          cargo check --workspace --exclude rsdag-py --all-targets
+          cargo check -p rsdag-graph --no-default-features
+          cargo check -p rsdag-graph --no-default-features --features exact
+          cargo check -p rsdag-graph --no-default-features --features serde
       - name: Test with rsprobe recording
         run: cargo test --workspace --exclude rsdag-py --features 'rsdag-graph/serde rsprobe/on'
+      - name: Test SSE2 baseline
+        env:
+          RSDAG_SSE2: "1"
+        run: cargo test -p rsdag-tape -p rsdag-jit --test parity --test lanes
+      - name: Check wasm32-unknown-unknown build and zero host imports
+        run: |
+          cargo build --release -p rsdag-tape --example wasm_probe --target wasm32-unknown-unknown --features rsdag-graph/exact,rsdag-graph/serde,rsprobe/on
+          python3 scripts/wasm_imports.py target/wasm32-unknown-unknown/release/examples/wasm_probe.wasm
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --exclude rsdag-py
   aarch64:
     runs-on: [self-hosted, falllow, cpu-16, mem-16]
     timeout-minutes: 30

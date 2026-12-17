@@ -28,7 +28,7 @@ macro_rules! unary_trampolines {
     };
 }
 unary_trampolines! {
-    h_sqrt = Sqrt, h_sin = Sin, h_cos = Cos,
+    h_sin = Sin, h_cos = Cos,
     h_sinh = Sinh, h_cosh = Cosh, h_tanh = Tanh, h_atan = Atan, h_floor = Floor,
 }
 
@@ -41,8 +41,7 @@ pub(crate) fn paired_addr(op: UnaryOp) -> *const () {
 }
 
 unsafe extern "C" fn h_sincos<const SIN_FIRST: bool>(x: f64, saved: *mut f64) -> f64 {
-    let sin = unary_f64(UnaryOp::Sin, x);
-    let cos = unary_f64(UnaryOp::Cos, x);
+    let (sin, cos) = libm::sincos(x);
     let (first, second) = if SIN_FIRST { (sin, cos) } else { (cos, sin) };
     // SAFETY: Each pair has its own slot after the scratch area in the checked work buffer.
     unsafe { saved.write(second) }

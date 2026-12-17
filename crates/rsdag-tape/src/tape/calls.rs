@@ -128,6 +128,55 @@ impl<'a, T: Copy + PartialEq> Operands<'a, T> {
     }
 }
 
+/// Where a call's arguments already lie contiguously, requiring no gather.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contiguous {
+    /// `inputs[base .. base + n_groups * n_args]`.
+    Inputs(usize),
+    /// `slots[base .. base + n_groups * n_args]`.
+    Slots(usize),
+    /// `gather[base .. base + n_groups * n_args]` (pre-gathered by native code).
+    Gather(usize),
+}
+
+impl<'a> Operands<'a, u32> {
+    /// If every instance's operands map 1-to-1 to arguments `0..n_args` and
+    /// form one contiguous run of inputs or slots, return that run.
+    pub fn contiguous(
+        &self,
+        n_groups: usize,
+        n_args: usize,
+        places: Option<&[u32]>,
+    ) -> Option<Contiguous> {
+        if places.is_some() {
+            return None;
+        }
+        if n_groups == 0 || n_args == 0 {
+            return Some(Contiguous::Inputs(0));
+        }
+        let flat = if n_groups == 1 && self.own.is_empty() && self.shared.len() == n_args {
+            self.shared
+        } else if self.shared.is_empty() && self.own.len() == n_args {
+            self.rows
+        } else {
+            return None;
+        };
+        let first = flat[0];
+        match input_index(first) {
+            Some(base) => flat
+                .iter()
+                .enumerate()
+                .all(|(k, &o)| input_index(o) == Some(base + k as u32))
+                .then_some(Contiguous::Inputs(base as usize)),
+            None => flat
+                .iter()
+                .enumerate()
+                .all(|(k, &o)| input_index(o).is_none() && o == first + k as u32)
+                .then_some(Contiguous::Slots(first as usize)),
+        }
+    }
+}
+
 /// A call over `n_groups` instances of `bundle`.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
@@ -141,9 +190,10 @@ pub struct Call<'a> {
     /// The operands (a slot, or a tagged input). The instances of a
     /// prolog can differ in the arguments at its own columns only.
     pub operands: Operands<'a>,
-    /// Where in the gather area the arguments are, group-major, when they
-    /// were gathered already; `None` for a call that gathers its operands.
-    pub gathered: Option<usize>,
+    /// Where the arguments already lie contiguously (in inputs, slots or the
+    /// gather area), when no gather copy is needed; `None` when the call
+    /// gathers its operands from `operands`.
+    pub contiguous: Option<Contiguous>,
     /// The argument each of an instance's `n_in` operands is, when an
     /// instance gathers only some (see [`Op::Call`](super::Op::Call));
     /// `None` for all, in order.
@@ -180,15 +230,23 @@ impl Shared {
         self.0
     }
 
-    // SAFETY: the caller ensures that no piece of work writes slot `k` while this runs.
+    pub(super) fn len(self) -> usize {
+        self.1
+    }
+
+    #[inline(always)]
+    // SAFETY: the caller ensures that `k < self.len()` and no piece of work
+    // writes slot `k` while this runs.
     pub(super) unsafe fn get(self, k: usize) -> f64 {
-        assert!(k < self.1);
+        debug_assert!(k < self.1);
         unsafe { *self.0.add(k) }
     }
 
-    // SAFETY: the caller ensures that no piece of work writes `k` while another reads it.
+    #[inline(always)]
+    // SAFETY: the caller ensures that `k < self.len()` and no piece of work
+    // writes `k` while another reads it.
     pub(super) unsafe fn set(self, k: usize, v: f64) {
-        assert!(k < self.1);
+        debug_assert!(k < self.1);
         unsafe { *self.0.add(k) = v }
     }
 
@@ -243,31 +301,42 @@ pub unsafe fn run_call(
 pub unsafe fn share_rows(c: &Call, slots: Shared, gather: Shared, inputs: &[f64]) {
     let (n, na) = (c.n_groups, c.n_args);
     let at = c.out + n * c.n_out;
+    let rows_out = unsafe { slots.slice_mut(at, n) };
     let own = c.operands.own;
     let n_own = own.len();
+    if own.is_empty() {
+        rows_out.fill(0.0);
+        return;
+    }
+    let gather_slice = match c.contiguous {
+        Some(Contiguous::Gather(base)) => Some(unsafe { gather.slice(base, n * na) }),
+        Some(Contiguous::Slots(base)) => Some(unsafe { slots.slice(base, n * na) }),
+        _ => None,
+    };
     let value = |o: u32| match input_index(o) {
         Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
         None => unsafe { slots.get(o as usize) },
     };
     let bits = |g: usize, k: usize| {
-        let v = match c.gathered {
-            None => value(c.operands.rows[g * n_own + k]),
-            Some(at) => unsafe { gather.get(at + g * na + own[k] as usize) },
+        let v = match (c.contiguous, gather_slice) {
+            (Some(Contiguous::Gather(_) | Contiguous::Slots(_)), Some(s)) => {
+                s[g * na + own[k] as usize]
+            }
+            (Some(Contiguous::Inputs(base)), _) => inputs
+                .get(base + g * na + own[k] as usize)
+                .copied()
+                .unwrap_or(f64::NAN),
+            _ => value(c.operands.rows[g * n_own + k]),
         };
         v.to_bits()
     };
-    let set = |g: usize, row: usize| unsafe { slots.set(at + g, row as f64) };
-    if own.is_empty() {
-        (0..n).for_each(|g| set(g, 0));
-        return;
-    }
     let hash = |g: usize| {
         let mut h = FxHasher::default();
         (0..n_own).for_each(|k| h.write_u64(bits(g, k)));
         Some(h.finish())
     };
     let same = |a: usize, b: usize| (0..n_own).all(|k| bits(a, k) == bits(b, k));
-    find_rows(n, hash, same, set);
+    find_rows(n, hash, same, |g, row| rows_out[g] = row as f64);
 }
 
 pub(crate) fn find_rows(
@@ -310,9 +379,20 @@ unsafe fn run_part(
         _ => b.n_outputs(),
     };
     assert_eq!(shape, c.n_out, "bundle changed since compile");
-    if let Some(at) = c.gathered {
-        let args = unsafe { gather.slice(at + groups.start * na, groups.len() * na) };
-        return unsafe { run_gathered(c, slots, args, groups, scratch) };
+    match c.contiguous {
+        Some(Contiguous::Gather(at)) => {
+            let args = unsafe { gather.slice(at + groups.start * na, groups.len() * na) };
+            return unsafe { run_gathered(c, slots, args, groups, scratch) };
+        }
+        Some(Contiguous::Inputs(at)) if at + groups.end * na <= inputs.len() => {
+            let args = &inputs[at + groups.start * na..at + groups.end * na];
+            return unsafe { run_gathered(c, slots, args, groups, scratch) };
+        }
+        Some(Contiguous::Slots(at)) => {
+            let args = unsafe { slots.slice(at + groups.start * na, groups.len() * na) };
+            return unsafe { run_gathered(c, slots, args, groups, scratch) };
+        }
+        _ => {}
     }
     let lanes = b.batch_lanes().max(1);
     let block = (CALL_BLOCK_VALUES / (na * lanes).max(1)).max(1) * lanes;
@@ -340,18 +420,36 @@ unsafe fn gather_block(
         None => unsafe { slots.get(k as usize) },
     };
     let place = |j: u32| c.places.map_or(j, |p| p[j as usize]) as usize;
-    let rows = c.out + c.n_groups * c.n_out;
-    let gathers_own_arguments =
-        |g: &usize| c.phase != Phase::Prolog || unsafe { slots.get(rows + g) } as usize == *g;
-    for g in block.clone().filter(gathers_own_arguments) {
-        let to = (g - block.start) * na;
-        for (&j, &k) in ops.own.iter().zip(ops.own_row(g)) {
-            args[to + place(j)] = value(k);
+    let prolog_rows = (c.phase == Phase::Prolog)
+        .then(|| unsafe { slots.slice(c.out + c.n_groups * c.n_out, c.n_groups) });
+    if ops.shared.is_empty() && c.places.is_none() && ops.own.len() == na {
+        for g in block.clone() {
+            if prolog_rows.is_some_and(|rows| rows[g] as usize != g) {
+                continue;
+            }
+            let dst = &mut args[(g - block.start) * na..][..na];
+            for (d, &k) in dst.iter_mut().zip(ops.own_row(g)) {
+                *d = value(k);
+            }
         }
-        for (j, k) in ops.shared_columns() {
-            args[to + place(j)] = value(k);
-        }
+        return;
     }
+    rsdag_graph::scratch::with(|shared_vals: &mut Vec<(usize, f64)>| {
+        shared_vals.clear();
+        shared_vals.extend(ops.shared_columns().map(|(j, k)| (place(j), value(k))));
+        for g in block.clone() {
+            if prolog_rows.is_some_and(|rows| rows[g] as usize != g) {
+                continue;
+            }
+            let dst = &mut args[(g - block.start) * na..][..na];
+            for &(p, v) in shared_vals.iter() {
+                dst[p] = v;
+            }
+            for (&j, &k) in ops.own.iter().zip(ops.own_row(g)) {
+                dst[place(j)] = value(k);
+            }
+        }
+    });
 }
 
 // SAFETY: the caller upholds the contract of `run_call`, and `args` holds the

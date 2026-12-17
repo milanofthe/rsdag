@@ -74,12 +74,10 @@ pub(crate) trait Isa {
     /// an architecture keeps as many of them in callee-saved registers as it
     /// has to spare, so those calls need no address immediate.
     fn new(hot: &[*const ()]) -> Self;
-    fn finish(self) -> Result<Vec<u8>, crate::JitError>;
-
-    /// The chunk takes `(work, inputs, layout, output)` in the platform's C
-    /// convention and keeps all four pointers in callee-saved registers.
-    fn prologue(&mut self);
-    fn epilogue(&mut self);
+    /// Wrap the emitted body with selective callee-saved prologue and epilogue.
+    /// When `with_batch` is true, also emit a batched-instance loop entry point
+    /// taking `*const BatchCtx` and return its byte offset inside the buffer.
+    fn finish(self, with_batch: bool) -> Result<(Vec<u8>, Option<usize>), crate::JitError>;
 
     /// A register's `LANES` values from or to memory.
     fn load(&mut self, r: u8, base: Base, off: usize);

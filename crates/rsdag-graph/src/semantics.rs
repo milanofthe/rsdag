@@ -505,19 +505,25 @@ pub fn unary_f64(op: UnaryOp, x: f64) -> f64 {
     }
 }
 
+pub(crate) fn cmp_ordering(op: CmpOp, ord: Option<std::cmp::Ordering>) -> bool {
+    use std::cmp::Ordering::*;
+    match (op, ord) {
+        (_, None) => op == CmpOp::Ne,
+        (CmpOp::Gt, Some(o)) => o == Greater,
+        (CmpOp::Ge, Some(o)) => o != Less,
+        (CmpOp::Lt, Some(o)) => o == Less,
+        (CmpOp::Le, Some(o)) => o != Greater,
+        (CmpOp::Eq, Some(o)) => o == Equal,
+        (CmpOp::Ne, Some(o)) => o != Equal,
+    }
+}
+
 /// Evaluate a [`CmpOp`] on two ordered arguments. Single source of truth shared
 /// by the arena evaluator, the complex evaluator, the compiled tape (all `f64`)
 /// and the constant-folding interner (exact `BigRational`), so a `Cmp` node's
 /// `1.0`/`0.0` result agrees across every backend.
 pub fn cmp_bool<T: PartialOrd>(op: CmpOp, x: T, y: T) -> bool {
-    match op {
-        CmpOp::Gt => x > y,
-        CmpOp::Ge => x >= y,
-        CmpOp::Lt => x < y,
-        CmpOp::Le => x <= y,
-        CmpOp::Eq => x == y,
-        CmpOp::Ne => x != y,
-    }
+    cmp_ordering(op, x.partial_cmp(&y))
 }
 
 /// The inner product in the fold of [`reduce_slice`] over the products.
@@ -543,8 +549,7 @@ pub fn gemv_fold(
     codes: &[u32],
     out: &mut [f64],
 ) {
-    crate::simd::gemv(a, x, m, n, out);
-    fold_in_place(codes, c, out);
+    crate::simd::gemv_fold(a, x, m, n, c, codes, out)
 }
 
 /// A dense matrix-matrix product against rows: `out[i*n + j] =

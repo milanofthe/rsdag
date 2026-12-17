@@ -66,6 +66,7 @@ pub enum Output {
 /// always says what the output roles say.
 pub struct Function {
     name: String,
+    name_hash: u64,
     params: Vec<SymbolId>,
     param_roles: Vec<ParamRole>,
     outputs: Vec<Output>,
@@ -74,12 +75,10 @@ pub struct Function {
     deriv_index: HashMap<(u32, u32), u32>,
     pub(crate) deps: std::sync::Mutex<Option<Arc<crate::graph::Deps>>>,
     support: std::sync::Mutex<Vec<Option<Arc<[u32]>>>>,
-    reads: std::sync::Mutex<HashMap<ReadsKey, Arc<[Arc<[u32]>]>>>,
+    reads: std::sync::Mutex<[HashMap<Box<[u32]>, Arc<[Arc<[u32]>]>>; 2]>,
     pub(crate) globals: std::sync::OnceLock<Globals>,
     composite: std::sync::OnceLock<bool>,
 }
-
-pub(crate) type ReadsKey = (crate::graph::Through, Box<[u32]>);
 
 #[doc(hidden)]
 pub struct Globals {
@@ -96,6 +95,7 @@ impl Function {
     ) -> Function {
         Function {
             name: name.to_string(),
+            name_hash: crate::node::shape::of_hash(name),
             param_roles,
             params,
             outputs: Vec::new(),
@@ -108,6 +108,11 @@ impl Function {
             globals: Default::default(),
             composite: Default::default(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn name_hash(&self) -> u64 {
+        self.name_hash
     }
 
     pub(crate) fn push_output(&mut self, output: Output, role: OutputRole) -> u32 {
@@ -166,12 +171,18 @@ impl Function {
                     _ => None,
                 })
                 .collect();
-            !ctx.free_calls_in(&exprs).is_empty()
+            ctx.has_call_in(&exprs)
         })
     }
 
-    pub(crate) fn cached_reads(&self, key: &ReadsKey) -> Option<Arc<[Arc<[u32]>]>> {
-        self.reads.lock().unwrap().get(key).cloned()
+    pub(crate) fn cached_reads(
+        &self,
+        through: crate::graph::Through,
+        moving: &[u32],
+    ) -> Option<Arc<[Arc<[u32]>]>> {
+        self.reads.lock().unwrap()[through as usize]
+            .get(moving)
+            .cloned()
     }
 
     pub(crate) fn cached_support(&self, out: u32) -> Option<Arc<[u32]>> {
@@ -183,16 +194,23 @@ impl Function {
             .flatten()
     }
 
-    pub(crate) fn cache_support(&self, out: u32, support: Arc<[u32]>) {
+    pub(crate) fn cache_all_support(&self, supports: &[Arc<[u32]>]) {
         let mut cache = self.support.lock().unwrap();
-        if cache.len() <= out as usize {
-            cache.resize(out as usize + 1, None);
+        if cache.len() < supports.len() {
+            cache.resize(supports.len(), None);
         }
-        cache[out as usize] = Some(support);
+        for (slot, s) in cache.iter_mut().zip(supports) {
+            *slot = Some(s.clone());
+        }
     }
 
-    pub(crate) fn cache_reads(&self, key: ReadsKey, reads: Arc<[Arc<[u32]>]>) {
-        self.reads.lock().unwrap().insert(key, reads);
+    pub(crate) fn cache_reads(
+        &self,
+        through: crate::graph::Through,
+        moving: &[u32],
+        reads: Arc<[Arc<[u32]>]>,
+    ) {
+        self.reads.lock().unwrap()[through as usize].insert(Box::<[u32]>::from(moving), reads);
     }
 
     pub(crate) fn exprs(&self) -> Vec<ExprId> {

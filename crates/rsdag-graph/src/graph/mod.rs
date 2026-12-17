@@ -51,7 +51,7 @@ pub struct Graph<K: Field = F64> {
     contexts: Vec<Context>,
     context_dedup: HashMap<(FuncId, Box<[u32]>, ArgList), u32>,
     bound_copies: HashMap<(FuncId, Vec<(SymbolId, ExprId)>, bool), FuncId>,
-    vjps: HashMap<(FuncId, Box<[u32]>, Box<[u32]>), FuncId>,
+    vjps: HashMap<VjpKey, FuncId>,
     defined: HashMap<FuncKey, FuncId>,
     scatters: Vec<Arc<scatter::Scatter>>,
     scatter_dedup: HashMap<u64, Vec<ScatterId>>,
@@ -104,11 +104,59 @@ pub struct Bound {
     pub(crate) ctx: u32,
 }
 
-// https://github.com/milanofthe/rsdag/issues/242
-pub(crate) struct NodeTable<T: Slot> {
+pub(crate) trait VjpKeyRef {
+    fn key(&self) -> (FuncId, &[u32], &[u32]);
+}
+
+impl std::hash::Hash for dyn VjpKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl PartialEq for dyn VjpKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn VjpKeyRef + '_ {}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct VjpKey {
+    pub(crate) f: FuncId,
+    pub(crate) outs: Box<[u32]>,
+    pub(crate) params: Box<[u32]>,
+}
+
+impl VjpKeyRef for VjpKey {
+    fn key(&self) -> (FuncId, &[u32], &[u32]) {
+        (self.f, &self.outs, &self.params)
+    }
+}
+
+impl VjpKeyRef for (FuncId, &[u32], &[u32]) {
+    fn key(&self) -> (FuncId, &[u32], &[u32]) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn VjpKeyRef + 'a> for VjpKey {
+    fn borrow(&self) -> &(dyn VjpKeyRef + 'a) {
+        self
+    }
+}
+
+#[derive(Default)]
+struct TableStore {
     stamp: Vec<u32>,
     val: Vec<u32>,
     cur: u32,
+}
+
+// https://github.com/milanofthe/rsdag/issues/242
+pub(crate) struct NodeTable<T: Slot> {
+    store: Pooled<TableStore>,
     kind: std::marker::PhantomData<T>,
 }
 
@@ -135,15 +183,10 @@ impl Slot for u32 {
     }
 }
 
-type TableStore = (Vec<u32>, Vec<u32>, u32);
-
 impl<T: Slot> NodeTable<T> {
     pub(crate) fn new(n: usize) -> Self {
-        let (stamp, val, cur) = Pooled::<TableStore>::take_uncleared().into_inner();
         let mut t = NodeTable {
-            stamp,
-            val,
-            cur,
+            store: Pooled::take_uncleared(),
             kind: std::marker::PhantomData,
         };
         t.begin(n);
@@ -151,47 +194,40 @@ impl<T: Slot> NodeTable<T> {
     }
 
     pub(crate) fn begin(&mut self, n: usize) {
-        self.cur = self.cur.wrapping_add(1);
-        if self.cur == 0 {
-            self.stamp.iter_mut().for_each(|e| *e = 0);
-            self.cur = 1;
+        let store = &mut *self.store;
+        store.cur = store.cur.wrapping_add(1);
+        if store.cur == 0 {
+            store.stamp.iter_mut().for_each(|e| *e = 0);
+            store.cur = 1;
         }
-        if self.stamp.len() < n {
-            self.stamp.resize(n, 0);
-            self.val.resize(n, 0);
+        if store.stamp.len() < n {
+            store.stamp.resize(n, 0);
+            store.val.resize(n, 0);
         }
     }
 
     #[inline]
     pub(crate) fn get(&self, e: ExprId) -> Option<T> {
         let k = e.0 as usize;
-        (k < self.stamp.len() && self.stamp[k] == self.cur).then(|| T::unpack(self.val[k]))
+        let store = &*self.store;
+        (k < store.stamp.len() && store.stamp[k] == store.cur).then(|| T::unpack(store.val[k]))
     }
 
     #[inline]
     pub(crate) fn contains(&self, e: ExprId) -> bool {
         let k = e.0 as usize;
-        k < self.stamp.len() && self.stamp[k] == self.cur
+        let store = &*self.store;
+        k < store.stamp.len() && store.stamp[k] == store.cur
     }
 
     #[inline]
     pub(crate) fn set(&mut self, e: ExprId, v: T) {
         let k = e.0 as usize;
-        if k < self.stamp.len() {
-            self.stamp[k] = self.cur;
-            self.val[k] = v.pack();
+        let store = &mut *self.store;
+        if k < store.stamp.len() {
+            store.stamp[k] = store.cur;
+            store.val[k] = v.pack();
         }
-    }
-}
-
-impl<T: Slot> Drop for NodeTable<T> {
-    fn drop(&mut self) {
-        let store = (
-            std::mem::take(&mut self.stamp),
-            std::mem::take(&mut self.val),
-            self.cur,
-        );
-        Pooled::give(store);
     }
 }
 
@@ -317,11 +353,11 @@ impl<K: Field> Graph<K> {
 
     #[inline]
     fn intern(&mut self, node: Node) -> ExprId {
-        if let Some(&id) = self.dedup.get(&node) {
-            return id;
-        }
         if let Node::Scatter(s, t) = node {
             return self.scatters[s.0 as usize].entry(t);
+        }
+        if let Some(&id) = self.dedup.get(&node) {
+            return id;
         }
         let id = ExprId(self.nodes.len() as u32);
         let shape = self.shape_of(&node);
@@ -366,7 +402,7 @@ impl<K: Field> Graph<K> {
             Node::Dot(l) => list(Tag::Dot, 0, l),
             Node::Call(o, l) => {
                 let (func, k) = self.output(o);
-                let callee = of_hash(self.func(func).name());
+                let callee = self.func(func).name_hash();
                 let operands = self.list_shape[&(self.output_ctx[o.0 as usize], l)];
                 mix(mix(Tag::Call as u64, mix(callee, k as u64)), operands)
             }
@@ -745,7 +781,7 @@ impl<K: Field> Graph<K> {
     /// Comparison node (`1.0`/`0.0`); folds when both operands are constant.
     pub fn cmp(&mut self, op: CmpOp, a: ExprId, b: ExprId) -> ExprId {
         if let (Some(x), Some(y)) = (self.const_of(a), self.const_of(b)) {
-            return if cmp_field(op, x, y) {
+            return if crate::semantics::cmp_ordering(op, x.partial_cmp(y)) {
                 self.one
             } else {
                 self.zero
@@ -768,69 +804,53 @@ impl<K: Field> Graph<K> {
 
     /// Associative reduction over `args` (one fused node instead of an
     /// Add/Mul-tree). Commutative operands are sorted to maximise sharing; an
-    /// empty/singleton list collapses. Constants are kept (exact) and combined
-    /// at evaluation time.
-    pub fn reduce(&mut self, op: ReduceOp, args: Vec<ExprId>) -> ExprId {
-        let rest = match op {
-            ReduceOp::Sum => {
-                let mut acc: Option<K> = None;
-                let mut rest = Vec::with_capacity(args.len());
-                for a in args {
-                    if a == self.zero {
-                        continue;
-                    }
-                    match self.const_of(a) {
-                        Some(r) => {
-                            acc = Some(match acc {
-                                Some(s) => s.add(r),
-                                None => r.clone(),
-                            })
-                        }
-                        None => rest.push(a),
-                    }
-                }
-                if let Some(acc) = acc {
-                    if !acc.is_zero() {
-                        let k = self.konst(acc);
-                        rest.push(k);
-                    }
-                }
-                rest
-            }
-            ReduceOp::Product => {
-                let mut acc: Option<K> = None;
-                let mut rest = Vec::with_capacity(args.len());
-                for a in args {
-                    if a == self.zero {
-                        return self.zero;
-                    }
-                    if a == self.one {
-                        continue;
-                    }
-                    match self.const_of(a) {
-                        Some(r) => {
-                            acc = Some(match acc {
-                                Some(s) => s.mul(r),
-                                None => r.clone(),
-                            })
-                        }
-                        None => rest.push(a),
-                    }
-                }
-                if let Some(acc) = acc {
-                    if acc.is_zero() {
-                        return self.zero;
-                    }
-                    if !acc.is_one() {
-                        let k = self.konst(acc);
-                        rest.push(k);
-                    }
-                }
-                rest
-            }
-            ReduceOp::Min | ReduceOp::Max => args,
+    /// empty/singleton list collapses. Constant operands fold together into a
+    /// single constant.
+    pub fn reduce(&mut self, op: ReduceOp, mut args: Vec<ExprId>) -> ExprId {
+        if args.len() <= 1 {
+            return self.finish_reduce(op, args);
+        }
+        let (identity, absorb) = match op {
+            ReduceOp::Sum => (Some(self.zero), None),
+            ReduceOp::Product => (Some(self.one), Some(self.zero)),
+            ReduceOp::Min | ReduceOp::Max => (None, None),
         };
-        self.finish_reduce(op, rest)
+        let mut acc: Option<K> = None;
+        let mut write = 0;
+        for read in 0..args.len() {
+            let a = args[read];
+            if absorb == Some(a) {
+                return a;
+            }
+            if identity == Some(a) {
+                continue;
+            }
+            if let Some(r) = self.const_of(a) {
+                acc = Some(match acc {
+                    Some(s) => fold_reduce_const(op, s, r),
+                    None => r.clone(),
+                });
+            } else {
+                args[write] = a;
+                write += 1;
+            }
+        }
+        args.truncate(write);
+        if let Some(acc) = acc {
+            if op == ReduceOp::Product && acc.is_zero() {
+                return self.zero;
+            }
+            let is_id = match op {
+                ReduceOp::Sum => acc.is_zero(),
+                ReduceOp::Product => acc.is_one(),
+                ReduceOp::Min | ReduceOp::Max => false,
+            };
+            if !is_id {
+                let k = self.konst(acc);
+                args.push(k);
+            }
+        }
+        self.finish_reduce(op, args)
     }
 
     fn finish_reduce(&mut self, op: ReduceOp, mut args: Vec<ExprId>) -> ExprId {
@@ -941,16 +961,32 @@ fn commutative_order(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
     }
 }
 
-fn cmp_field<K: Field>(op: CmpOp, x: &K, y: &K) -> bool {
-    use std::cmp::Ordering::*;
-    match (op, x.partial_cmp(y)) {
-        (_, None) => op == CmpOp::Ne,
-        (CmpOp::Gt, Some(o)) => o == Greater,
-        (CmpOp::Ge, Some(o)) => o != Less,
-        (CmpOp::Lt, Some(o)) => o == Less,
-        (CmpOp::Le, Some(o)) => o != Greater,
-        (CmpOp::Eq, Some(o)) => o == Equal,
-        (CmpOp::Ne, Some(o)) => o != Equal,
+fn fold_reduce_const<K: Field>(op: ReduceOp, s: K, r: &K) -> K {
+    match op {
+        ReduceOp::Sum => s.add(r),
+        ReduceOp::Product => s.mul(r),
+        ReduceOp::Min => match s.partial_cmp(r) {
+            Some(std::cmp::Ordering::Greater) => r.clone(),
+            Some(_) => s,
+            None => {
+                if s.partial_cmp(&s).is_none() {
+                    r.clone()
+                } else {
+                    s
+                }
+            }
+        },
+        ReduceOp::Max => match s.partial_cmp(r) {
+            Some(std::cmp::Ordering::Less) => r.clone(),
+            Some(_) => s,
+            None => {
+                if s.partial_cmp(&s).is_none() {
+                    r.clone()
+                } else {
+                    s
+                }
+            }
+        },
     }
 }
 

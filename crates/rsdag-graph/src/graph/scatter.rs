@@ -213,7 +213,9 @@ impl<K: Field> Graph<K> {
         if placed.is_empty() {
             return Vec::new();
         }
-        placed.sort_unstable();
+        if !placed.windows(2).all(|w| w[0] <= w[1]) {
+            placed.sort_unstable();
+        }
         let mut site_read: Vec<Vec<u32>> = (parts.iter())
             .map(|p| vec![NO_ENTRY; p.sites.len()])
             .collect();
@@ -299,9 +301,9 @@ impl<K: Field> Graph<K> {
     }
 
     fn entry_shape(&self, s: &Scatter, t: u32) -> u64 {
-        use crate::node::shape::{mix, of_hash, Tag};
+        use crate::node::shape::{mix, Tag};
         s.reads(t).fold(Tag::Scatter as u64, |h, r| {
-            let callee = of_hash(self.func(r.func).name());
+            let callee = self.func(r.func).name_hash();
             mix(
                 mix(h, mix(callee, r.out as u64)),
                 self.list_shape[&(r.ctx, r.list)],
