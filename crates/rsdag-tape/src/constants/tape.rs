@@ -20,7 +20,7 @@ pub(crate) const PIECE_OPS: usize = CHUNK_OPS as usize;
 pub(crate) const REGION_MIN_OPS: usize = 2 * PIECE_OPS;
 
 /// The ops that a call of a bundle without a body
-/// ([`ExternBundle::body`](crate::ExternBundle::body)) counts as, per
+/// ([`Bundle::body`](crate::Bundle::body)) counts as, per
 /// instance.
 pub(crate) const OPAQUE_OPS: u64 = 1000;
 

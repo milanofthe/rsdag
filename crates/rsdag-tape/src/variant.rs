@@ -51,9 +51,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::tape::cache::InterpretedBody;
 use crate::tape::{
-    BackendCache, BodyBackend, BodyCompiler, Guards, ParamSelects, Program as _, Tape, TapeBody,
+    spread_pure, BackendCache, BodyBackend, BodyCompiler, Guards, Instances, ParamSelects,
+    Program as _, RuntimeBundle, Tape, TapeBody,
 };
-use rsdag_graph::extern_fn::{ExternBundle, Instances};
+use rsdag_graph::extern_fn::ExternBundle;
 
 use crate::constants::{PERCENT, TRACED};
 
@@ -113,7 +114,11 @@ fn main_ops(t: &Tape) -> usize {
     t.n_ops() - t.prolog_len()
 }
 
-fn form(body: &InterpretedBody, key: u64, compile: &BodyCompiler) -> Option<Arc<dyn ExternBundle>> {
+fn form(
+    body: &InterpretedBody,
+    key: u64,
+    compile: &BodyCompiler,
+) -> Option<Arc<dyn RuntimeBundle>> {
     let made = body.backends.get_or_try_insert(key, || {
         let t = &body.tape;
         compile(t, body.pure_args(), body.n_outputs()).ok_or(())
@@ -207,13 +212,13 @@ impl Shared {
         ps: &ParamSelects,
         mask: &[bool],
         pure: &[f64],
-        conds: Option<&Arc<dyn ExternBundle>>,
+        conds: Option<&Arc<dyn RuntimeBundle>>,
         dst: &mut Vec<bool>,
     ) {
         rsdag_graph::scratch::with(|args: &mut Vec<f64>| {
             args.clear();
             args.resize(mask.len(), f64::NAN);
-            rsdag_graph::extern_fn::spread_pure(mask, pure, args);
+            spread_pure(mask, pure, args);
             rsdag_graph::scratch::with(|o: &mut Vec<f64>| match conds {
                 Some(b) => {
                     o.resize(ps.n_conds(), 0.0);
@@ -235,9 +240,9 @@ struct Form {
     compile: Option<Arc<BodyCompiler>>,
     key: u64,
     policy: VariantPolicy,
-    made: Box<[OnceLock<Arc<dyn ExternBundle>>]>,
+    made: Box<[OnceLock<Arc<dyn RuntimeBundle>>]>,
     making: Box<[AtomicBool]>,
-    conds: OnceLock<Arc<dyn ExternBundle>>,
+    conds: OnceLock<Arc<dyn RuntimeBundle>>,
     pending: Mutex<Pending>,
     queued: AtomicBool,
 }
@@ -339,7 +344,7 @@ impl Form {
         self.policy.choices.interpreted_serves(ops, full, compiled)
     }
 
-    fn compiled(&self, body: &InterpretedBody) -> Option<Arc<dyn ExternBundle>> {
+    fn compiled(&self, body: &InterpretedBody) -> Option<Arc<dyn RuntimeBundle>> {
         self.compile.as_ref()?;
         body.backends.get(self.key)
     }
@@ -506,7 +511,7 @@ impl VariantBody {
         self.run_then_move_epoch(now, move || form.make(v));
     }
 
-    fn bundle(&self, v: usize) -> &dyn ExternBundle {
+    fn bundle(&self, v: usize) -> &dyn RuntimeBundle {
         assert!(
             v < self.interp.len(),
             "a state laid out under another variant policy"
@@ -527,7 +532,7 @@ impl VariantBody {
         self.policy.choices.enabled && (self.backend.compile.is_some() || self.policy.interpreted)
     }
 
-    fn spec_form(&self, v: usize) -> Option<(u64, Arc<dyn ExternBundle>, bool)> {
+    fn spec_form(&self, v: usize) -> Option<(u64, Arc<dyn RuntimeBundle>, bool)> {
         if !self.specializes() {
             return None;
         }
@@ -722,17 +727,20 @@ impl ExternBundle for VariantBody {
     fn n_outputs(&self) -> usize {
         self.full.n_outputs()
     }
-    fn rate(&self) -> &rspool::Rate {
-        self.bundle(FULL_BODY as usize).rate()
-    }
     fn work_len(&self) -> usize {
         self.bundle(FULL_BODY as usize).work_len()
     }
-    fn batch_lanes(&self) -> usize {
-        self.bundle(FULL_BODY as usize).batch_lanes()
-    }
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
         self.bundle(FULL_BODY as usize).call_into(args, work, out);
+    }
+}
+
+impl RuntimeBundle for VariantBody {
+    fn rate(&self) -> &rspool::Rate {
+        self.bundle(FULL_BODY as usize).rate()
+    }
+    fn batch_lanes(&self) -> usize {
+        self.bundle(FULL_BODY as usize).batch_lanes()
     }
     fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
         self.bundle(FULL_BODY as usize)

@@ -64,7 +64,7 @@ pub struct Policy {
     /// where that is expected to finish it sooner: while the compile is in
     /// flight, a pass waits when the compile's expected remainder is
     /// shorter than an interpreted pass (the slowest so far, before any
-    /// the tape's ops times [`INTERPRETED_NS_PER_OP`](rsdag_graph::constants::INTERPRETED_NS_PER_OP)),
+    /// the tape's ops times [`INTERPRETED_NS_PER_OP`](crate::constants::INTERPRETED_NS_PER_OP)),
     /// at most as long as that pass, before it interprets; and a tape whose
     /// one interpreted pass is expected to cost more than its whole compile
     /// ([`COMPILE_NS_PER_OP`](crate::constants::COMPILE_NS_PER_OP) per op of
@@ -866,10 +866,7 @@ fn expected(tape: &Tape) -> (Duration, Duration) {
         .sum();
     let ns = |n: usize, per: f64| Duration::from_nanos((n as f64 * per) as u64);
     (
-        ns(
-            pass,
-            f64::from(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
-        ),
+        ns(pass, f64::from(crate::constants::INTERPRETED_NS_PER_OP)),
         ns(tape.n_ops() + bodies, crate::constants::COMPILE_NS_PER_OP),
     )
 }

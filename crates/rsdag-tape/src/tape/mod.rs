@@ -32,7 +32,6 @@
 //!   from the left, one after the other ([`sums`]), as the `Add` nodes of
 //!   the entry's expansion do.
 
-use rsdag_graph::extern_fn::Instances;
 use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
 
 /// The tag bit of an operand that names an input rather than a slot.
@@ -369,7 +368,10 @@ pub(crate) mod compile;
 mod specialize;
 mod topo;
 
-pub use body::{BackendCache, BodyBackend, BodyCompiler, Bundle, Submit, TapeBody};
+pub use body::{
+    spread_pure, BackendCache, BodyBackend, BodyCompiler, Bundle, Instances, Rows, RuntimeBundle,
+    Submit, TapeBody,
+};
 pub use cache::Cache;
 use calls::Shared;
 pub use compile::Lowered;
@@ -1788,7 +1790,7 @@ impl Tape {
             .ok()
             .map(|k| self.call_contiguous[k].1);
         calls::Call {
-            bundle: &**b,
+            bundle: b,
             phase,
             n_groups: n_groups as usize,
             n_args: n_args as usize,
@@ -2033,7 +2035,7 @@ impl Tape {
 use crate::constants::OUTPUT_BLOCK;
 
 static INTERPRETED_OP_RATE: rspool::Rate =
-    rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP);
+    rspool::Rate::new(crate::constants::INTERPRETED_NS_PER_OP);
 static OUTPUT_GATHER_RATE: rspool::Rate = rspool::Rate::new(crate::constants::OUTPUT_NS_PER_VALUE);
 
 /// The program's outputs, the operands `outputs` (slots of `work`, or

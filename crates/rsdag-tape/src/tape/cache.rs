@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rustc_hash::FxHashMap as HashMap;
 
+use super::body::{spread_pure, Instances, RuntimeBundle};
 use super::compile::{Between, Plan, Program};
 use super::{BackendCache, Bundle, Lowered, Program as _, Tape, TapeBody};
 use rsdag_graph::extern_fn::ExternBundle;
@@ -200,7 +201,7 @@ impl InterpretedBody {
             pure,
             reads,
             backends: Default::default(),
-            rate: rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
+            rate: rspool::Rate::new(crate::constants::INTERPRETED_NS_PER_OP),
         }
     }
 }
@@ -209,14 +210,8 @@ impl ExternBundle for InterpretedBody {
     fn n_outputs(&self) -> usize {
         self.n_out
     }
-    fn rate(&self) -> &rspool::Rate {
-        &self.rate
-    }
     fn work_len(&self) -> usize {
         self.tape.work_len() + self.pure.len()
-    }
-    fn batch_lanes(&self) -> usize {
-        self.tape.batch_lanes()
     }
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
         if self.n_out == self.tape.out_len() {
@@ -230,11 +225,20 @@ impl ExternBundle for InterpretedBody {
             }
             return;
         }
-        let at = rsdag_graph::Instances::first(1, args.len(), 0);
+        let at = Instances::first(1, args.len(), 0);
         self.tape.eval_batch(args, out, self.n_out, &at);
     }
+}
+
+impl RuntimeBundle for InterpretedBody {
+    fn rate(&self) -> &rspool::Rate {
+        &self.rate
+    }
+    fn batch_lanes(&self) -> usize {
+        self.tape.batch_lanes()
+    }
     fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
-        let at = rsdag_graph::Instances::first(n_groups, n_args, 0);
+        let at = Instances::first(n_groups, n_args, 0);
         self.tape.eval_batch(args, out, self.n_out, &at);
     }
     fn state_len(&self) -> usize {
@@ -249,7 +253,7 @@ impl ExternBundle for InterpretedBody {
         let mut run = |buf: &mut [f64]| {
             let (w, a) = buf.split_at_mut(tape_work);
             let a = &mut a[..self.pure.len()];
-            rsdag_graph::extern_fn::spread_pure(&self.pure, pure, a);
+            spread_pure(&self.pure, pure, a);
             self.tape.eval_prolog_into(a, w);
             state[..sl].copy_from_slice(&w[..sl]);
         };
@@ -260,7 +264,7 @@ impl ExternBundle for InterpretedBody {
             rsdag_graph::scratch::with_len(needed, 0.0, run);
         }
     }
-    fn prolog_batch(&self, pure: &[f64], states: &mut [f64], at: &rsdag_graph::Instances) {
+    fn prolog_batch(&self, pure: &[f64], states: &mut [f64], at: &Instances) {
         self.tape.prolog_batch(&self.pure, pure, states, at);
     }
     fn main_into(&self, args: &[f64], state: &[f64], work: &mut [f64], out: &mut [f64]) {
@@ -278,16 +282,10 @@ impl ExternBundle for InterpretedBody {
             }
             return;
         }
-        let at = rsdag_graph::Instances::first(1, args.len(), self.tape.state_len());
+        let at = Instances::first(1, args.len(), self.tape.state_len());
         self.main_batch(args, state, out, &at);
     }
-    fn main_batch(
-        &self,
-        args: &[f64],
-        states: &[f64],
-        out: &mut [f64],
-        at: &rsdag_graph::Instances,
-    ) {
+    fn main_batch(&self, args: &[f64], states: &[f64], out: &mut [f64], at: &Instances) {
         self.tape.main_batch(args, states, out, self.n_out, at);
     }
     fn main_reads(&self) -> Option<Vec<u32>> {

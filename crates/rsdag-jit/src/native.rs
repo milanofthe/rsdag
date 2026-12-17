@@ -32,10 +32,10 @@
 //! transcendental through the same host function.
 
 use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
-use rsdag_graph::{ExternBundle, Instances};
+use rsdag_graph::ExternBundle;
 use rsdag_tape::tape::calls::{Call, Contiguous, Operands, Phase};
 use rsdag_tape::tape::{input_index, read, Accum, Fold, Op, Operand, Src, INPUT};
-use rsdag_tape::{Bundle, Program, Tape};
+use rsdag_tape::{spread_pure, Bundle, Instances, Program, RuntimeBundle, Tape};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -45,9 +45,11 @@ use crate::constants::{
 };
 #[cfg(target_arch = "x86_64")]
 use crate::constants::{FORCED_LANES_SCALAR_COST, LANE_HOST_CALL_COST_OPS, LANE_MOVE_COST_OPS};
-use crate::host::{self, Bundles};
+use crate::host;
 use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness, Trig};
 use rsdag_graph::constants::FOLD_LANES;
+
+type Bundles = StableArray<Bundle>;
 
 const F64_BYTES: usize = std::mem::size_of::<f64>();
 
@@ -191,6 +193,18 @@ impl NativeBody {
                 Some(&mut out[g * n_out..(g + 1) * n_out]),
             );
         }
+    }
+
+    fn for_tail(&self, at: &Instances, k0: usize, mut run: impl FnMut(usize, usize, &mut [f64])) {
+        if k0 >= at.len() {
+            return;
+        }
+        rsdag_graph::scratch::with_len(self.work_len(), 0.0, |w| {
+            for k in k0..at.len() {
+                let g = at.at(k);
+                run(g, at.row(g), w);
+            }
+        });
     }
 
     fn call_batch_serial(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
@@ -606,18 +620,21 @@ impl ExternBundle for NativeBody {
     fn n_outputs(&self) -> usize {
         self.tape.n_out
     }
-    fn rate(&self) -> &rspool::Rate {
-        &self.rate
-    }
     fn work_len(&self) -> usize {
         self.tape.layout.total + self.pure.len()
-    }
-    fn batch_lanes(&self) -> usize {
-        self.lanes.widest()
     }
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
         let w = &mut work[..self.tape.layout.total];
         self.run_groups_into(w, args, args.len(), out, 0..1);
+    }
+}
+
+impl RuntimeBundle for NativeBody {
+    fn rate(&self) -> &rspool::Rate {
+        &self.rate
+    }
+    fn batch_lanes(&self) -> usize {
+        self.lanes.widest()
     }
     fn state_len(&self) -> usize {
         self.tape.state_len
@@ -628,7 +645,7 @@ impl ExternBundle for NativeBody {
     fn prolog_into(&self, pure: &[f64], work: &mut [f64], state: &mut [f64]) {
         let (w, a) = work.split_at_mut(self.tape.layout.total);
         let a = &mut a[..self.pure.len()];
-        rsdag_graph::extern_fn::spread_pure(&self.pure, pure, a);
+        spread_pure(&self.pure, pure, a);
         self.tape.run(0..self.tape.prolog_chunks, a, w, None);
         let sl = self.tape.state_len;
         state[..sl].copy_from_slice(&w[..sl]);
@@ -664,11 +681,9 @@ impl ExternBundle for NativeBody {
                 )
             });
         let (na, sl, st) = (at.n_args, self.tape.state_len, at.stride);
-        rsdag_graph::scratch::with_len(self.work_len(), 0.0, |w| {
-            for g in (k0..at.len()).map(|k| at.at(k)) {
-                let (p, r) = (&pure[g * na..(g + 1) * na], at.row(g));
-                self.prolog_into(p, w, &mut states[r * st..r * st + sl]);
-            }
+        self.for_tail(at, k0, |g, r, w| {
+            let p = &pure[g * na..(g + 1) * na];
+            self.prolog_into(p, w, &mut states[r * st..r * st + sl]);
         });
     }
     fn main_batch(&self, args: &[f64], states: &[f64], out: &mut [f64], at: &Instances) {
@@ -689,12 +704,10 @@ impl ExternBundle for NativeBody {
             )
         });
         let (na, sl, st, no) = (at.n_args, self.tape.state_len, at.stride, self.tape.n_out);
-        rsdag_graph::scratch::with_len(self.work_len(), 0.0, |w| {
-            for g in (k0..at.len()).map(|k| at.at(k)) {
-                let (a, r) = (&args[g * na..(g + 1) * na], at.row(g));
-                let s = &states[r * st..r * st + sl];
-                self.main_into(a, s, w, &mut out[g * no..(g + 1) * no]);
-            }
+        self.for_tail(at, k0, |g, r, w| {
+            let a = &args[g * na..(g + 1) * na];
+            let s = &states[r * st..r * st + sl];
+            self.main_into(a, s, w, &mut out[g * no..(g + 1) * no]);
         });
     }
     fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
@@ -723,7 +736,7 @@ fn native_body(
     pure: &[bool],
     no: usize,
     opts: &Options,
-) -> Result<Arc<dyn ExternBundle>, JitError> {
+) -> Result<Arc<dyn RuntimeBundle>, JitError> {
     let _s = rsprobe::scope!("body");
     let lanes = LaneSet::compile(body, opts, no, false);
     rsprobe::add!("lane forms", lanes.lanes_widest_first.len());
@@ -814,6 +827,22 @@ impl<T> StableArray<T> {
         unsafe { slot.write(value) };
         self.len += 1;
         (idx, slot as *const T)
+    }
+
+    fn from_vec(src: Vec<T>) -> Self {
+        let mut arr = Self::with_capacity(src.len());
+        for value in src {
+            arr.push_and_addr(value);
+        }
+        arr
+    }
+
+    fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: elements `0..self.len` are initialized and immutable while shared.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     fn addr_of(&self, idx: usize) -> *const T {
@@ -924,26 +953,28 @@ impl NativeTape {
                 .then(|| -> rsdag_tape::Submit { Arc::new(crate::submit) }),
             variants: None,
         };
-        let bundles: Result<Bundles, JitError> = {
+        let bundles: Result<Vec<Bundle>, JitError> = {
             let _s = rsprobe::scope!("bundles");
             tape.bundles()
                 .iter()
                 .map(|b| {
                     let body = match b {
-                        Bundle::Extern(e) => return Ok(e.clone()),
+                        Bundle::Extern(_) | Bundle::Compiled(_) => return Ok(b.clone()),
                         Bundle::Body(body) => body,
                     };
-                    let make = || -> Result<Arc<dyn ExternBundle>, JitError> {
+                    let make = || -> Result<Arc<dyn RuntimeBundle>, JitError> {
                         if let Some(v) = body.with_backend(&backend) {
-                            return Ok(v as Arc<dyn ExternBundle>);
+                            return Ok(v as Arc<dyn RuntimeBundle>);
                         }
                         native_body(body.body(), body.pure_args(), body.n_outputs(), opts)
                     };
-                    body.backend_cache().get_or_try_insert(key, make)
+                    body.backend_cache()
+                        .get_or_try_insert(key, make)
+                        .map(Bundle::Compiled)
                 })
                 .collect()
         };
-        let bundles = bundles?;
+        let bundles = StableArray::from_vec(bundles?);
         let reads = [tape.reads(0..split), tape.reads(split..n)];
         let n_inputs = (reads.iter().flatten().copied())
             .chain(tape.outputs().iter().filter_map(|&o| input_index(o)))
@@ -960,7 +991,7 @@ impl NativeTape {
         let n_work = tape.n_slots();
         assert!(lanes == 1 || n_out == 0);
         let (mut liveness, deferred) = Liveness::new(tape, live, n_out);
-        let scratch_len = (bundles.iter().map(|b| b.work_len()))
+        let scratch_len = (bundles.as_slice().iter().map(|b| b.work_len()))
             .chain([tape.lent()])
             .max()
             .unwrap_or(0);
@@ -1220,8 +1251,8 @@ impl NativeTape {
 
     /// The bundles the calls call, by index, each as this backend runs it;
     /// mirrors [`Tape::bundles`].
-    pub fn bundles(&self) -> &[Arc<dyn ExternBundle>] {
-        &self.bundles
+    pub fn bundles(&self) -> &[Bundle] {
+        self.bundles.as_slice()
     }
 
     fn eval_range(
@@ -1834,9 +1865,9 @@ impl<'a, I: Isa> Emitter<'a, I> {
         let contiguous = area.map(|a| Contiguous::Gather(a.start)).or(c.contiguous);
         let host_gathers_from_table = contiguous.is_none();
         // SAFETY: the bundles go with the code (`NativeTape::bundles`), and
-        // what an `Arc` holds never moves.
-        let b: &'static dyn ExternBundle =
-            unsafe { &*(&*self.bundles[bundle as usize] as *const dyn ExternBundle) };
+        // `StableArray` owns via `NonNull` so moving `NativeTape` does not
+        // retag the allocation.
+        let b: &'static Bundle = unsafe { &*self.bundles.addr_of(bundle as usize) };
         let table = |e: &mut Self, v: &[u32]| -> &'static [u32] {
             match host_gathers_from_table {
                 true => e.keep(v),

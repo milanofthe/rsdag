@@ -338,7 +338,7 @@ fn a_native_prolog_builds_its_variant_without_the_background() {
     };
     let native = NativeTape::compile_opts(&tape, &opts, &[]).expect("native");
     let body = native.bundles()[0].clone();
-    assert_ne!(variant_of(body.as_ref(), &[0.4, 2.0]), 0.0);
+    assert_ne!(variant_of(&*body, &[0.4, 2.0]), 0.0);
     let (mut w, mut want) = (Vec::new(), Vec::new());
     let (mut nw, mut got) = (Vec::new(), Vec::new());
     for binding in [0u32, 0b0110_1001] {
@@ -391,15 +391,12 @@ fn programs_compiled_with_other_options_run_other_forms_of_a_body() {
     };
     let forms: Vec<_> = options.iter().map(|o| (o, form(o))).collect();
     assert!(
-        std::sync::Arc::ptr_eq(&forms[0].1, &form(&base)),
+        forms[0].1.same(&form(&base)),
         "the same options find the same form"
     );
     for (k, (a, fa)) in forms.iter().enumerate() {
         for (b, fb) in &forms[k + 1..] {
-            assert!(
-                !std::sync::Arc::ptr_eq(fa, fb),
-                "{a:?} and {b:?} share a form"
-            );
+            assert!(!fa.same(fb), "{a:?} and {b:?} share a form");
         }
     }
 }
