@@ -73,6 +73,7 @@ pub struct Function {
     output_roles: Vec<OutputRole>,
     extern_body: Option<Arc<dyn ExternBundle>>,
     deriv_index: HashMap<(u32, u32), u32>,
+    param_index: std::sync::OnceLock<HashMap<SymbolId, u32>>,
     pub(crate) deps: std::sync::Mutex<Option<Arc<crate::graph::Deps>>>,
     support: std::sync::Mutex<Vec<Option<Arc<[u32]>>>>,
     reads: std::sync::Mutex<[HashMap<Box<[u32]>, Arc<[Arc<[u32]>]>>; 2]>,
@@ -102,6 +103,7 @@ impl Function {
             output_roles: Vec::new(),
             extern_body,
             deriv_index: HashMap::default(),
+            param_index: Default::default(),
             deps: Default::default(),
             support: Default::default(),
             reads: Default::default(),
@@ -133,6 +135,20 @@ impl Function {
 
     pub(crate) fn derivative(&self, out: u32, param: u32) -> Option<u32> {
         self.deriv_index.get(&(out, param)).copied()
+    }
+
+    pub(crate) fn param_index(&self, sym: SymbolId) -> Option<u32> {
+        if self.params.len() < crate::constants::PARAM_INDEX_MIN_LEN {
+            return self.params.iter().position(|&p| p == sym).map(|i| i as u32);
+        }
+        let map = self.param_index.get_or_init(|| {
+            self.params
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (p, i as u32))
+                .collect()
+        });
+        map.get(&sym).copied()
     }
 
     #[doc(hidden)]

@@ -285,6 +285,7 @@ fn cofactors<K: Field>(
 
 pub(crate) struct CallOperands<'a> {
     live: &'a dyn Fn(ExprId) -> bool,
+    site_reads: HashMap<CallSite, std::sync::Arc<[std::sync::Arc<[u32]>]>>,
     live_by_call: HashMap<ExprId, Box<[(u32, ExprId)]>>,
     live_by_entry: HashMap<ExprId, Box<[(u32, u32, ExprId)]>>,
 }
@@ -293,9 +294,22 @@ impl<'a> CallOperands<'a> {
     pub(crate) fn new(live: &'a dyn Fn(ExprId) -> bool) -> Self {
         CallOperands {
             live,
+            site_reads: HashMap::default(),
             live_by_call: HashMap::default(),
             live_by_entry: HashMap::default(),
         }
+    }
+
+    fn site_support<K: Field>(&mut self, ctx: &Graph<K>, site: CallSite, out: u32) -> &[u32] {
+        let live = self.live;
+        let reads = self.site_reads.entry(site).or_insert_with(|| {
+            let n_ops = ctx.func(site.func).params().len() + ctx.globals_of(site.func).len();
+            let moving: Vec<u32> = (0..n_ops as u32)
+                .filter(|&p| live(ctx.site_operand(site.func, site.context, site.args, p)))
+                .collect();
+            ctx.reads(site.func, Through::Carries, &moving)
+        });
+        reads.get(out as usize).map_or(&[][..], |r| &r[..])
     }
 
     fn live_terms<K: Field>(
@@ -305,19 +319,19 @@ impl<'a> CallOperands<'a> {
         s: ScatterId,
         t: u32,
     ) -> &[(u32, u32, ExprId)] {
-        let live = self.live;
-        self.live_by_entry.entry(e).or_insert_with(|| {
+        if !self.live_by_entry.contains_key(&e) {
             let mut all = Vec::new();
             for (i, r) in ctx.scatter_of(s).reads(t).enumerate() {
-                for &p in ctx.output_support(r.func, r.out).iter() {
+                let site = CallSite::read(&r);
+                let ps: Vec<u32> = self.site_support(ctx, site, r.out).to_vec();
+                for p in ps {
                     let c = ctx.site_operand(r.func, r.ctx, r.list, p);
-                    if live(c) {
-                        all.push((i as u32, p, c));
-                    }
+                    all.push((i as u32, p, c));
                 }
             }
-            all.into()
-        })
+            self.live_by_entry.insert(e, all.into());
+        }
+        &self.live_by_entry[&e]
     }
 
     fn live_operands<K: Field>(
@@ -327,14 +341,17 @@ impl<'a> CallOperands<'a> {
         o: OutputId,
         l: ArgList,
     ) -> &[(u32, ExprId)] {
-        let live = self.live;
-        self.live_by_call.entry(e).or_insert_with(|| {
-            let (f, k) = ctx.output(o);
-            (ctx.output_support(f, k).iter())
+        if !self.live_by_call.contains_key(&e) {
+            let site = CallSite::of(ctx, o, l);
+            let out = ctx.output(o).1;
+            let pairs: Box<[(u32, ExprId)]> = self
+                .site_support(ctx, site, out)
+                .iter()
                 .map(|&p| (p, ctx.call_operand(o, l, p)))
-                .filter(|&(_, c)| live(c))
-                .collect()
-        })
+                .collect();
+            self.live_by_call.insert(e, pairs);
+        }
+        &self.live_by_call[&e]
     }
 }
 
@@ -839,10 +856,21 @@ fn jacobian_of_expressions<K: Field>(
         .collect();
     let mut rows: SparseRows = vec![Vec::new(); residuals.len()];
     let mut forward_rows_by_col: Vec<Vec<usize>> = vec![Vec::new(); wrt.len()];
+    let moved_by_some_column = |c: ExprId| !flow.get(c).is_bottom();
+    let mut calls = CallOperands::new(&moved_by_some_column);
+    let n_reverse_rows = touched
+        .iter()
+        .filter(|t| t.len() >= REVERSE_MIN_TOUCHED)
+        .count();
+    let vjp_policy = if n_reverse_rows > 1 {
+        VjpPolicy::Never
+    } else {
+        VjpPolicy::MultiOutputOnly
+    };
     for (i, t) in touched.iter().enumerate() {
         if t.len() >= REVERSE_MIN_TOUCHED {
             let syms: Vec<SymbolId> = t.iter().map(|&(_, s)| s).collect();
-            let g = gradient(ctx, residuals[i], &syms);
+            let g = gradient_inner(ctx, residuals[i], &syms, vjp_policy, Some(&mut calls));
             rows[i] = t.iter().map(|&(j, _)| j).zip(g).collect();
         } else {
             for &(j, _) in t {
@@ -853,8 +881,6 @@ fn jacobian_of_expressions<K: Field>(
     {
         let _s = rsprobe::scope!("forward");
         let mut memo = NodeTable::new(ctx.len());
-        let moved_by_some_column = |c: ExprId| !flow.get(c).is_bottom();
-        let mut calls = CallOperands::new(&moved_by_some_column);
         for (j, members) in forward_rows_by_col.iter().enumerate() {
             if members.is_empty() {
                 continue;
@@ -927,6 +953,13 @@ pub fn vjp<K: Field>(
     (weights, gradient(ctx, f, wrt))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VjpPolicy {
+    Always,
+    MultiOutputOnly,
+    Never,
+}
+
 /// Reverse-mode symbolic gradient: `d(f)/d(wrt[j])` for every `j`, built in ONE
 /// adjoint sweep over the reachable sub-DAG instead of one forward sweep per
 /// symbol -- the right shape for a scalar objective over many leaves (a
@@ -936,21 +969,40 @@ pub fn vjp<K: Field>(
 /// differs. The result is an ordinary expression in the same context, so it can
 /// be differentiated again.
 pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Vec<ExprId> {
+    gradient_inner(ctx, f, wrt, VjpPolicy::Always, None)
+}
+
+fn gradient_inner<K: Field>(
+    ctx: &mut Graph<K>,
+    f: ExprId,
+    wrt: &[SymbolId],
+    vjp_policy: VjpPolicy,
+    mut calls: Option<&mut CallOperands<'_>>,
+) -> Vec<ExprId> {
     let _s = rsprobe::scope!("gradient");
     let mut call_ops_buf: Vec<ExprId> = Vec::new();
     let mut call_ops_range: HashMap<ExprId, (u32, u32)> = HashMap::default();
+    let live_fn = calls.as_ref().map(|c| c.live);
     let cone = ctx
         .cone_by(
             &[f],
             |e, ops| {
-                carrying(ctx, e, ops);
+                match (&mut calls, *ctx.node(e)) {
+                    (Some(calls), Node::Call(o, l)) => {
+                        ops.extend(calls.live_operands(ctx, e, o, l).iter().map(|&(_, c)| c));
+                    }
+                    (Some(calls), Node::Scatter(s, t)) => {
+                        ops.extend(calls.live_terms(ctx, e, s, t).iter().map(|&(_, _, c)| c));
+                    }
+                    _ => carrying(ctx, e, ops),
+                }
                 if matches!(ctx.node(e), Node::Call(..) | Node::Scatter(..)) {
                     let start = call_ops_buf.len() as u32;
                     call_ops_buf.extend_from_slice(ops);
                     call_ops_range.insert(e, (start, ops.len() as u32));
                 }
             },
-            |_| true,
+            |c| live_fn.is_none_or(|live| live(c)),
         )
         .in_arena_order();
     let nodes = &cone.nodes;
@@ -964,14 +1016,14 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
                 let (start, len) = call_ops_range[&e];
                 call_ops_buf[start as usize..(start + len) as usize]
                     .iter()
-                    .any(|&c| active[at(c)])
+                    .any(|&c| cone.try_pos(c).is_some_and(|p| active[p]))
             }
             ref node => ctx.operands(e)[non_diff_prefix(node)..]
                 .iter()
-                .any(|&c| active[at(c)]),
+                .any(|&c| cone.try_pos(c).is_some_and(|p| active[p])),
         };
     }
-    let act = |e: ExprId| active[at(e)];
+    let act = |e: ExprId| cone.try_pos(e).is_some_and(|p| active[p]);
 
     let mut adj = Adjoints::new(nodes.len());
     if act(f) {
@@ -1023,8 +1075,17 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
         if !carry_at_first_node.is_empty() {
             if let Some(sites) = carry_at_first_node.remove(&k) {
                 for site in sites {
-                    if let Some(calls) = pending.remove(&site) {
-                        carry(ctx, site, calls, &act, &mut adj, &at);
+                    if let Some(carried) = pending.remove(&site) {
+                        carry(
+                            ctx,
+                            site,
+                            carried,
+                            &act,
+                            &mut adj,
+                            &at,
+                            vjp_policy,
+                            calls.as_deref_mut(),
+                        );
                     }
                 }
             }
@@ -1060,21 +1121,24 @@ impl CallSite {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn carry<K: Field>(
     ctx: &mut Graph<K>,
     site: CallSite,
-    mut calls: Vec<CarriedAdjoint>,
+    mut carried: Vec<CarriedAdjoint>,
     act: &dyn Fn(ExprId) -> bool,
     adj: &mut Adjoints,
     at: &dyn Fn(ExprId) -> usize,
+    vjp_policy: VjpPolicy,
+    mut call_ops: Option<&mut CallOperands<'_>>,
 ) {
     let CallSite {
         func,
         context,
         args: l,
     } = site;
-    calls.sort_unstable_by_key(|c| c.out);
-    let calls: Vec<CarriedAdjoint> = calls
+    carried.sort_unstable_by_key(|c| c.out);
+    let carried: Vec<CarriedAdjoint> = carried
         .chunk_by(|a, b| a.out == b.out)
         .map(|group| {
             let out = group[0].out;
@@ -1092,48 +1156,67 @@ fn carry<K: Field>(
             }
         })
         .collect();
-    let mut moving: Vec<u32> = Vec::new();
-    for c in &calls {
-        for &i in ctx.output_support(func, c.out).iter() {
-            if act(ctx.site_operand(func, context, l, i)) {
-                moving.push(i);
-            }
-        }
-    }
-    moving.sort_unstable();
-    moving.dedup();
-    let symbolic = (calls.iter()).all(|c| {
+    let allow_vjp = match vjp_policy {
+        VjpPolicy::Always => true,
+        VjpPolicy::MultiOutputOnly => carried.len() > 1,
+        VjpPolicy::Never => false,
+    };
+    let symbolic = (carried.iter()).all(|c| {
         !matches!(
             ctx.func(func).outputs()[c.out as usize],
             crate::func::Output::Slot(_)
         )
     });
     // https://github.com/milanofthe/rsdag/issues/242
-    let any_adjoint_gated = calls.iter().any(|c| c.gated);
-    if symbolic && !any_adjoint_gated && moving.len() >= REVERSE_MIN_TOUCHED {
-        let outs: Vec<u32> = calls.iter().map(|c| c.out).collect();
-        let g = ctx.vjp_function(func, &outs, &moving);
-        let mut args = ctx.site_args(context, l).into_owned();
-        args.extend(calls.iter().map(|c| c.adjoint));
-        let partials = ctx.calls(g, &(0..moving.len() as u32).collect::<Vec<_>>(), &args);
-        for (&i, d) in moving.iter().zip(partials) {
-            let arg = ctx.site_operand(func, context, l, i);
-            adj.push(at(arg), d, false);
+    let any_adjoint_gated = carried.iter().any(|c| c.gated);
+    if allow_vjp && symbolic && !any_adjoint_gated {
+        let mut moving: Vec<u32> = Vec::new();
+        for c in &carried {
+            let support: std::borrow::Cow<'_, [u32]> = match call_ops.as_deref_mut() {
+                Some(ops) => std::borrow::Cow::Borrowed(ops.site_support(ctx, site, c.out)),
+                None => std::borrow::Cow::Owned(ctx.output_support(func, c.out).to_vec()),
+            };
+            for &i in support.iter() {
+                if act(ctx.site_operand(func, context, l, i)) {
+                    moving.push(i);
+                }
+            }
         }
-        return;
+        moving.sort_unstable();
+        moving.dedup();
+        if moving.len() >= REVERSE_MIN_TOUCHED {
+            let outs: Vec<u32> = carried.iter().map(|c| c.out).collect();
+            let g = ctx.vjp_function(func, &outs, &moving);
+            let mut args = ctx.site_args(context, l).into_owned();
+            args.extend(carried.iter().map(|c| c.adjoint));
+            let partials = ctx.calls(g, &(0..moving.len() as u32).collect::<Vec<_>>(), &args);
+            for (&i, d) in moving.iter().zip(partials) {
+                let arg = ctx.site_operand(func, context, l, i);
+                adj.push(at(arg), d, false);
+            }
+            return;
+        }
     }
     for CarriedAdjoint {
         out,
         adjoint: a_bar,
         gated,
-    } in calls
+    } in carried
     {
-        let moving: Vec<(u32, ExprId)> = ctx
-            .output_support(func, out)
-            .iter()
-            .map(|&i| (i, ctx.site_operand(func, context, l, i)))
-            .filter(|&(_, a)| act(a))
-            .collect();
+        let moving: Vec<(u32, ExprId)> = match call_ops.as_deref_mut() {
+            Some(ops) => ops
+                .site_support(ctx, site, out)
+                .iter()
+                .map(|&i| (i, ctx.site_operand(func, context, l, i)))
+                .filter(|&(_, a)| act(a))
+                .collect(),
+            None => ctx
+                .output_support(func, out)
+                .iter()
+                .map(|&i| (i, ctx.site_operand(func, context, l, i)))
+                .filter(|&(_, a)| act(a))
+                .collect(),
+        };
         for_each_partial(ctx, site, out, &moving, |ctx, arg, partial| {
             let t = scaled(ctx, (a_bar, gated), partial);
             adj.push(at(arg), t, gated);

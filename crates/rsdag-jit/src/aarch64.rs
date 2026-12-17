@@ -34,11 +34,6 @@ const HOT_REGS: usize = 6;
 const D0: u32 = 0;
 const D1: u32 = 1;
 const D2: u32 = 2;
-const D3: u32 = 3;
-const D4: u32 = 4;
-const D5: u32 = 5;
-const D6: u32 = 6;
-const D7: u32 = 7;
 
 // https://github.com/milanofthe/rsdag/issues/240
 const COND_EQ: u32 = 0x0;
@@ -227,9 +222,6 @@ impl A64 {
     fn fmadd(&mut self, dd: u32, dn: u32, dm: u32, da: u32) {
         self.w(0x1F40_0000 | (dm << 16) | (da << 10) | (dn << 5) | dd);
     }
-    fn fop(&mut self, op: Arith, dd: u32, dn: u32, dm: u32) {
-        self.arith(op, dd as u8, dn as u8, dm as u8);
-    }
     fn ldp(&mut self, t1: u32, t2: u32, xn: u32, off: usize) {
         self.w(LDP_D | (((off / F64_BYTES) as u32) << 15) | (t2 << 10) | (xn << 5) | t1);
     }
@@ -263,148 +255,6 @@ impl A64 {
             (u64::BITS - s) % u64::BITS,
             u64::BITS - 1 - s,
         );
-    }
-
-    fn load_consts_pair(&mut self, table: &[f64], index: usize, t1: u32, t2: u32) {
-        self.mov_imm(CONSTS, table.as_ptr() as u64);
-        self.ldp(t1, t2, CONSTS, index * F64_BYTES);
-    }
-    fn square_and_madd(&mut self, sq: u32, x: u32, acc: u32, hi: u32, lo: u32) {
-        self.fop(Arith::Mul, sq, x, x);
-        self.fmadd(acc, sq, hi, lo);
-    }
-
-    fn exp_inline(&mut self, d: u32, x: u32, [a, b, c, e, f]: [u32; 5]) {
-        use Arith::*;
-        let k = |i: usize| i * F64_BYTES;
-        let (inv_ln2_n, magic) = (D0, D1);
-        self.load_consts_pair(&EXP_K, EXP_K_INV, inv_ln2_n, magic);
-        let t = a;
-        self.fmadd(t, x, inv_ln2_n, magic);
-        let kd = b;
-        self.fop(Sub, kd, t, magic);
-        let (minus_ln2_hi_n, minus_ln2_lo_n) = (D0, D1);
-        self.ldp(minus_ln2_hi_n, minus_ln2_lo_n, CONSTS, k(EXP_K_HI));
-        let r = c;
-        self.fmadd(r, kd, minus_ln2_hi_n, x);
-        self.fmadd(r, kd, minus_ln2_lo_n, r);
-        let ki = G0;
-        self.bits_of(ki, t);
-        let row = G1;
-        self.ubfx(row, ki, 0, EXP_TABLE_BITS);
-        self.mov_imm(G2, EXP_TABLE.as_ptr() as u64);
-        self.add_lsl(row, G2, row, EXP_ROW_SHIFT);
-        let (tail, scale) = (e, f);
-        self.ldp(tail, scale, row, 0);
-        self.lsl(ki, ki, EXP_SHIFT);
-        self.bits_of(G2, scale);
-        self.add_lsl(G2, G2, ki, 0);
-        self.float_of(scale, G2);
-        let (c2, c3, c4, c5) = (D0, D1, D2, D3);
-        self.ldp(c2, c3, CONSTS, k(EXP_K_POLY));
-        self.ldp(c4, c5, CONSTS, k(EXP_K_POLY + 2));
-        let p23 = b;
-        self.fmadd(p23, r, c3, c2);
-        let p45 = D2;
-        self.fmadd(p45, r, c5, c4);
-        let p = e;
-        self.fop(Add, p, tail, r);
-        let r2 = a;
-        self.square_and_madd(r2, r, p, p23, p);
-        let r4 = a;
-        self.square_and_madd(r4, r2, p, p45, p);
-        self.fmadd(d, scale, p, scale);
-        let unbias = D0;
-        self.ldst_imm(LDR_D_IMM, unbias, CONSTS, k(EXP_K_UNBIAS));
-        self.fop(Mul, d, d, unbias);
-        let (underflow, limit, at_limit, one) = (D0, D1, D2, D3);
-        self.ldp(underflow, limit, CONSTS, k(EXP_K_GUARDS));
-        self.ldp(at_limit, one, CONSTS, k(EXP_K_GUARDS + 2));
-        let zero = D4;
-        self.float_of(zero, XZR);
-        self.fcmp(x, underflow);
-        self.fcsel(d, zero, d, COND_MI_LT);
-        self.fcmp(x, x);
-        self.fcsel(d, x, d, COND_VS_UNORDERED);
-        let linear_tail = D4;
-        self.fop(Sub, linear_tail, x, limit);
-        self.fop(Add, linear_tail, linear_tail, one);
-        self.fop(Mul, linear_tail, linear_tail, at_limit);
-        self.fcmp(x, limit);
-        self.fcsel(d, linear_tail, d, COND_GT);
-    }
-
-    fn ln_inline(&mut self, d: u32, x: u32, [a, b, c, e, f]: [u32; 5]) {
-        use Arith::*;
-        let k = |i: usize| i * F64_BYTES;
-        let ix = G0;
-        self.bits_of(ix, x);
-        let tmp = G1;
-        self.mov_imm(tmp, LN_OFF);
-        self.sub_x(tmp, ix, tmp);
-        let k_int = G2;
-        self.bfm(true, k_int, tmp, F64_FRAC_BITS, u64::BITS - 1);
-        let kd = b;
-        self.w(SCVTF_D_FROM_X | (k_int << 5) | kd);
-        self.lsl(G2, k_int, F64_FRAC_BITS);
-        self.sub_x(G2, ix, G2);
-        let z = e;
-        self.float_of(z, G2);
-        let row = G2;
-        self.ubfx(row, tmp, LN_SHIFT, LN_TABLE_BITS);
-        self.mov_imm(G3, LN_TABLE.as_ptr() as u64);
-        self.add_lsl(row, G3, row, LN_ROW_SHIFT);
-        let (invc, c_row, logc_hi, logc_lo) = (a, c, f, d);
-        self.ldp(invc, c_row, row, 0);
-        self.ldp(logc_hi, logc_lo, row, 2 * F64_BYTES);
-        let r = e;
-        self.fop(Sub, r, z, c_row);
-        self.fop(Mul, r, r, invc);
-        let (ln2_hi, ln2_lo) = (D0, D1);
-        self.load_consts_pair(&LN_K, LN_K_LN2, ln2_hi, ln2_lo);
-        let w = a;
-        self.fmadd(w, kd, ln2_hi, logc_hi);
-        let hi = c;
-        self.fop(Add, hi, w, r);
-        let lo = a;
-        self.fop(Sub, lo, w, hi);
-        self.fop(Add, lo, lo, r);
-        let k_ln2_lo_plus_logc_lo = f;
-        self.fmadd(k_ln2_lo_plus_logc_lo, kd, ln2_lo, logc_lo);
-        self.fop(Add, lo, lo, k_ln2_lo_plus_logc_lo);
-        let poly_and_minus_half = [D0, D2, D4, D6];
-        for (i, r) in poly_and_minus_half.into_iter().enumerate() {
-            self.ldp(r, r + 1, CONSTS, k(LN_K_POLY + 2 * i));
-        }
-        let [a0, a1, a2, a3, a4, a5, a6, minus_half] = [D0, D1, D2, D3, D4, D5, D6, D7];
-        let q01 = b;
-        self.fmadd(q01, r, a1, a0);
-        let q23 = d;
-        self.fmadd(q23, r, a3, a2);
-        let r2 = f;
-        let q03 = b;
-        self.square_and_madd(r2, r, q03, q23, q01);
-        let q45 = d;
-        self.fmadd(q45, r, a5, a4);
-        let q46 = d;
-        self.fmadd(q46, r2, a6, q45);
-        let r4 = D0;
-        let poly = b;
-        self.square_and_madd(r4, r2, poly, q46, q03);
-        let t = a;
-        self.fmadd(t, r2, minus_half, lo);
-        let r3 = f;
-        self.fop(Mul, r3, r2, r);
-        self.fmadd(t, r3, poly, t);
-        self.fop(Add, d, t, hi);
-        let (floor, at_floor, infinity) = (D0, D1, D2);
-        self.ldp(floor, at_floor, CONSTS, k(LN_K_GUARDS));
-        self.ldst_imm(LDR_D_IMM, infinity, CONSTS, k(LN_K_GUARDS + 2));
-        self.fcmp(x, infinity);
-        self.fcsel(d, x, d, COND_PL_NOT_LT);
-
-        self.fcmp(x, floor);
-        self.fcsel(d, at_floor, d, COND_LS_LE);
     }
 
     fn add_base_off(&mut self, xd: u32, base: u32, off: usize) {
@@ -589,7 +439,118 @@ impl A64 {
     }
 }
 
-const CONSTS: u32 = 11;
+impl ExpLnBackend for A64 {
+    type Val = u8;
+    type Reg = u8;
+    type GuardSkip = ();
+
+    fn bin(&mut self, op: ExpLnOp, d: u8, a: u8, b: ExpLnArg<u8>) -> u8 {
+        let op = match op {
+            ExpLnOp::Add => Arith::Add,
+            ExpLnOp::Sub => Arith::Sub,
+            ExpLnOp::Mul => Arith::Mul,
+        };
+        let b = match b {
+            ExpLnArg::V(r) => r,
+            ExpLnArg::C(c) => {
+                self.fconst(D0 as u8, c);
+                D0 as u8
+            }
+        };
+        self.arith(op, d, a, b);
+        d
+    }
+    fn madd(&mut self, d: u8, a: u8, b: ExpLnArg<u8>, c: ExpLnArg<u8>) -> u8 {
+        let b = match b {
+            ExpLnArg::V(r) => r as u32,
+            ExpLnArg::C(v) => {
+                self.fconst(D0 as u8, v);
+                D0
+            }
+        };
+        let c = match c {
+            ExpLnArg::V(r) => r as u32,
+            ExpLnArg::C(v) => {
+                self.fconst(D1 as u8, v);
+                D1
+            }
+        };
+        self.fmadd(d as u32, a as u32, b, c);
+        d
+    }
+    fn exp_table_scale(&mut self, t: u8, tail: u8, scale: u8, _tmp1: u8, _tmp2: u8) -> (u8, u8) {
+        let ki = G0;
+        self.bits_of(ki, t as u32);
+        let row = G1;
+        self.ubfx(row, ki, 0, EXP_TABLE_BITS);
+        self.mov_imm(G2, EXP_TABLE.as_ptr() as u64);
+        self.add_lsl(row, G2, row, EXP_ROW_SHIFT);
+        self.ldp(tail as u32, scale as u32, row, 0);
+        self.lsl(ki, ki, EXP_SHIFT);
+        self.bits_of(G2, scale as u32);
+        self.add_lsl(G2, G2, ki, 0);
+        self.float_of(scale as u32, G2);
+        (tail, scale)
+    }
+    fn ln_table_reduce(
+        &mut self,
+        x: u8,
+        [kd, z, invc, c_row, logc_hi, logc_lo]: [u8; 6],
+    ) -> [u8; 6] {
+        let ix = G0;
+        self.bits_of(ix, x as u32);
+        let tmp = G1;
+        self.mov_imm(tmp, LN_OFF);
+        self.sub_x(tmp, ix, tmp);
+        let k_int = G2;
+        self.bfm(true, k_int, tmp, F64_FRAC_BITS, u64::BITS - 1);
+        self.w(SCVTF_D_FROM_X | (k_int << 5) | kd as u32);
+        self.lsl(G2, k_int, F64_FRAC_BITS);
+        self.sub_x(G2, ix, G2);
+        self.float_of(z as u32, G2);
+        let row = G2;
+        self.ubfx(row, tmp, LN_SHIFT, LN_TABLE_BITS);
+        self.mov_imm(G3, LN_TABLE.as_ptr() as u64);
+        self.add_lsl(row, G3, row, LN_ROW_SHIFT);
+        self.ldp(invc as u32, c_row as u32, row, 0);
+        self.ldp(logc_hi as u32, logc_lo as u32, row, 2 * F64_BYTES);
+        [kd, z, invc, c_row, logc_hi, logc_lo]
+    }
+    fn begin_exp_guards(&mut self, _x: u8) {}
+    fn end_exp_guards(&mut self, (): ()) {}
+    fn guard(&mut self, d: u8, v: u8, x: u8, g: ExpLnGuard<u8>) -> u8 {
+        match g {
+            ExpLnGuard::ZeroIfLt(c) => {
+                self.fconst(D0 as u8, c);
+                self.float_of(D1, XZR);
+                self.fcmp(x as u32, D0);
+                self.fcsel(d as u32, D1, v as u32, COND_MI_LT);
+            }
+            ExpLnGuard::XIfNan => {
+                self.fcmp(x as u32, x as u32);
+                self.fcsel(d as u32, x as u32, v as u32, COND_VS_UNORDERED);
+            }
+            ExpLnGuard::IfGt(c, t) => {
+                self.fconst(D0 as u8, c);
+                self.fcmp(x as u32, D0);
+                self.fcsel(d as u32, t as u32, v as u32, COND_GT);
+            }
+            ExpLnGuard::XIfNlt(c) => {
+                self.fconst(D0 as u8, c);
+                self.fcmp(x as u32, D0);
+                self.fcsel(d as u32, x as u32, v as u32, COND_PL_NOT_LT);
+            }
+            ExpLnGuard::CIfLe(c, repl) => {
+                self.fconst(D0 as u8, c);
+                self.fconst(D1 as u8, repl);
+                self.fcmp(x as u32, D0);
+                self.fcsel(d as u32, D1, v as u32, COND_LS_LE);
+            }
+        }
+        d
+    }
+}
+
 const G0: u32 = 12;
 const G1: u32 = 13;
 const G2: u32 = 14;
@@ -599,48 +560,6 @@ const EXP_ROW_VALUES: usize = 2;
 const LN_ROW_VALUES: usize = 4;
 const EXP_ROW_SHIFT: u32 = (EXP_ROW_VALUES * F64_BYTES).trailing_zeros();
 const LN_ROW_SHIFT: u32 = (LN_ROW_VALUES * F64_BYTES).trailing_zeros();
-
-static EXP_K: [f64; 14] = [
-    EXP_INV_LN2_N,
-    MAGIC,
-    -EXP_LN2_HI_N,
-    -EXP_LN2_LO_N,
-    EXP_POLY[0],
-    EXP_POLY[1],
-    EXP_POLY[2],
-    EXP_POLY[3],
-    EXP_UNBIAS,
-    0.0,
-    EXP_UNDERFLOW,
-    EXP_LIMIT,
-    EXP_AT_LIMIT,
-    1.0,
-];
-const EXP_K_INV: usize = 0;
-const EXP_K_HI: usize = 2;
-const EXP_K_POLY: usize = 4;
-const EXP_K_UNBIAS: usize = 8;
-const EXP_K_GUARDS: usize = 10;
-
-static LN_K: [f64; 14] = [
-    LN_LN2_HI,
-    LN_LN2_LO,
-    LN_POLY[0],
-    LN_POLY[1],
-    LN_POLY[2],
-    LN_POLY[3],
-    LN_POLY[4],
-    LN_POLY[5],
-    LN_POLY[6],
-    -0.5,
-    LN_FLOOR,
-    LN_AT_FLOOR,
-    f64::INFINITY,
-    0.0,
-];
-const LN_K_LN2: usize = 0;
-const LN_K_POLY: usize = 2;
-const LN_K_GUARDS: usize = 10;
 
 impl Isa for A64 {
     const LANES: usize = 1;
@@ -689,12 +608,6 @@ impl Isa for A64 {
     }
     fn store(&mut self, r: u8, base: Base, off: usize) {
         self.load_or_store(true, r, base, off);
-    }
-    fn load_lane(&mut self, r: u8, base: Base, off: usize) {
-        self.load(r, base, off);
-    }
-    fn store_lane(&mut self, r: u8, base: Base, off: usize) {
-        self.store(r, base, off);
     }
     fn fconst(&mut self, r: u8, v: f64) {
         self.touch_d(r);
@@ -795,15 +708,8 @@ impl Isa for A64 {
     }
     fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]) {
         self.touch_d(d);
-        for r in t {
-            self.touch_d(r);
-        }
-        let t = t.map(u32::from);
-        if ln {
-            self.ln_inline(d as u32, x as u32, t);
-        } else {
-            self.exp_inline(d as u32, x as u32, t);
-        }
+        t.into_iter().for_each(|r| self.touch_d(r));
+        emit_exp_ln::<_, true>(self, ln, x, d, t, D2 as u8);
     }
 
     fn call(&mut self, addr: *const (), args: &[Arg]) {

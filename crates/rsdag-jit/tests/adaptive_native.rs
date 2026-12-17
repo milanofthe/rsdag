@@ -1,17 +1,17 @@
-//! The adaptive program is the interpreter's result, bit for bit, whichever
-//! rung serves a call: across region flips, parameter changes between
-//! episodes, and the native code landing in the middle of an episode.
+//! Adaptive compilation, choice-specialized native bodies, and per-binding
+//! parameter variants: every rung agrees with the interpreter bit for bit,
+//! including background compilation, option keying, cross-backend state
+//! sharing, and steady-state allocation freedom.
 
-#[path = "../../rsdag-tape/tests/common/mod.rs"]
-mod common;
-use common::same;
+#[path = "../../rsdag-tape/tests/param_variants.rs"]
+mod variants;
 
-use rsdag_graph::{Graph, F64};
-use rsdag_graph::{OutputRole, ParamRole, Scope};
-use rsdag_synth::{build, inputs, Rng, Spec, Vocabulary};
-use rsdag_tape::Program;
-use rsdag_tape::Tape;
-use rsdag_tape::{Adaptive, Policy};
+use rsdag_graph::{Graph, Node, OutputRole, ParamRole, Scope, SymbolId, F64};
+use rsdag_jit::{Batch, Lanes, NativeTape, Options, CHUNK_OPS};
+use rsdag_synth::{build, inputs as synth_inputs, Rng, Spec, Vocabulary};
+use rsdag_tape::{Adaptive, Policy, Program, Tape};
+use variants::common::{choice_device, choice_tape, circuit as make_circuit, identical, same};
+use variants::{circuit, inputs as variant_inputs, main_phase_allocations, variant_of};
 
 fn program(seed: u64) -> (Tape, Vec<f64>, Vec<bool>) {
     let mut g: Graph<F64> = Graph::new();
@@ -22,10 +22,9 @@ fn program(seed: u64) -> (Tape, Vec<f64>, Vec<bool>) {
         .vocab(Vocabulary::Full)
         .width(14)
         .selects(2);
-
     let (roots, syms) = build(&mut g, &mut spec);
     let pure: Vec<bool> = (0..syms.len()).map(|k| k % 3 == 0).collect();
-    let ins = inputs(&mut spec.rng(), syms.len());
+    let ins = synth_inputs(&mut spec.rng(), syms.len());
     (
         Tape::compile_split(&g, &roots, &syms, &pure, &rsdag_tape::Cache::new()),
         ins,
@@ -117,7 +116,6 @@ fn without_the_jit_it_stays_interpreted_and_correct() {
 
 #[test]
 fn a_pass_dearer_than_the_compile_waits_for_it() {
-    use rsdag_graph::{Node, SymbolId};
     let mut g: Graph<F64> = Graph::new();
     let x = g.sym("x");
     let Node::Symbol(xs) = *g.node(x) else {
@@ -213,4 +211,280 @@ fn adaptive_and_session_into_match_vec_paths_with_native_code() {
     }
     rspool::background::drain();
     assert!(a.stats().native, "native code landed during *_into calls");
+}
+
+#[test]
+fn native_bodies_specialized_over_their_choices_are_the_full_bodies() {
+    let build_choice = |n: usize, choices: bool| -> (Tape, Vec<f64>) {
+        let c = make_circuit(n, |g| choice_device(g, true), &["p"]);
+        let ins = (0..n)
+            .flat_map(|i| [0.7 + 0.2 * i as f64 / n as f64, 0.6 + 0.001 * i as f64])
+            .collect();
+        (choice_tape(&c, choices), ins)
+    };
+    for lanes in [Lanes::Never, Lanes::Always] {
+        for n in [5usize, 64] {
+            for background in [false, true] {
+                let (spec, mut ins) = build_choice(n, true);
+                let (plain, _) = build_choice(n, false);
+                let opts = Options {
+                    background,
+                    lanes,
+                    ..Options::default()
+                };
+                let native = NativeTape::compile_opts(&spec, &opts, &[]).expect("native code");
+                let (mut wn, mut wp) = (Vec::new(), Vec::new());
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                native.eval_prolog(&ins, &mut wn);
+                plain.eval_prolog(&ins, &mut wp);
+                for k in 0..80 {
+                    for i in 0..n {
+                        ins[2 * i] += 0.004 * if i % 2 == 0 { 1.0 } else { -1.0 };
+                    }
+                    native.eval_main(&ins, &mut wn, &mut got);
+                    plain.eval_main(&ins, &mut wp, &mut want);
+                    assert!(
+                        same(&got, &want),
+                        "{n} instances, step {k}, {lanes:?}, background {background}"
+                    );
+                    if background && k % 20 == 0 {
+                        rspool::background::drain();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn variants_run_natively() {
+    for n in [1usize, 12] {
+        let c = circuit(n);
+        let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+        let native = NativeTape::compile(&tape).expect("native");
+        let (mut w, mut want) = (Vec::new(), Vec::new());
+        let (mut nw, mut got) = (Vec::new(), Vec::new());
+        for binding in [0u32, 0b1010_0101, 0xff, 0] {
+            native.eval_prolog(&variant_inputs(n, 0.0, binding), &mut nw);
+            for t in [0.0, 0.5] {
+                let ins = variant_inputs(n, t, binding);
+                tape.eval(&ins, &mut w, &mut want);
+                native.eval_main(&ins, &mut nw, &mut got);
+                assert!(
+                    identical(&got, &want),
+                    "{n} at {binding:#x}, t = {t}, full body"
+                );
+            }
+            for _ in 0..3 {
+                rspool::background::drain();
+                native.eval_prolog(&variant_inputs(n, 0.0, binding), &mut nw);
+            }
+            for t in [0.0, 0.5, -1.25] {
+                let ins = variant_inputs(n, t, binding);
+                tape.eval(&ins, &mut w, &mut want);
+                native.eval_main(&ins, &mut nw, &mut got);
+                assert!(identical(&got, &want), "{n} at {binding:#x}, t = {t}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_episode_takes_the_variants_that_land_after_its_prolog() {
+    let n = 12;
+    let c = circuit(n);
+    let reference =
+        Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let s = tape.state_len();
+    let policy = Policy {
+        jit: true,
+        kick_after: 1,
+        choices: rsdag_tape::ChoicePolicy {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Policy::default()
+    };
+    let program = Adaptive::new(tape, policy, Some(rsdag_jit::compiler()));
+    let binding = 0b1010_0101;
+    let (mut w, mut want) = (Vec::new(), Vec::new());
+    let (mut aw, mut got) = (Vec::new(), Vec::new());
+    let mut ep = program.eval_prolog(&variant_inputs(n, 0.0, binding), &mut aw);
+    let full = aw[..s].to_vec();
+    for k in 0..8 {
+        rspool::background::drain();
+        let ins = variant_inputs(n, 0.25 * k as f64, binding);
+        reference.eval(&ins, &mut w, &mut want);
+        program.eval_main(&mut ep, &ins, &mut aw, &mut got);
+        assert!(identical(&got, &want), "pass {k}");
+    }
+    assert!(program.native().is_some(), "the native code landed");
+    assert!(program.tape().forms_epoch() > 0, "the variants landed");
+    assert!(
+        !identical(&aw[..s], &full),
+        "the episode laid its state out again, on the variants"
+    );
+}
+
+#[test]
+fn a_native_prolog_builds_its_variant_without_the_background() {
+    let n = 12;
+    let c = circuit(n);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let opts = Options {
+        background: false,
+        ..Options::default()
+    };
+    let native = NativeTape::compile_opts(&tape, &opts, &[]).expect("native");
+    let body = native.bundles()[0].clone();
+    assert_ne!(variant_of(body.as_ref(), &[0.4, 2.0]), 0.0);
+    let (mut w, mut want) = (Vec::new(), Vec::new());
+    let (mut nw, mut got) = (Vec::new(), Vec::new());
+    for binding in [0u32, 0b0110_1001] {
+        native.eval_prolog(&variant_inputs(n, 0.0, binding), &mut nw);
+        let ins = variant_inputs(n, 0.5, binding);
+        tape.eval(&ins, &mut w, &mut want);
+        native.eval_main(&ins, &mut nw, &mut got);
+        assert!(identical(&got, &want), "at {binding:#x}");
+    }
+}
+
+#[test]
+fn programs_compiled_with_other_options_run_other_forms_of_a_body() {
+    let c = circuit(1);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let base = Options::default();
+    let options = [
+        base,
+        Options {
+            chunk_ops: CHUNK_OPS | 1 << 29,
+            background: false,
+            ..base
+        },
+        Options {
+            chunk_ops: CHUNK_OPS | 1 << 30,
+            ..base
+        },
+        Options {
+            batch: Batch::Parallel,
+            ..base
+        },
+        Options {
+            lanes: Lanes::Always,
+            ..base
+        },
+        Options {
+            lanes: Lanes::Never,
+            ..base
+        },
+        Options {
+            background: false,
+            ..base
+        },
+    ];
+    let form = |opts: &Options| {
+        NativeTape::compile_opts(&tape, opts, &[])
+            .expect("native")
+            .bundles()[0]
+            .clone()
+    };
+    let forms: Vec<_> = options.iter().map(|o| (o, form(o))).collect();
+    assert!(
+        std::sync::Arc::ptr_eq(&forms[0].1, &form(&base)),
+        "the same options find the same form"
+    );
+    for (k, (a, fa)) in forms.iter().enumerate() {
+        for (b, fb) in &forms[k + 1..] {
+            assert!(
+                !std::sync::Arc::ptr_eq(fa, fb),
+                "{a:?} and {b:?} share a form"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_prolog_of_one_backend_serves_the_main_phase_of_the_other() {
+    let n = 12;
+    let c = circuit(n);
+    let tape = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let native = NativeTape::compile(&tape).expect("native");
+    let s = tape.state_len();
+    let (mut w, mut want) = (Vec::new(), Vec::new());
+    let mut got = Vec::new();
+    for binding in [0x3cu32, 0xc3] {
+        let ins = variant_inputs(n, 0.75, binding);
+        tape.eval(&ins, &mut w, &mut want);
+        let mut iw = vec![0.0; tape.work_len()];
+        tape.eval_prolog_into(&variant_inputs(n, 0.0, binding), &mut iw);
+        let mut nw = Vec::new();
+        native.eval_prolog(&variant_inputs(n, 0.0, binding ^ 0xff), &mut nw);
+        nw[..s].copy_from_slice(&iw[..s]);
+        native.eval_main(&ins, &mut nw, &mut got);
+        assert!(identical(&got, &want), "interpreter prolog, native main");
+        native.eval_prolog(&variant_inputs(n, 0.0, binding), &mut nw);
+        let mut iw2 = vec![f64::NAN; tape.work_len()];
+        iw2[..s].copy_from_slice(&nw[..s]);
+        let mut o = vec![0.0; tape.out_len()];
+        tape.eval_main_into(&ins, &mut iw2, &mut o);
+        assert!(identical(&o, &want), "native prolog, interpreter main");
+    }
+}
+
+#[test]
+fn the_native_main_phase_of_a_binding_does_not_allocate() {
+    let native =
+        |t: Tape| -> Box<dyn Program> { Box::new(NativeTape::compile(&t).expect("native")) };
+    assert_eq!(main_phase_allocations(native, rspool::background::drain), 0);
+}
+
+#[test]
+fn variant_body_runs_natively_in_whole_phase_and_steady_state_prolog_allocates_nothing() {
+    let n = 12;
+    let c = circuit(n);
+    let whole_tape = Tape::compile(&c.g, &c.roots, &c.syms, &rsdag_tape::Cache::new());
+    assert!(
+        variants::runs_variants(&whole_tape.bundles()[0]),
+        "the body with selects is a VariantBody"
+    );
+    let whole_native = NativeTape::compile(&whole_tape).expect("native whole");
+    let body = &whole_native.bundles()[0];
+    assert_eq!(
+        body.rate().ns_per_op(),
+        f64::from(rsdag_tape::constants::NATIVE_NS_PER_OP),
+        "VariantBody must report native rate"
+    );
+    assert!(
+        body.batch_lanes() <= 4,
+        "VariantBody must report native batch_lanes (<= 4), got {}",
+        body.batch_lanes()
+    );
+    let ins = variant_inputs(n, 0.5, 0b1010_0101);
+    let (mut iw, mut want) = (Vec::new(), Vec::new());
+    let (mut nw, mut got) = (Vec::new(), Vec::new());
+    whole_tape.eval(&ins, &mut iw, &mut want);
+    whole_native.eval(&ins, &mut nw, &mut got);
+    assert!(identical(&got, &want), "Phase::Whole native vs interpreter");
+
+    let split_tape =
+        Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let opts = Options {
+        background: false,
+        ..Options::default()
+    };
+    let split_native = NativeTape::compile_opts(&split_tape, &opts, &[]).expect("native split");
+    let mut sw = vec![0.0; split_native.work_len()];
+    let mut so = vec![0.0; split_native.out_len()];
+    let prolog_allocs = variants::common::allocs::after_a_warm_up(20, || {
+        split_native.eval_prolog_into(&ins, &mut sw)
+    });
+    assert_eq!(
+        prolog_allocs, 0,
+        "steady-state VariantBody prolog allocated"
+    );
+    let main_allocs = variants::common::allocs::after_a_warm_up(20, || {
+        split_native.eval_main_into(&ins, &mut sw, &mut so)
+    });
+    assert_eq!(main_allocs, 0, "steady-state VariantBody main allocated");
 }

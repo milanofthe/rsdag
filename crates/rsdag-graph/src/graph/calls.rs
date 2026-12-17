@@ -482,6 +482,18 @@ impl<K: Field> Graph<K> {
                     .collect();
                 return crate::transform::substitute(self, &[e], &bind)[0];
             }
+            Output::Expr(e)
+                if matches!(
+                    func.output_roles()[out as usize],
+                    OutputRole::Derivative { .. }
+                ) =>
+            {
+                if let Node::Symbol(s) = *self.node(e) {
+                    if let Some(p) = func.param_index(s) {
+                        return self.site_operand(f, ctx, l, p);
+                    }
+                }
+            }
             _ => {}
         }
         let o = self.output_in(f, out, ctx);
@@ -520,7 +532,6 @@ impl<K: Field> Graph<K> {
         let func = &self.funcs[f.0 as usize];
         if let Output::Expr(e) = func.outputs()[out as usize] {
             let missing: Vec<u32> = (params.iter().copied())
-                .filter(|&p| self.is_model_param(f, p))
                 .filter(|&p| func.derivative(out, p).is_none())
                 .collect();
             if missing.len() >= crate::autodiff::REVERSE_MIN_TOUCHED {

@@ -37,3 +37,8 @@ pub(crate) const INDEX_TABLE_MIN_CAP: usize = 16;
 /// and memory only.
 pub(crate) const INDEX_TABLE_LOAD_NUM: usize = 7;
 pub(crate) const INDEX_TABLE_LOAD_DEN: usize = 8;
+
+/// Minimum parameter count at which [`crate::Function`] builds a hash map for
+/// formal-parameter lookup instead of scanning its parameter slice linearly.
+/// The value affects time and memory only.
+pub(crate) const PARAM_INDEX_MIN_LEN: usize = 16;

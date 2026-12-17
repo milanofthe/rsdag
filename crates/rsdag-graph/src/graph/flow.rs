@@ -227,6 +227,11 @@ impl Cone {
         self.at.get(e).expect("a node of the cone") as usize
     }
 
+    #[inline]
+    pub(crate) fn try_pos(&self, e: ExprId) -> Option<usize> {
+        self.at.get(e).map(|p| p as usize)
+    }
+
     pub(crate) fn in_arena_order(mut self) -> Cone {
         self.nodes.sort_unstable();
         for (k, &e) in self.nodes.iter().enumerate() {
@@ -453,7 +458,8 @@ impl<K: Field> Graph<K> {
         }
         let index: HashMap<SymbolId, u32> = moving
             .iter()
-            .map(|&p| (self.operand_symbol(f, p), p))
+            .enumerate()
+            .map(|(k, &p)| (self.operand_symbol(f, p), k as u32))
             .collect();
         let exprs: Vec<ExprId> = outputs[done..]
             .iter()
@@ -464,16 +470,20 @@ impl<K: Field> Graph<K> {
             .collect();
         let found = (!moving.is_empty() && !exprs.is_empty()).then(|| {
             self.flow(&exprs, through, |n| match *n {
-                Node::Symbol(s) => index.get(&s).map_or(Set::bottom(), |&p| Set::one(p)),
+                Node::Symbol(s) => index.get(&s).map_or(Set::bottom(), |&k| Set::one(k)),
                 _ => Set::bottom(),
             })
         });
         let fresh = outputs[done..].iter().map(|o| match *o {
             Output::Zero => Arc::from([]),
             Output::Slot(_) => Arc::from(moving),
-            Output::Expr(e) => found
-                .as_ref()
-                .map_or(Arc::from([]), |fl| fl.get(e).iter().collect()),
+            Output::Expr(e) => found.as_ref().map_or(Arc::from([]), |fl| {
+                let mut cols: Vec<u32> = fl.get(e).iter().map(|k| moving[k as usize]).collect();
+                if !moving.is_sorted() {
+                    cols.sort_unstable();
+                }
+                cols.into()
+            }),
         });
         let r: Arc<[Arc<[u32]>]> = known
             .iter()
