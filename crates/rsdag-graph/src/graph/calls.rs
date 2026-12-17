@@ -546,7 +546,7 @@ impl<K: Field> Graph<K> {
             return g;
         }
         let func = &self.funcs[f.0 as usize];
-        let name = format!("{}#vjp{}", func.name(), self.vjps.len());
+        let name = vjp_function_name(func.name(), outs, params);
         let mut formal = func.params().to_vec();
         let mut roles = func.param_roles().to_vec();
         let exprs: Vec<Option<ExprId>> = (outs.iter())
@@ -609,11 +609,11 @@ impl<K: Field> Graph<K> {
             return;
         }
         let deps = self.deps(f);
-        let Some(&j) = deps.column_of_param.get(&param) else {
+        let Some(j) = deps.column_of(param) else {
             return;
         };
         let func = &self.funcs[f.0 as usize];
-        let roots: Vec<(u32, ExprId)> = (deps.outputs_reading_column[j as usize].iter())
+        let roots: Vec<(u32, ExprId)> = (deps.outputs_reading(j).iter())
             .filter(|&&o| func.derivative(o, param).is_none())
             .filter_map(|&o| match func.outputs()[o as usize] {
                 Output::Expr(e) => Some((o, e)),
@@ -626,9 +626,7 @@ impl<K: Field> Graph<K> {
         let wrt = self.operand_symbol(f, param);
         let exprs: Vec<ExprId> = roots.iter().map(|&(_, e)| e).collect();
         let mut memo = NodeTable::new(self.len());
-        let moves = |c: ExprId| {
-            (deps.columns_read_by_node.get(&c)).is_some_and(|s| s.binary_search(&j).is_ok())
-        };
+        let moves = |c: ExprId| deps.node_reads_column(c, j);
         let mut calls = crate::autodiff::CallOperands::new(&moves);
         let ds = crate::autodiff::forward(self, &exprs, wrt, &mut memo, &moves, &mut calls);
         for (&(o, _), d) in roots.iter().zip(ds) {
@@ -661,21 +659,54 @@ impl<K: Field> Graph<K> {
             Node::Symbol(s) => col.get(&s).map_or(Set::bottom(), |&c| Set::one(c)),
             _ => Set::bottom(),
         });
-        let mut by_col = vec![Vec::new(); n];
-        for &(k, e) in &outs {
+        let mut counts = vec![0u32; n];
+        for &(_, e) in &outs {
             for c in flow.get(e).iter() {
-                by_col[c as usize].push(k);
+                counts[c as usize] += 1;
             }
         }
+        let mut col_out_offsets = Vec::with_capacity(n + 1);
+        let mut total_outs = 0u32;
+        col_out_offsets.push(0);
+        for &cnt in &counts {
+            total_outs += cnt;
+            col_out_offsets.push(total_outs);
+        }
+        let mut col_outs = vec![0u32; total_outs as usize];
+        let mut cursor = col_out_offsets[..n].to_vec();
+        for &(k, e) in &outs {
+            for c in flow.get(e).iter() {
+                let pos = cursor[c as usize] as usize;
+                col_outs[pos] = k;
+                cursor[c as usize] += 1;
+            }
+        }
+        let mut column_of_param = vec![NO_ENTRY; func.params().len()];
+        for (c, &p) in params.iter().enumerate() {
+            column_of_param[p as usize] = c as u32;
+        }
+        let mut node_ids = Vec::new();
+        let mut node_offsets = vec![0u32];
+        let mut node_cols = Vec::new();
+        for (e, v) in flow.iter() {
+            if !v.is_bottom() {
+                node_ids.push(e);
+                node_cols.extend(v.iter());
+                node_offsets.push(node_cols.len() as u32);
+            }
+        }
+        let mut node_index = table::IndexTable::with_capacity(node_ids.len());
+        for (idx, &e) in node_ids.iter().enumerate() {
+            node_index.insert_unique(table::fx_hash(&e), idx as u32);
+        }
         let deps = Arc::new(Deps {
-            column_of_param: (params.iter().enumerate())
-                .map(|(c, &p)| (p, c as u32))
-                .collect(),
-            columns_read_by_node: (flow.iter())
-                .filter(|(_, v)| !v.is_bottom())
-                .map(|(e, v)| (e, v.iter().collect()))
-                .collect(),
-            outputs_reading_column: by_col,
+            column_of_param: column_of_param.into(),
+            node_index,
+            node_ids: node_ids.into(),
+            node_offsets: node_offsets.into(),
+            node_cols: node_cols.into(),
+            col_out_offsets: col_out_offsets.into(),
+            col_outs: col_outs.into(),
         });
         *func.deps.lock().unwrap() = Some(deps.clone());
         deps
@@ -861,8 +892,63 @@ impl<K: Field> Resite<K> for Inline<'_, K> {
     }
 }
 
+fn vjp_function_name(base: &str, outs: &[u32], params: &[u32]) -> String {
+    use crate::node::shape::mix;
+    let (mut h0, mut h1) = (0u64, 1u64);
+    h0 = mix(h0, outs.len() as u64);
+    h1 = mix(h1, params.len() as u64);
+    for &o in outs {
+        h0 = mix(h0, o as u64);
+        h1 = mix(h1, (o as u64).wrapping_add(1));
+    }
+    h0 = mix(h0, params.len() as u64);
+    h1 = mix(h1, outs.len() as u64);
+    for &p in params {
+        h0 = mix(h0, p as u64);
+        h1 = mix(h1, (p as u64).wrapping_add(1));
+    }
+    format!("{base}#vjp_{h0:016x}{h1:016x}")
+}
+
 pub(crate) struct Deps {
-    column_of_param: HashMap<u32, u32>,
-    columns_read_by_node: HashMap<ExprId, Box<[u32]>>,
-    outputs_reading_column: Vec<Vec<u32>>,
+    column_of_param: Box<[u32]>,
+    node_index: table::IndexTable<u32>,
+    node_ids: Box<[ExprId]>,
+    node_offsets: Box<[u32]>,
+    node_cols: Box<[u32]>,
+    col_out_offsets: Box<[u32]>,
+    col_outs: Box<[u32]>,
+}
+
+impl Deps {
+    #[inline]
+    fn column_of(&self, param: u32) -> Option<u32> {
+        self.column_of_param
+            .get(param as usize)
+            .copied()
+            .filter(|&c| c != NO_ENTRY)
+    }
+
+    #[inline]
+    fn outputs_reading(&self, col: u32) -> &[u32] {
+        let c = col as usize;
+        let start = self.col_out_offsets[c] as usize;
+        let end = self.col_out_offsets[c + 1] as usize;
+        &self.col_outs[start..end]
+    }
+
+    #[inline]
+    fn node_reads_column(&self, node: ExprId, col: u32) -> bool {
+        let hash = table::fx_hash(&node);
+        let Some(idx) = self
+            .node_index
+            .find(hash, |idx| self.node_ids[idx as usize] == node)
+        else {
+            return false;
+        };
+        let i = idx as usize;
+        let start = self.node_offsets[i] as usize;
+        let end = self.node_offsets[i + 1] as usize;
+        self.node_cols[start..end].binary_search(&col).is_ok()
+    }
 }

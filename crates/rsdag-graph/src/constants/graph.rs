@@ -26,3 +26,14 @@ pub(crate) const CBRT_DEGREE: i64 = 3;
 /// The size of a [`Node`](crate::node::Node) in bytes, which `node.rs`
 /// asserts.
 pub(crate) const NODE_BYTES: usize = 16;
+
+/// Initial power-of-two bucket count for open-addressed arena index tables
+/// ([`crate::graph::table::IndexTable`]). The value affects time and memory
+/// only.
+pub(crate) const INDEX_TABLE_MIN_CAP: usize = 16;
+
+/// Numerator and denominator of the maximum load factor (`7 / 8 = 0.875`) for
+/// open-addressed arena index tables before doubling. The values affect time
+/// and memory only.
+pub(crate) const INDEX_TABLE_LOAD_NUM: usize = 7;
+pub(crate) const INDEX_TABLE_LOAD_DEN: usize = 8;

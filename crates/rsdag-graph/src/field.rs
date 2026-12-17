@@ -45,6 +45,15 @@ pub trait Field: Clone + PartialEq + Eq + Hash + std::fmt::Debug + Send + Sync +
     fn is_exact() -> bool;
     /// Ordering of two constants (`None` only for NaN in a floating field).
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering>;
+    /// A deterministic total order on constants, independent of arena ids.
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.partial_cmp(other).unwrap_or_else(|| {
+            self.partial_cmp(self)
+                .is_some()
+                .cmp(&other.partial_cmp(other).is_some())
+                .then_with(|| self.stable_hash().cmp(&other.stable_hash()))
+        })
+    }
     /// Exact textual form for the printer (`3/2`, `-7`, `0.1`).
     fn render(&self) -> String;
     /// A hash of the value that is the same on every platform and in every
@@ -101,6 +110,9 @@ impl Field for BigRational {
     }
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(Ord::cmp(self, other))
+    }
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        Ord::cmp(self, other)
     }
     fn render(&self) -> String {
         if One::is_one(self.denom()) {
@@ -251,6 +263,9 @@ impl Field for F64 {
     }
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         self.0.partial_cmp(&other.0)
+    }
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
     }
     fn render(&self) -> String {
         format!("{:?}", self.0)
