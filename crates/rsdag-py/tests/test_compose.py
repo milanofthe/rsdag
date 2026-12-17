@@ -51,3 +51,33 @@ def test_a_program_of_arrays_composes_elementwise():
     norm2 = rsdag.jit(lambda v: [v[0] * v[0] + v[1] * v[1]])
     f = rsdag.jit(lambda x: [norm2(x[0:2])[0], norm2(x[2:4])[0]])
     assert np.allclose(f(X[:4]), [X[0] ** 2 + X[1] ** 2, X[2] ** 2 + X[3] ** 2])
+
+
+def test_direct_and_composed_calls_share_one_compiled_program():
+    traces = []
+
+    def body(a, b):
+        traces.append((a, b))
+        return [a * b, np.sin(a)]
+
+    fn = rsdag.jit(body)
+    assert fn(0.5, 2.0).tolist() == [1.0, np.sin(0.5)]
+    assert len(traces) == 1
+
+    outer = rsdag.jit(lambda x: [fn(x[0], x[1])[0] + fn(x[1], x[0])[1]])
+    assert outer(np.array([0.5, 2.0])).tolist() == [1.0 + np.sin(2.0)]
+    assert len(traces) == 1
+
+    traces_rev = []
+
+    def body_rev(v):
+        traces_rev.append(v)
+        return v[0] * v[1] + 1.0
+
+    fn_rev = rsdag.jit(body_rev)
+    outer_rev = rsdag.jit(lambda x: fn_rev(x[:2]) + fn_rev(x[2:]))
+    assert outer_rev(np.array([2.0, 3.0, 4.0, 5.0])) == 28.0
+    assert len(traces_rev) == 1
+    assert fn_rev(np.array([2.0, 3.0])) == 7.0
+    assert len(traces_rev) == 1
+    assert fn_rev.program(np.array([0.0, 0.0])) is fn_rev.program([1.0, 2.0])

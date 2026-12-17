@@ -33,9 +33,9 @@ use std::sync::{Arc, Mutex};
 use constants::{DEFAULT_THREADS, DETACH_OPS, REPR_NODES};
 use pyo3::basic::CompareOp;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyBufferError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyTuple};
 
 use rsdag_graph::{
     BinOp, CmpOp, Crossing, Elementary, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp,
@@ -614,7 +614,7 @@ impl Scope {
         self.inputs.len()
     }
     /// Close the scope over `outputs` into a program.
-    pub fn compile(&self, outputs: &Bound<'_, PyList>) -> PyResult<Program> {
+    pub fn compile(&self, outputs: &Bound<'_, PyAny>) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
         self.program(&ids)
     }
@@ -622,19 +622,19 @@ impl Scope {
     /// `len(outputs) * len(wrt)` outputs (row-major); `wrt` are input
     /// indices (all inputs when empty).
     #[pyo3(signature = (outputs, wrt = vec![]))]
-    pub fn jacobian(&self, outputs: &Bound<'_, PyList>, wrt: Vec<usize>) -> PyResult<Program> {
+    pub fn jacobian(&self, outputs: &Bound<'_, PyAny>, wrt: Vec<usize>) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
         let wrt = self.wrt_symbols(&wrt)?;
         let mut g = self.g.graph.borrow_mut();
         let zero = g.zero();
         let rows = rsdag_graph::sparse_jacobian(&mut g, &ids, &wrt);
-        let mut flat: Vec<ExprId> = Vec::with_capacity(ids.len() * wrt.len());
-        for row in rows {
-            let mut dense = vec![zero; wrt.len()];
+        let cols = wrt.len();
+        let mut flat = vec![zero; ids.len() * cols];
+        for (i, row) in rows.into_iter().enumerate() {
+            let dst = &mut flat[i * cols..(i + 1) * cols];
             for (j, e) in row {
-                dense[j] = e;
+                dst[j] = e;
             }
-            flat.extend(dense);
         }
         drop(g);
         self.program(&flat)
@@ -647,7 +647,7 @@ impl Scope {
     #[pyo3(signature = (outputs, wrt = vec![], *, include_values = false))]
     pub fn sparse_jacobian(
         &self,
-        outputs: &Bound<'_, PyList>,
+        outputs: &Bound<'_, PyAny>,
         wrt: Vec<usize>,
         include_values: bool,
     ) -> PyResult<Program> {
@@ -669,6 +669,9 @@ impl Scope {
     /// (reverse mode; all inputs when empty).
     #[pyo3(signature = (output, wrt = vec![]))]
     pub fn gradient(&self, output: &Tracer, wrt: Vec<usize>) -> PyResult<Program> {
+        if !Rc::ptr_eq(&output.g, &self.g) {
+            return Err(PyValueError::new_err("tracer from another scope"));
+        }
         let wrt = self.wrt_symbols(&wrt)?;
         let mut g = self.g.graph.borrow_mut();
         let grad = rsdag_graph::gradient(&mut g, output.id, &wrt);
@@ -727,9 +730,7 @@ impl Scope {
             .expect("a program takes every parameter of its scope");
         let g = self.g.graph.borrow();
         let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
-        let mut p = Program::new(tape, self.inputs.len(), roots.len());
-        p.symbolic = Some(symbolic);
-        Ok(p)
+        Ok(Program::new(tape, self.inputs.len(), roots.len(), symbolic))
     }
 
     fn wrt_symbols(&self, wrt: &[usize]) -> PyResult<Vec<SymbolId>> {
@@ -745,12 +746,16 @@ impl Scope {
             })
             .collect()
     }
-    fn output_ids(&self, outputs: &Bound<'_, PyList>) -> PyResult<Vec<ExprId>> {
-        outputs.iter().map(|o| self.output_id(&o)).collect()
+    fn output_ids(&self, outputs: &Bound<'_, PyAny>) -> PyResult<Vec<ExprId>> {
+        outputs.try_iter()?.map(|o| self.output_id(&o?)).collect()
     }
     fn output_id(&self, o: &Bound<'_, PyAny>) -> PyResult<ExprId> {
         if let Ok(t) = o.cast::<Tracer>() {
-            Ok(t.borrow().id)
+            let t = t.borrow();
+            if !Rc::ptr_eq(&t.g, &self.g) {
+                return Err(PyValueError::new_err("tracer from another scope"));
+            }
+            Ok(t.id)
         } else if let Ok(v) = o.extract::<f64>() {
             Ok(self.g.graph.borrow_mut().konst_f64(v))
         } else {
@@ -806,8 +811,10 @@ pub struct Program {
     native: std::sync::OnceLock<rsdag_jit::NativeTape>,
     n_in: usize,
     n_out: usize,
+    effective_ops: usize,
+    has_extern: bool,
     sparse_jacobian_pattern: Option<(Vec<usize>, Vec<usize>)>,
-    symbolic: Option<Arc<Symbolic>>,
+    symbolic: Arc<Symbolic>,
 }
 
 struct Symbolic {
@@ -920,57 +927,269 @@ struct Scratch {
     out: Vec<f64>,
 }
 
+fn buffers_disjoint(a: &PyBuffer<f64>, b: &PyBuffer<f64>) -> bool {
+    let (a_len, b_len) = (a.len_bytes(), b.len_bytes());
+    if a_len == 0 || b_len == 0 {
+        return true;
+    }
+    let a_start = a.buf_ptr() as usize;
+    let b_start = b.buf_ptr() as usize;
+    a_start
+        .checked_add(a_len)
+        .is_some_and(|a_end| a_end <= b_start)
+        || b_start
+            .checked_add(b_len)
+            .is_some_and(|b_end| b_end <= a_start)
+}
+
+fn buffer_aligned(buf: &PyBuffer<f64>) -> bool {
+    buf.item_count() == 0 || buf.buf_ptr().cast::<f64>().is_aligned()
+}
+
+unsafe fn buffer_slice(buf: &PyBuffer<f64>, len: usize) -> &[f64] {
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: caller ensures `buf` is a C-contiguous, aligned, native-endian
+    // `f64` buffer of length at least `len` with no concurrent mutation.
+    unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<f64>(), len) }
+}
+
+unsafe fn buffer_slice_mut(buf: &mut PyBuffer<f64>, len: usize) -> &mut [f64] {
+    if len == 0 {
+        return &mut [];
+    }
+    // SAFETY: caller ensures `buf` is a writable, C-contiguous, aligned,
+    // native-endian `f64` buffer of length at least `len` with exclusive access.
+    unsafe { std::slice::from_raw_parts_mut(buf.buf_ptr().cast::<f64>(), len) }
+}
+
 #[pyclass]
 struct Evaluation {
     program: Py<Program>,
     inputs: PyBuffer<f64>,
     out: PyBuffer<f64>,
-    scratch: Scratch,
+    count: usize,
+    direct: bool,
+    work: Vec<f64>,
+    ins: Vec<f64>,
+    out_buf: Vec<f64>,
 }
 
 #[pymethods]
 impl Evaluation {
     fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
-        let program = self.program.get();
-        let s = &mut self.scratch;
-        self.inputs.copy_to_slice(py, &mut s.ins)?;
-        if s.ins.len() == program.n_in {
-            program.run(py, s)?;
-        } else {
-            program.run_many(py, s)?;
+        if self.count == 0 {
+            return Ok(());
         }
-        self.out.copy_from_slice(py, &s.out)
+        let program = self.program.get();
+        if self.direct {
+            let backend = program.backend();
+            let needed = backend.work_len();
+            if self.work.len() < needed {
+                self.work.resize(needed, 0.0);
+            }
+            if self.count == 1 {
+                // SAFETY: `bind` verified C-contiguous native-endian aligned `f64`
+                // buffers that do not overlap in memory, `out` is writable, the
+                // program has no Python extern callbacks, and the GIL is held
+                // throughout so no other Python code accesses these buffers.
+                let ins = unsafe { buffer_slice(&self.inputs, program.n_in) };
+                let out = unsafe { buffer_slice_mut(&mut self.out, program.n_out) };
+                backend.eval_into(ins, &mut self.work, out);
+            } else {
+                // SAFETY: same guarantees as the single-vector path above.
+                let out = unsafe { buffer_slice_mut(&mut self.out, self.count * program.n_out) };
+                if program.n_in == 0 {
+                    backend.eval_many_into(&self.ins, 1, &mut self.work, out);
+                } else {
+                    let ins = unsafe { buffer_slice(&self.inputs, self.count * program.n_in) };
+                    backend.eval_many_into(ins, program.n_in, &mut self.work, out);
+                }
+            }
+            return Ok(());
+        }
+        if program.n_in > 0 {
+            self.inputs.copy_to_slice(py, &mut self.ins)?;
+        }
+        if self.count == 1 {
+            program.eval_single(py, &self.ins, &mut self.work, &mut self.out_buf)?;
+        } else {
+            program.eval_batch(py, self.count, &self.ins, &mut self.work, &mut self.out_buf)?;
+        }
+        if program.n_out > 0 {
+            self.out.copy_from_slice(py, &self.out_buf)?;
+        }
+        Ok(())
     }
 }
 
-fn gather(arg: &Bound<'_, PyAny>, s: &mut Scratch) -> PyResult<()> {
+fn is_traced(arg: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if arg.is_instance_of::<Tracer>() {
+        return Ok(true);
+    }
+    if arg.is_instance_of::<PyFloat>() || arg.is_instance_of::<PyInt>() {
+        return Ok(false);
+    }
+    if let Ok(list) = arg.cast::<PyList>() {
+        for item in list.iter() {
+            if is_traced(&item)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Ok(tuple) = arg.cast::<PyTuple>() {
+        for item in tuple.iter() {
+            if is_traced(&item)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Ok(dtype) = arg.getattr("dtype") {
+        if let Ok(kind) = dtype.getattr("kind") {
+            if kind.extract::<&str>().ok() == Some("O") {
+                if let Ok(flat) = arg.getattr("flat") {
+                    for item in flat.try_iter()? {
+                        if item?.is_instance_of::<Tracer>() {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn gather_seq<'py>(
+    items: impl Iterator<Item = Bound<'py, PyAny>>,
+    len: usize,
+    arg: &Bound<'py, PyAny>,
+    s: &mut Scratch,
+) -> PyResult<bool> {
+    let start = s.ins.len();
+    s.ins.reserve(len);
+    for item in items {
+        if item.is_instance_of::<Tracer>() {
+            s.ins.truncate(start);
+            return Ok(false);
+        }
+        if let Ok(x) = item.cast::<PyFloat>() {
+            s.ins.push(x.value());
+        } else if let Ok(x) = item.extract::<f64>() {
+            s.ins.push(x);
+        } else {
+            s.ins.truncate(start);
+            if is_traced(&item)? || is_traced(arg)? {
+                return Ok(false);
+            }
+            let float64_array = arg
+                .py()
+                .import("numpy")?
+                .call_method1("asarray", (arg, "float64"))?;
+            gather(&float64_array, s)?;
+            return Ok(true);
+        }
+    }
+    s.arg_shapes.extend([1, len]);
+    Ok(true)
+}
+
+fn gather_or_traced(arg: &Bound<'_, PyAny>, s: &mut Scratch) -> PyResult<bool> {
     let py = arg.py();
+    if arg.is_instance_of::<Tracer>() {
+        return Ok(false);
+    }
     if let Ok(x) = arg.cast::<PyFloat>() {
         s.ins.push(x.value());
         s.arg_shapes.push(0);
-        return Ok(());
+        return Ok(true);
     }
-    if arg.is_instance_of::<PyList>() || arg.is_instance_of::<PyTuple>() {
-        if let Ok(xs) = arg.extract::<Vec<f64>>() {
-            s.arg_shapes.extend([1, xs.len()]);
-            s.ins.extend(xs);
-            return Ok(());
-        }
-    } else if let Some(buf) = doubles_in_host_byte_order(arg) {
+    if let Ok(list) = arg.cast::<PyList>() {
+        return gather_seq(list.iter(), list.len(), arg, s);
+    }
+    if let Ok(tuple) = arg.cast::<PyTuple>() {
+        return gather_seq(tuple.iter(), tuple.len(), arg, s);
+    }
+    if let Some(buf) = doubles_in_host_byte_order(arg) {
         s.arg_shapes.push(buf.dimensions());
         s.arg_shapes.extend(buf.shape());
         let n = s.ins.len();
         s.ins.resize(n + buf.item_count(), 0.0);
-        return buf.copy_to_slice(py, &mut s.ins[n..]);
-    } else if let Ok(x) = arg.extract::<f64>() {
+        buf.copy_to_slice(py, &mut s.ins[n..])?;
+        return Ok(true);
+    }
+    if is_traced(arg)? {
+        return Ok(false);
+    }
+    if let Ok(x) = arg.extract::<f64>() {
         s.ins.push(x);
         s.arg_shapes.push(0);
-        return Ok(());
+        return Ok(true);
     }
     let float64_array = py
         .import("numpy")?
         .call_method1("asarray", (arg, "float64"))?;
-    gather(&float64_array, s)
+    gather(&float64_array, s)?;
+    Ok(true)
+}
+
+fn gather(arg: &Bound<'_, PyAny>, s: &mut Scratch) -> PyResult<()> {
+    if !gather_or_traced(arg, s)? {
+        return Err(PyTypeError::new_err(
+            "a traced value cannot be converted to float during evaluation",
+        ));
+    }
+    Ok(())
+}
+
+fn is_scalar_item(item: &Bound<'_, PyAny>) -> bool {
+    item.is_instance_of::<PyFloat>()
+        || item.is_instance_of::<PyInt>()
+        || item.is_instance_of::<Tracer>()
+}
+
+fn push_shape_tuple(shape: &Bound<'_, PyAny>, out: &mut Vec<usize>) -> PyResult<()> {
+    let dims: Vec<usize> = shape.extract()?;
+    out.push(dims.len());
+    out.extend(dims);
+    Ok(())
+}
+
+fn encode_shape(arg: &Bound<'_, PyAny>, out: &mut Vec<usize>) -> PyResult<()> {
+    if is_scalar_item(arg) {
+        out.push(0);
+        return Ok(());
+    }
+    if let Ok(list) = arg.cast::<PyList>() {
+        if list.iter().all(|item| is_scalar_item(&item)) {
+            out.extend([1, list.len()]);
+            return Ok(());
+        }
+    } else if let Ok(tuple) = arg.cast::<PyTuple>() {
+        if tuple.iter().all(|item| is_scalar_item(&item)) {
+            out.extend([1, tuple.len()]);
+            return Ok(());
+        }
+    } else if let Some(buf) = doubles_in_host_byte_order(arg) {
+        out.push(buf.dimensions());
+        out.extend(buf.shape());
+        return Ok(());
+    } else if let Ok(shape) = arg.getattr("shape") {
+        if push_shape_tuple(&shape, out).is_ok() {
+            return Ok(());
+        }
+    } else if arg.extract::<f64>().is_ok() {
+        out.push(0);
+        return Ok(());
+    }
+    let arr = arg
+        .py()
+        .import("numpy")?
+        .call_method1("asarray", (arg, arg.py().get_type::<pyo3::types::PyAny>()))?;
+    push_shape_tuple(&arr.getattr("shape")?, out)
 }
 
 fn contiguous(arg: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
@@ -1010,31 +1229,142 @@ fn python_shapes<'py>(py: Python<'py>, key: &[usize]) -> PyResult<Bound<'py, PyT
     PyTuple::new(py, out)
 }
 
-fn emit<'py>(
+fn validate_out(
+    out: &Bound<'_, PyAny>,
+    count: Option<usize>,
+    width: usize,
+) -> PyResult<PyBuffer<f64>> {
+    let buf = doubles_in_host_byte_order(out)
+        .ok_or_else(|| PyTypeError::new_err("out takes a buffer of float64"))?;
+    if buf.readonly() {
+        return Err(PyBufferError::new_err("out buffer is not writable"));
+    }
+    if !buf.is_c_contiguous() {
+        return Err(PyValueError::new_err("out must be C-contiguous"));
+    }
+    match count {
+        None => {
+            if buf.item_count() != width {
+                return Err(PyValueError::new_err(format!(
+                    "out has {} elements, expected {width}",
+                    buf.item_count()
+                )));
+            }
+        }
+        Some(n) => {
+            let flat = buf.dimensions() == 1 && n.checked_mul(width) == Some(buf.item_count());
+            if !flat && buf.shape() != [n, width] {
+                return Err(PyValueError::new_err(format!(
+                    "expected {n} vectors of length {width}"
+                )));
+            }
+        }
+    }
+    Ok(buf)
+}
+
+fn emit_into<'py>(
     py: Python<'py>,
     vals: &[f64],
     out: Option<Bound<'py, PyAny>>,
+    out_buf: Option<PyBuffer<f64>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    match out {
-        Some(o) => {
-            doubles_in_host_byte_order(&o)
-                .ok_or_else(|| PyTypeError::new_err("out takes a buffer of float64"))?
-                .copy_from_slice(py, vals)?;
+    match (out, out_buf) {
+        (Some(o), Some(buf)) => {
+            if !vals.is_empty() {
+                buf.copy_from_slice(py, vals)?;
+            }
             Ok(o)
         }
-        None => Ok(PyList::new(py, vals)?.into_any()),
+        _ => Ok(PyList::new(py, vals)?.into_any()),
     }
 }
 
+fn effective_ops(tape: &Tape) -> usize {
+    effective_ops_range(tape, 0..tape.n_ops()).max(tape.n_outputs())
+}
+
+fn effective_ops_range(tape: &Tape, range: std::ops::Range<usize>) -> usize {
+    use rsdag_tape::tape::{Op, NO_STATE};
+    let bundles = tape.bundles();
+    let mut total = 0usize;
+    for op in &tape.ops()[range] {
+        let cost = match *op {
+            Op::Call {
+                bundle,
+                n_groups,
+                state,
+                ..
+            } => {
+                let b = &bundles[bundle as usize];
+                let per = match b.body() {
+                    Some(tb) => {
+                        let body = tb.body();
+                        let start = if state == NO_STATE {
+                            0
+                        } else {
+                            body.prolog_len()
+                        };
+                        effective_ops_range(body, start..body.n_ops()).max(1)
+                    }
+                    None if b.ordered() => 1,
+                    None => rsdag_tape::tape::call_ops(b, op) as usize,
+                };
+                (n_groups as usize).saturating_mul(per)
+            }
+            Op::CallProlog {
+                bundle, n_groups, ..
+            } => {
+                let b = &bundles[bundle as usize];
+                let per = match b.body() {
+                    Some(tb) => {
+                        let body = tb.body();
+                        effective_ops_range(body, 0..body.prolog_len()).max(1)
+                    }
+                    None if b.ordered() => 1,
+                    None => rsdag_tape::tape::call_ops(b, op) as usize,
+                };
+                (n_groups as usize).saturating_mul(per)
+            }
+            Op::Gemv { m, n, .. } => 2usize.saturating_mul(m as usize).saturating_mul(n as usize),
+            Op::Gemm { m, k, n, .. } => 2usize
+                .saturating_mul(m as usize)
+                .saturating_mul(k as usize)
+                .saturating_mul(n as usize),
+            Op::Dot(_, len) => 2usize.saturating_mul(len as usize),
+            Op::Reduce(_, _, len) => len as usize,
+            Op::Sums { counts, n, .. } => {
+                let n = n as usize;
+                let terms = tape.pool(counts, n as u32 + 1)[n] as usize;
+                terms.max(n)
+            }
+            _ => 1,
+        };
+        total = total.saturating_add(cost);
+    }
+    total
+}
+
+fn tape_has_extern(tape: &Tape) -> bool {
+    tape.bundles().iter().any(|b| match b.body() {
+        Some(tb) => tape_has_extern(tb.body()),
+        None => true,
+    })
+}
+
 impl Program {
-    fn new(tape: Tape, n_in: usize, n_out: usize) -> Self {
+    fn new(tape: Tape, n_in: usize, n_out: usize, symbolic: Arc<Symbolic>) -> Self {
+        let effective_ops = effective_ops(&tape);
+        let has_extern = tape_has_extern(&tape);
         Program {
             tape,
             native: std::sync::OnceLock::new(),
             n_in,
             n_out,
+            effective_ops,
+            has_extern,
             sparse_jacobian_pattern: None,
-            symbolic: None,
+            symbolic,
         }
     }
     fn backend(&self) -> &dyn rsdag_tape::Program {
@@ -1052,35 +1382,106 @@ impl Program {
         }
         Ok(len / stride)
     }
-    fn run_many(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
-        callable::raising(|| {
-            lent(py, || {
-                self.backend()
-                    .eval_many(&s.ins, self.n_in.max(1), &mut s.out);
-            })
-        })
-    }
-    fn run(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
-        if s.ins.len() != self.n_in {
-            return Err(PyValueError::new_err(format!(
-                "expected {} inputs, got {}",
-                self.n_in,
-                s.ins.len()
-            )));
+    fn bound_count(&self, inputs: &PyBuffer<f64>, out: &PyBuffer<f64>) -> PyResult<usize> {
+        if self.n_in > 0 {
+            return self.batch_size(inputs.item_count());
         }
+        match inputs.dimensions() {
+            2 => Ok(inputs.shape()[0]),
+            1 if inputs.item_count() == 0 => {
+                if out.dimensions() == 2 {
+                    Ok(out.shape()[0])
+                } else if self.n_out == 0 {
+                    Ok(1)
+                } else if out.item_count().is_multiple_of(self.n_out) {
+                    Ok(out.item_count() / self.n_out)
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "{} outputs are not a whole number of vectors of {}",
+                        out.item_count(),
+                        self.n_out
+                    )))
+                }
+            }
+            _ => Err(PyValueError::new_err(format!(
+                "expected vectors of length {}, got shape {:?}",
+                self.n_in,
+                inputs.shape()
+            ))),
+        }
+    }
+    fn eval_batch(
+        &self,
+        py: Python<'_>,
+        count: usize,
+        ins: &[f64],
+        work: &mut Vec<f64>,
+        out: &mut Vec<f64>,
+    ) -> PyResult<()> {
+        if count == 0 {
+            out.clear();
+            return Ok(());
+        }
+        let stride = self.n_in.max(1);
         let p = self.backend();
-        let mut run = || p.eval(&s.ins, &mut s.work, &mut s.out);
+        let total_work = count.saturating_mul(self.effective_ops);
         callable::raising(|| {
-            if self.tape.n_ops() < DETACH_OPS {
-                run();
-            } else if self.tape.may_use_pool() {
-                lent(py, run)?;
+            if total_work >= DETACH_OPS {
+                lent(py, || p.eval_many(ins, stride, out))?;
             } else {
-                py.detach(run);
+                let needed_work = p.work_len();
+                if work.len() < needed_work {
+                    work.resize(needed_work, 0.0);
+                }
+                out.resize(count * self.n_out, 0.0);
+                p.eval_many_into(ins, stride, work, out);
             }
             Ok(())
         })
     }
+    fn eval_single(
+        &self,
+        py: Python<'_>,
+        ins: &[f64],
+        work: &mut Vec<f64>,
+        out: &mut Vec<f64>,
+    ) -> PyResult<()> {
+        if ins.len() != self.n_in {
+            return Err(PyValueError::new_err(format!(
+                "expected {} inputs, got {}",
+                self.n_in,
+                ins.len()
+            )));
+        }
+        let p = self.backend();
+        let mut run = || p.eval(ins, work, out);
+        callable::raising(|| {
+            if self.effective_ops >= DETACH_OPS {
+                if self.tape.may_use_pool() {
+                    lent(py, run)?;
+                } else {
+                    py.detach(run);
+                }
+            } else {
+                run();
+            }
+            Ok(())
+        })
+    }
+    fn run(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
+        self.eval_single(py, &s.ins, &mut s.work, &mut s.out)
+    }
+}
+
+fn gather_all_or_traced(args: &Bound<'_, PyTuple>, s: &mut Scratch) -> PyResult<bool> {
+    s.ins.clear();
+    s.arg_shapes.clear();
+    for a in args.iter() {
+        if !gather_or_traced(&a, s)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn gather_all(args: &Bound<'_, PyTuple>, s: &mut Scratch) -> PyResult<()> {
@@ -1101,9 +1502,9 @@ struct Entry {
 }
 
 impl Dispatch {
-    fn entry_for_gathered_shapes(
+    fn entry_for_arg_shapes(
         slf: &Bound<'_, Self>,
-        s: &Scratch,
+        arg_shapes: &[usize],
     ) -> PyResult<(Py<Program>, Option<Py<PyTuple>>)> {
         let py = slf.py();
         let copy = |e: &Entry| {
@@ -1113,24 +1514,30 @@ impl Dispatch {
             )
         };
         let this = slf.get();
-        if let Some(e) = this
-            .programs_by_arg_shapes
-            .lock()
-            .unwrap()
-            .get(&s.arg_shapes[..])
-        {
+        if let Some(e) = this.programs_by_arg_shapes.lock().unwrap().get(arg_shapes) {
             return Ok(copy(e));
         }
         let (program, shape) = slf
-            .call_method1("_trace", (python_shapes(py, &s.arg_shapes)?,))?
+            .call_method1("_trace", (python_shapes(py, arg_shapes)?,))?
             .extract::<(Py<Program>, Option<Py<PyTuple>>)>()?;
         let e = Entry { program, shape };
         let out = copy(&e);
         this.programs_by_arg_shapes
             .lock()
             .unwrap()
-            .insert(s.arg_shapes.as_slice().into(), e);
+            .insert(arg_shapes.into(), e);
         Ok(out)
+    }
+
+    fn entry_for_args(
+        slf: &Bound<'_, Self>,
+        args: &Bound<'_, PyTuple>,
+    ) -> PyResult<(Py<Program>, Option<Py<PyTuple>>)> {
+        let mut arg_shapes = Vec::new();
+        for a in args.iter() {
+            encode_shape(&a, &mut arg_shapes)?;
+        }
+        Self::entry_for_arg_shapes(slf, &arg_shapes)
     }
 }
 
@@ -1154,29 +1561,39 @@ impl Dispatch {
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
-        rsdag_graph::scratch::with(|s: &mut Scratch| {
-            if let Err(e) = gather_all(args, s) {
-                if slf.call_method1("_traced", (args,))?.is_truthy()? {
-                    return slf.call_method1("_compose", args);
+        let evaluated =
+            rsdag_graph::scratch::with(|s: &mut Scratch| -> PyResult<Option<Bound<'py, PyAny>>> {
+                if !gather_all_or_traced(args, s)? {
+                    return Ok(None);
                 }
-                return Err(e);
-            }
-            let (program, shape) = Self::entry_for_gathered_shapes(slf, s)?;
-            program.get().run(py, s)?;
-            match shape {
-                None => Ok(PyFloat::new(py, s.out[0]).into_any()),
-                Some(shape) => {
-                    let o = slf.get().numpy_empty.bind(py).call1((shape,))?;
-                    emit(py, &s.out, Some(o))
+                let (program, shape) = Self::entry_for_arg_shapes(slf, &s.arg_shapes)?;
+                program.get().run(py, s)?;
+                match shape {
+                    None => Ok(Some(PyFloat::new(py, s.out[0]).into_any())),
+                    Some(shape) => {
+                        let o = slf.get().numpy_empty.bind(py).call1((shape,))?;
+                        if !s.out.is_empty() {
+                            PyBuffer::<f64>::get(&o)?.copy_from_slice(py, &s.out)?;
+                        }
+                        Ok(Some(o))
+                    }
                 }
-            }
-        })
+            })?;
+        match evaluated {
+            Some(result) => Ok(result),
+            None => slf.call_method1("_compose", args),
+        }
+    }
+    #[pyo3(signature = (*args))]
+    fn _entry(
+        slf: &Bound<'_, Self>,
+        args: &Bound<'_, PyTuple>,
+    ) -> PyResult<(Py<Program>, Option<Py<PyTuple>>)> {
+        Self::entry_for_args(slf, args)
     }
     #[pyo3(signature = (*args))]
     fn program(slf: &Bound<'_, Self>, args: &Bound<'_, PyTuple>) -> PyResult<Py<Program>> {
-        let mut s = Scratch::default();
-        gather_all(args, &mut s)?;
-        Ok(Self::entry_for_gathered_shapes(slf, &s)?.0)
+        Ok(Self::entry_for_args(slf, args)?.0)
     }
 }
 
@@ -1189,15 +1606,14 @@ impl Program {
     /// called there; a program it calls comes along.
     #[pyo3(signature = (*args))]
     pub fn compose(&self, args: &Bound<'_, PyTuple>) -> PyResult<Vec<Tracer>> {
-        self.symbolic
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("this program has no symbolic form"))?
-            .call(args)
+        self.symbolic.call(args)
     }
 
     /// Bind one vector or a batch of vectors to a reusable no-argument call.
-    /// Both buffers must be C-contiguous float64. The call snapshots inputs
-    /// before writing the result to out. Each concurrent call needs its own binding.
+    /// Both buffers must be C-contiguous float64. Non-overlapping aligned
+    /// buffers for small programs evaluate in place; overlapping buffers and
+    /// evaluations that release the GIL snapshot inputs before writing to out.
+    /// Each concurrent call needs its own binding.
     fn bind(
         slf: Py<Self>,
         inputs: &Bound<'_, PyAny>,
@@ -1209,12 +1625,7 @@ impl Program {
         if out.readonly() {
             return Err(PyValueError::new_err("out must be writable"));
         }
-        let len = inputs.item_count();
-        let count = if len == program.n_in {
-            1
-        } else {
-            program.batch_size(len)?
-        };
+        let count = program.bound_count(&inputs, &out)?;
         for (buf, width) in [(&inputs, program.n_in), (&out, program.n_out)] {
             let flat = buf.dimensions() == 1 && count.checked_mul(width) == Some(buf.item_count());
             if !flat && buf.shape() != [count, width] {
@@ -1223,14 +1634,32 @@ impl Program {
                 )));
             }
         }
+        let disjoint = buffers_disjoint(&inputs, &out);
+        let aligned = buffer_aligned(&inputs) && buffer_aligned(&out);
+        let detaches = count.saturating_mul(program.effective_ops) >= DETACH_OPS;
+        let direct = disjoint && aligned && !program.has_extern && !detaches;
+        let work = vec![0.0; program.backend().work_len()];
+        let ins_len = if program.n_in == 0 {
+            if count > 1 {
+                count
+            } else {
+                0
+            }
+        } else if direct {
+            0
+        } else {
+            count * program.n_in
+        };
+        let out_len = if direct { 0 } else { count * program.n_out };
         Ok(Evaluation {
             program: slf,
             inputs,
             out,
-            scratch: Scratch {
-                ins: vec![0.0; len],
-                ..Scratch::default()
-            },
+            count,
+            direct,
+            work,
+            ins: vec![0.0; ins_len],
+            out_buf: vec![0.0; out_len],
         })
     }
     /// Evaluate on the inputs `args` hold back to back (numbers, float64
@@ -1246,16 +1675,20 @@ impl Program {
         args: &Bound<'py, PyTuple>,
         out: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let out_buf = out
+            .as_ref()
+            .map(|o| validate_out(o, None, self.n_out))
+            .transpose()?;
         rsdag_graph::scratch::with(|s: &mut Scratch| {
             gather_all(args, s)?;
             self.run(py, s)?;
-            emit(py, &s.out, out)
+            emit_into(py, &s.out, out, out_buf)
         })
     }
     /// Evaluate `len(inputs) / n_inputs` input vectors laid back to back;
     /// their outputs back to back go into `out` or a new list, as in
-    /// [`Self::eval`]. The instances run in parallel on either backend; the
-    /// GIL is released throughout.
+    /// [`Self::eval`]. Large batches run in parallel on either backend with
+    /// the GIL released.
     #[pyo3(signature = (inputs, out = None))]
     pub fn eval_many<'py>(
         &self,
@@ -1267,9 +1700,13 @@ impl Program {
             s.ins.clear();
             s.arg_shapes.clear();
             gather(inputs, s)?;
-            self.batch_size(s.ins.len())?;
-            self.run_many(py, s)?;
-            emit(py, &s.out, out)
+            let count = self.batch_size(s.ins.len())?;
+            let out_buf = out
+                .as_ref()
+                .map(|o| validate_out(o, Some(count), self.n_out))
+                .transpose()?;
+            self.eval_batch(py, count, &s.ins, &mut s.work, &mut s.out)?;
+            emit_into(py, &s.out, out, out_buf)
         })
     }
     /// Compile the tape to native code; evaluation switches over. A large
@@ -1365,12 +1802,34 @@ fn matmul(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>, n: usize) -> PyResult<Vec<
             "matmul takes the m*k entries of a and the k*n of b",
         ));
     }
+    let m = a.len() / k;
     let mut g = t.g.graph.borrow_mut();
-    let mut out = Vec::with_capacity(a.len() / k * n);
-    for row in a.chunks(k) {
-        for j in 0..n {
-            let col = b[j..].iter().step_by(n).copied().collect();
-            out.push(g.dot(row.to_vec(), col));
+    let mut out = Vec::with_capacity(m * n);
+    if m == 1 && n == 1 {
+        out.push(g.dot(a, b));
+    } else if k == 1 {
+        for &ai in &a {
+            for &bj in &b {
+                out.push(g.mul(ai, bj));
+            }
+        }
+    } else {
+        let mut b_cols = Vec::new();
+        let cols: &[ExprId] = if n == 1 {
+            &b
+        } else {
+            b_cols.reserve(b.len());
+            for j in 0..n {
+                b_cols.extend(b[j..].iter().step_by(n).copied());
+            }
+            &b_cols
+        };
+        for row in a.chunks_exact(k) {
+            for col in cols.chunks_exact(k) {
+                let mut lhs = Vec::with_capacity(2 * k);
+                lhs.extend_from_slice(row);
+                out.push(g.dot(lhs, col.to_vec()));
+            }
         }
     }
     drop(g);

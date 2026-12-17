@@ -411,3 +411,219 @@ def test_the_id_of_a_tracer_identifies_its_expression():
     assert f(2.0).id == f(2.0).id
     assert f(2.0).id != f(3.0).id
     assert x.id != y.id
+
+
+def test_cross_scope_tracers_are_rejected_everywhere():
+    s1 = rsdag.Scope()
+    s2 = rsdag.Scope()
+    x1 = s1.input()
+    x2 = s2.input()
+    with pytest.raises(ValueError, match="another scope"):
+        s1.compile([x2])
+    with pytest.raises(ValueError, match="another scope"):
+        s1.close([x2])
+    with pytest.raises(ValueError, match="another scope"):
+        s1.close([(x2, rsdag.OutputRole.Plain())])
+    with pytest.raises(ValueError, match="another scope"):
+        s1.jacobian([x2])
+    with pytest.raises(ValueError, match="another scope"):
+        s1.sparse_jacobian([x2])
+    with pytest.raises(ValueError, match="another scope"):
+        s1.gradient(x2)
+    assert s1.compile([x1]).eval(3.0) == [3.0]
+
+
+def test_scope_accepts_any_iterable_of_outputs():
+    s = rsdag.Scope()
+    x, y = s.input(), s.input()
+    prog_tuple = s.compile((x + y, x * y))
+    prog_gen = s.compile(v for v in (x + y, x * y))
+    prog_arr = s.compile(np.array([x + y, x * y], dtype=object))
+    for p in (prog_tuple, prog_gen, prog_arr):
+        assert p.eval(2.0, 3.0) == [5.0, 6.0]
+    assert s.jacobian((x + y, x * y)).eval(2.0, 3.0) == [1.0, 1.0, 3.0, 2.0]
+    assert s.jacobian(v for v in (x + y, x * y)).eval(2.0, 3.0) == [1.0, 1.0, 3.0, 2.0]
+    sp = s.sparse_jacobian((x * 2.0, y * 3.0))
+    assert sp.pattern == ([0, 1], [0, 1])
+    assert sp.eval(4.0, 5.0) == [2.0, 3.0]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_binding_zero_input_scalar_and_batched(native):
+    s = rsdag.Scope()
+    p = s.compile([1.5, -2.5])
+    if native:
+        p.compile_native()
+
+    out1 = np.empty(2)
+    run1 = p.bind(np.empty(0), out1)
+    run1()
+    assert out1.tolist() == [1.5, -2.5]
+
+    out_batch = np.empty((4, 2))
+    run_batch = p.bind(np.empty((4, 0)), out_batch)
+    run_batch()
+    assert np.array_equal(out_batch, np.tile([1.5, -2.5], (4, 1)))
+
+    out_flat = np.empty(6)
+    run_flat = p.bind(np.empty((3, 0)), out_flat)
+    run_flat()
+    assert out_flat.tolist() == [1.5, -2.5] * 3
+
+    out_from_1d = np.empty((3, 2))
+    run_from_1d = p.bind(np.empty(0), out_from_1d)
+    run_from_1d()
+    assert np.array_equal(out_from_1d, np.tile([1.5, -2.5], (3, 1)))
+
+    out_empty = np.empty((0, 2))
+    p.bind(np.empty((0, 0)), out_empty)()
+
+    with pytest.raises(ValueError):
+        p.bind(np.empty((4, 1)), out_batch)
+    with pytest.raises(ValueError):
+        p.bind(np.empty((4, 0)), np.empty((3, 2)))
+    with pytest.raises(ValueError):
+        p.bind(np.empty(1), out1)
+
+    counter = iter(range(100))
+    se = rsdag.Scope()
+    pe = se.compile([se.extern(lambda: float(next(counter)), 0)()])
+    if native:
+        pe.compile_native()
+    out_ticks = np.empty((5, 1))
+    pe.bind(np.empty((5, 0)), out_ticks)()
+    assert out_ticks.ravel().tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_binding_disjoint_overlapping_and_unaligned(native):
+    s = rsdag.Scope()
+    xs = [s.input() for _ in range(4)]
+    p = s.compile([xs[3], xs[2] + xs[0], xs[1] * 2.0, xs[0] - xs[3]])
+    if native:
+        p.compile_native()
+
+    inp = np.array([1.0, 2.0, 3.0, 4.0])
+    out = np.empty(4)
+    run = p.bind(inp, out)
+    run()
+    assert out.tolist() == [4.0, 4.0, 4.0, -3.0]
+    inp[:] = [5.0, -1.0, 2.0, 0.5]
+    run()
+    assert out.tolist() == [0.5, 7.0, -2.0, 4.5]
+
+    batch_in = np.array([[1.0, 2.0, 3.0, 4.0], [5.0, -1.0, 2.0, 0.5]])
+    batch_out = np.empty_like(batch_in)
+    run_batch = p.bind(batch_in, batch_out)
+    run_batch()
+    assert batch_out.tolist() == [[4.0, 4.0, 4.0, -3.0], [0.5, 7.0, -2.0, 4.5]]
+
+    aliased = np.array([1.0, 2.0, 3.0, 4.0])
+    run_alias = p.bind(aliased, aliased)
+    run_alias()
+    assert aliased.tolist() == [4.0, 4.0, 4.0, -3.0]
+
+    shared = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 0.0])
+    p.bind(shared[1:5], shared[0:4])()
+    assert shared[:4].tolist() == [4.0, 4.0, 4.0, -3.0]
+    shared[:] = [0.0, 1.0, 2.0, 3.0, 4.0, 0.0]
+    p.bind(shared[1:5], shared[2:6])()
+    assert shared[2:6].tolist() == [4.0, 4.0, 4.0, -3.0]
+
+    raw = bytearray(4 * 8 + 1)
+    unaligned = np.frombuffer(raw, dtype=np.float64, count=4, offset=1)
+    with pytest.raises(TypeError):
+        p.bind(unaligned, out)
+
+
+def test_eval_many_out_buffer_and_upfront_validation():
+    calls = []
+    s = rsdag.Scope()
+    x, y = s.input(), s.input()
+    e = s.extern(lambda a: (calls.append(a), a + 1.0)[1], 1)
+    p = s.compile([e(x) + y, x - y])
+
+    batch = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    expected = np.array([[4.0, -1.0], [8.0, -1.0], [12.0, -1.0]])
+
+    out2d = np.empty((3, 2))
+    assert p.eval_many(batch, out=out2d) is out2d
+    assert np.array_equal(out2d, expected)
+
+    out1d = np.empty(6)
+    assert p.eval_many(batch, out=out1d) is out1d
+    assert np.array_equal(out1d, expected.ravel())
+
+    calls.clear()
+    ro = np.empty((3, 2))
+    ro.flags.writeable = False
+    with pytest.raises(BufferError):
+        p.eval_many(batch, out=ro)
+    with pytest.raises(TypeError):
+        p.eval_many(batch, out=np.empty((3, 2), dtype=np.float32))
+    with pytest.raises(TypeError):
+        p.eval_many(batch, out=np.empty((3, 2), dtype=">f8"))
+    with pytest.raises(ValueError):
+        p.eval_many(batch, out=np.empty((2, 3)))
+    with pytest.raises(ValueError):
+        p.eval_many(batch, out=np.empty(5))
+    with pytest.raises(ValueError):
+        p.eval_many(batch, out=np.empty(12)[::2])
+    with pytest.raises(BufferError):
+        p.eval(1.0, 2.0, out=ro[0])
+    with pytest.raises(ValueError):
+        p.eval(1.0, 2.0, out=np.empty(3))
+    assert calls == []
+
+
+def test_set_threads_round_trip_and_batched_call_releases_gil():
+    import threading
+
+    try:
+        rsdag.set_threads(2)
+        assert rsdag.threads() == 2
+        rsdag.set_threads(4)
+        assert rsdag.threads() == 4
+
+        leaf_scope = rsdag.Scope()
+        q = [leaf_scope.input() for _ in range(4)]
+        val = q[2] * q[0] + q[3] * q[1]
+        for _ in range(8):
+            val = np.sin(val) + q[0]
+        leaf = leaf_scope.close([val])
+
+        n_inst = 512
+        outer = rsdag.Scope()
+        xs = [outer.input() for _ in range(4 * n_inst)]
+        outs = [leaf(*xs[4 * i:4 * i + 4])[0] for i in range(n_inst)]
+        p = outer.compile(outs)
+        p.compile_native()
+        assert p.n_ops == 1
+
+        x = np.linspace(0.1, 1.0, 4 * n_inst)
+        ref = p.eval(x)
+
+        results = [None, None]
+        errors = []
+
+        def worker(idx):
+            try:
+                out = np.empty(n_inst)
+                run = p.bind(x, out)
+                for _ in range(5):
+                    run()
+                results[idx] = out.tolist()
+            except Exception as exc:
+                errors.append(exc)
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert not errors
+        assert results[0] == ref
+        assert results[1] == ref
+    finally:
+        rsdag.set_threads(0)
+        assert rsdag.threads() >= 1
