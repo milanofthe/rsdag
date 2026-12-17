@@ -67,7 +67,9 @@ assert out.tolist() == [12.0, 5.0, 3.0, 4.0, 1.0]
 
 Use C-contiguous float64 buffers, either flat or with one vector per
 row. The binding holds both buffers and reuses its own workspace.
-It copies the inputs before evaluation, so input and output may overlap.
+Input and output may overlap; overlapping buffers and evaluations that
+release the GIL snapshot the inputs before writing to `out`, while
+non-overlapping small evaluations read and write in place.
 Keep the storage and layout fixed while bound. For concurrent evaluations
 use separate bindings with independent output buffers and leave the
 inputs unchanged during each call.

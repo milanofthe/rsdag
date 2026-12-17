@@ -15,9 +15,10 @@ and no tracer among the arguments numpy runs its own loops, which take the
 truth value of a comparison, so call the functions of this package there.
 
 Programs compose: a traced function called with tracers inside another
-trace is one instance of its program there, not unrolled, and the outer
-program compiles as one, the inner programs inlined where they call others
-and batched where they are leaves:
+trace is recorded as a call to its program rather than unrolled. The outer
+program compiles as one: calls to the same inner program at a given depth
+are batched into stages, while single call sites and small leaf bodies are
+inlined directly:
 
     cell = jit(lambda a, b: [a * b, np.sin(a)])
     chain = jit(lambda x: [cell(x[k], x[k + 1])[0] for k in range(3)])
@@ -237,12 +238,6 @@ def _is_traced(v):
     return False
 
 
-def _shape_of(v):
-    if isinstance(v, Tracer) or np.isscalar(v):
-        return None
-    return np.asarray(v, dtype=object).shape
-
-
 def _elements(v):
     if isinstance(v, Tracer) or np.isscalar(v):
         return [v]
@@ -305,15 +300,8 @@ class Compiled(Dispatch):
             program.compile_native()
         return program, shape
 
-    def _traced(self, args):
-        return _is_traced(args)
-
     def _compose(self, *args):
-        key = tuple(_shape_of(a) for a in args)
-        found = self.__dict__.setdefault("_composed", {}).get(key)
-        if found is None:
-            found = self._composed[key] = self._trace(key)
-        program, shape = found
+        program, shape = self._entry(*args)
         flat = [e for a in args for e in _elements(a)]
         outs = program.compose(*flat)
         if shape is None:
