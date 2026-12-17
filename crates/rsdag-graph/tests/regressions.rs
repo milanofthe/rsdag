@@ -673,3 +673,108 @@ fn call_passthrough_shortcuts_formal_params_but_not_globals() {
         "derivative returning a global symbol must not be shortcut as a formal parameter"
     );
 }
+
+#[test]
+fn sparse_jacobian_nested_function_calls_avoid_vjp_explosion() {
+    let n = 20usize;
+    for nonlinear in [false, true] {
+        let build_depth = |g: &mut Graph<F64>, depth: usize| -> (Vec<ExprId>, Vec<SymbolId>) {
+            let a_syms: Vec<SymbolId> = (0..n * n).map(|k| g.symbol_id(&format!("a{k}"))).collect();
+            let x_syms: Vec<SymbolId> = (0..n).map(|k| g.symbol_id(&format!("x{k}"))).collect();
+            let a_exprs: Vec<ExprId> = a_syms.iter().map(|&s| g.symbol_expr(s)).collect();
+            let x_exprs: Vec<ExprId> = x_syms.iter().map(|&s| g.symbol_expr(s)).collect();
+            if depth == 0 {
+                let y = (0..n)
+                    .map(|i| {
+                        let mut acc = g.zero();
+                        for j in 0..n {
+                            let prod = g.mul(a_exprs[i * n + j], x_exprs[j]);
+                            acc = g.add(acc, prod);
+                        }
+                        if nonlinear {
+                            g.sin(acc)
+                        } else {
+                            acc
+                        }
+                    })
+                    .collect();
+                return (y, x_syms);
+            }
+            let mut f = {
+                let mut sc = Scope::new(g, "d1");
+                let pa: Vec<ExprId> = (0..n * n)
+                    .map(|k| sc.param(&format!("a{k}"), ParamRole::Param))
+                    .collect();
+                let px: Vec<ExprId> = (0..n)
+                    .map(|k| sc.param(&format!("x{k}"), ParamRole::State { id: k as u32 }))
+                    .collect();
+                let outs: Vec<(ExprId, OutputRole)> = (0..n)
+                    .map(|i| {
+                        let mut acc = sc.zero();
+                        for j in 0..n {
+                            let prod = sc.mul(pa[i * n + j], px[j]);
+                            acc = sc.add(acc, prod);
+                        }
+                        let val = if nonlinear { sc.sin(acc) } else { acc };
+                        (val, OutputRole::Plain)
+                    })
+                    .collect();
+                sc.close(outs)
+            };
+            for d in 2..=depth {
+                let mut sc = Scope::new(g, &format!("d{d}"));
+                let pa: Vec<ExprId> = (0..n * n)
+                    .map(|k| sc.param(&format!("a{k}"), ParamRole::Param))
+                    .collect();
+                let px: Vec<ExprId> = (0..n)
+                    .map(|k| sc.param(&format!("x{k}"), ParamRole::State { id: k as u32 }))
+                    .collect();
+                let mut inner_args = pa;
+                inner_args.extend_from_slice(&px);
+                let out_ids: Vec<u32> = (0..n as u32).collect();
+                let vals = sc.calls(f, &out_ids, &inner_args);
+                let outs: Vec<(ExprId, OutputRole)> =
+                    vals.into_iter().map(|e| (e, OutputRole::Plain)).collect();
+                f = sc.close(outs);
+            }
+            let mut call_args = a_exprs;
+            call_args.extend_from_slice(&x_exprs);
+            let out_ids: Vec<u32> = (0..n as u32).collect();
+            let y = g.calls(f, &out_ids, &call_args);
+            (y, x_syms)
+        };
+
+        let mut g0: Graph<F64> = Graph::new();
+        let (y0, x0) = build_depth(&mut g0, 0);
+        let jac0 = sparse_jacobian(&mut g0, &y0, &x0);
+
+        for depth in [2, 3] {
+            let mut gd: Graph<F64> = Graph::new();
+            let (yd, xd) = build_depth(&mut gd, depth);
+            let jacd = sparse_jacobian(&mut gd, &yd, &xd);
+            assert_eq!(
+                gd.n_funcs(),
+                depth,
+                "depth={depth} nonlinear={nonlinear} must not create per-row VJP functions"
+            );
+            let mut flat_d = Vec::with_capacity(n * n);
+            let mut flat_0 = Vec::with_capacity(n * n);
+            for i in 0..n {
+                assert_eq!(jacd[i].len(), n);
+                for j in 0..n {
+                    assert_eq!(jacd[i][j].0, j);
+                    flat_d.push(jacd[i][j].1);
+                    flat_0.push(jac0[i][j].1);
+                }
+            }
+            let inlined = gd.inline_all(&flat_d);
+            for (k, (&a, &b)) in inlined.iter().zip(&flat_0).enumerate() {
+                assert_eq!(
+                    to_string(&gd, a),
+                    to_string(&g0, b),
+                    "depth={depth} nonlinear={nonlinear} entry {k} differs from written-out form"
+                );
+            }
+        }
+    }
+}

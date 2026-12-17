@@ -537,7 +537,7 @@ impl<K: Field> Graph<K> {
             if missing.len() >= crate::autodiff::REVERSE_MIN_TOUCHED {
                 let wrt: Vec<SymbolId> =
                     missing.iter().map(|&p| self.operand_symbol(f, p)).collect();
-                let grad = crate::autodiff::gradient(self, e, &wrt);
+                let grad = crate::autodiff::gradient_without_vjp(self, e, &wrt);
                 for (&p, d) in missing.iter().zip(grad) {
                     let d = self.as_output(d);
                     self.push_output(f, d, OutputRole::Derivative { of: out, wrt: p });
