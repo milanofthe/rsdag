@@ -40,10 +40,11 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use crate::constants::{
-    CODE_ALIGN_BYTES, FLOAT_REG_NUMBERS, FORCED_LANES_SCALAR_COST, HOST_GATHER_MIN_ARGS,
-    KERNEL_OPERANDS_A_XB_ACCUMULATOR, LANE_HOST_CALL_COST_OPS, LANE_HOST_CALL_VALUES,
-    LANE_MOVE_COST_OPS, MAX_LANES,
+    CODE_ALIGN_BYTES, FLOAT_REG_NUMBERS, HOST_GATHER_MIN_ARGS, KERNEL_OPERANDS_A_XB_ACCUMULATOR,
+    LANE_HOST_CALL_VALUES, MAX_LANES,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::constants::{FORCED_LANES_SCALAR_COST, LANE_HOST_CALL_COST_OPS, LANE_MOVE_COST_OPS};
 use crate::host::{self, Bundles};
 use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness, Trig};
 use rsdag_graph::constants::FOLD_LANES;
@@ -305,6 +306,7 @@ fn can_run_in_lanes(tape: &Tape) -> bool {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
 fn lane_profile<A: Isa>(tape: &Tape) -> [(usize, usize); 2] {
     let split = tape.prolog_len();
     let lanes = A::LANES;
@@ -322,6 +324,7 @@ fn lane_profile<A: Isa>(tape: &Tape) -> [(usize, usize); 2] {
     phase_ops_and_host_calls
 }
 
+#[cfg(target_arch = "x86_64")]
 fn lane_costs_from(
     lanes: usize,
     phase_ops_and_host_calls: [(usize, usize); 2],
@@ -394,13 +397,16 @@ impl LaneSet {
         if opts.lanes == Lanes::Never || !can_run_in_lanes(tape) {
             return LaneSet::empty();
         }
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut scalar = [FORCED_LANES_SCALAR_COST; PHASES];
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut lanes_widest_first: Vec<LaneCode> = Vec::new();
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (tape, opts, n_out, whole_only);
+            LaneSet::empty()
+        }
         #[cfg(target_arch = "x86_64")]
         {
             use crate::x86_64::X64;
+            let mut scalar = [FORCED_LANES_SCALAR_COST; PHASES];
+            let mut lanes_widest_first: Vec<LaneCode> = Vec::new();
             let (n, split, sl) = (tape.n_ops(), tape.prolog_len(), tape.state_len());
             let reads0 = tape.reads(0..split);
             let reads1 = tape.reads(split..n);
@@ -447,14 +453,13 @@ impl LaneSet {
             try_width(2, lane_profile::<X64<2>>(tape), |t, o| {
                 NativeTape::compile_isa::<X64<2>>(t, o, &[], 0, false)
             });
-        }
-        let _ = (tape, opts, n_out, whole_only);
-        debug_assert!(lanes_widest_first
-            .windows(2)
-            .all(|w| w[0].tape.lanes > w[1].tape.lanes));
-        LaneSet {
-            lanes_widest_first,
-            scalar_cost_per_phase: scalar,
+            debug_assert!(lanes_widest_first
+                .windows(2)
+                .all(|w| w[0].tape.lanes > w[1].tape.lanes));
+            LaneSet {
+                lanes_widest_first,
+                scalar_cost_per_phase: scalar,
+            }
         }
     }
 
