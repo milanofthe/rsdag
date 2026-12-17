@@ -181,12 +181,12 @@ const CALL_RAX: [u8; 2] = [CALL_RM, MODRM_CALL_REG | CALL_ADDRESS_SCRATCH];
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
 
 const LEGACY_MEM_OPERAND_ALIGN: usize = 16;
-const WORK_ARRAY_ALIGN: usize = std::mem::align_of::<f64>();
 const _: () = assert!(CODE_ALIGN_BYTES.is_multiple_of(LEGACY_MEM_OPERAND_ALIGN));
 
 struct RipFixup {
     disp_at: usize,
     constant: usize,
+    wide: bool,
     insn_end: usize,
 }
 
@@ -195,7 +195,8 @@ pub(crate) struct X64<const L: usize> {
     avx: bool,
     fma: bool,
     hot: Vec<*const ()>,
-    pool: Vec<u64>,
+    wide_pool: Vec<u64>,
+    scalar_pool: Vec<u64>,
     fixups: Vec<RipFixup>,
     used_gpr: u16,
     used_xmm: u16,
@@ -234,7 +235,6 @@ impl<const L: usize> X64<L> {
     const PP: u8 = if L == 1 { VEX_PP_F2 } else { VEX_PP_66 };
     const VL: u8 = if L == 4 { VEX_256 } else { VEX_128 };
     const POOL_ENTRY_BYTES: usize = F64_BYTES * if L == 4 { 4 } else { 2 };
-    const LEGACY_PACKED: bool = L == 2;
     fn b(&mut self, byte: u8) {
         self.code.push(byte);
     }
@@ -424,26 +424,36 @@ impl<const L: usize> X64<L> {
         self.modrm_reg(d, rm);
     }
     fn modrm_const(&mut self, reg: u8, bits: u64) {
-        self.modrm_const_imm(reg, bits, 0);
+        self.modrm_const_imm(reg, bits, false, 0);
     }
-    fn modrm_const_imm(&mut self, reg: u8, bits: u64, imm_bytes_after_disp: usize) {
+    fn modrm_const_wide(&mut self, reg: u8, bits: u64) {
+        self.modrm_const_imm(reg, bits, true, 0);
+    }
+    fn modrm_const_imm(&mut self, reg: u8, bits: u64, wide: bool, imm_bytes_after_disp: usize) {
         self.b(((reg & 7) << 3) | RM_RIP_DISP32);
-        let k = match self.pool.iter().position(|&c| c == bits) {
+        let wide = wide || L > 1;
+        let pool = if wide {
+            &mut self.wide_pool
+        } else {
+            &mut self.scalar_pool
+        };
+        let k = match pool.iter().position(|&c| c == bits) {
             Some(k) => k,
             None => {
-                self.pool.push(bits);
-                self.pool.len() - 1
+                pool.push(bits);
+                pool.len() - 1
             }
         };
         let at = self.code.len();
         self.fixups.push(RipFixup {
             disp_at: at,
             constant: k,
+            wide,
             insn_end: at + DISP32_BYTES + imm_bytes_after_disp,
         });
         self.bytes(&[0; DISP32_BYTES]);
     }
-    fn op_const(&mut self, prefix: u8, pp: u8, op: u8, d: u8, a: u8, bits: u64) {
+    fn op_const(&mut self, prefix: u8, pp: u8, op: u8, d: u8, a: u8, bits: u64, wide: bool) {
         if self.avx {
             self.vex(pp, VEX_MAP_0F, d, a, 0);
         } else {
@@ -453,7 +463,11 @@ impl<const L: usize> X64<L> {
             self.b(ESCAPE_0F);
         }
         self.b(op);
-        self.modrm_const(d, bits);
+        if wide {
+            self.modrm_const_wide(d, bits);
+        } else {
+            self.modrm_const(d, bits);
+        }
     }
     fn blend_by_xmm0_mask(&mut self, t: u8, e: u8, d: u8) {
         self.touch_xmm(d);
@@ -498,7 +512,15 @@ impl<const L: usize> X64<L> {
         self.arith(op, d, a, b);
     }
     fn fc(&mut self, op: Arith, d: u8, a: u8, c: f64) {
-        self.op_const(Self::PFX, Self::PP, Self::arith_op(op), d, a, c.to_bits());
+        self.op_const(
+            Self::PFX,
+            Self::PP,
+            Self::arith_op(op),
+            d,
+            a,
+            c.to_bits(),
+            false,
+        );
     }
     fn vex3(&mut self, w: bool, pp: u8, map: u8, l: u8, reg: u8, v: u8, sib_index: u8, rm: u8) {
         let r = (!reg >> 3) & 1;
@@ -603,7 +625,7 @@ impl<const L: usize> X64<L> {
             self.b(ESCAPE_0F);
         }
         self.b(op as u8);
-        self.modrm_const(d, c);
+        self.modrm_const_wide(d, c);
     }
     fn shift(&mut self, left: bool, d: u8, a: u8, n: u32) {
         let ext = if left { PSLLQ_EXT } else { PSRLQ_EXT };
@@ -635,7 +657,7 @@ impl<const L: usize> X64<L> {
             self.b(ESCAPE_0F);
         }
         self.b(CMPSD_CMPPD);
-        self.modrm_const_imm(XMM0, c.to_bits(), 1);
+        self.modrm_const_imm(XMM0, c.to_bits(), false, 1);
         self.b(if self.avx {
             pred
         } else {
@@ -1043,6 +1065,17 @@ const CMP_LT_OS: u8 = 1;
 const CMP_LE_OS: u8 = 2;
 const CMP_NEQ_UQ: u8 = 4;
 
+fn cmp_pred(op: CmpOp, a: u8, b: u8) -> (u8, u8, u8) {
+    match op {
+        CmpOp::Gt => (b, a, CMP_LT_OS),
+        CmpOp::Ge => (b, a, CMP_LE_OS),
+        CmpOp::Lt => (a, b, CMP_LT_OS),
+        CmpOp::Le => (a, b, CMP_LE_OS),
+        CmpOp::Eq => (a, b, CMP_EQ_OQ),
+        CmpOp::Ne => (a, b, CMP_NEQ_UQ),
+    }
+}
+
 impl<const L: usize> X64<L> {
     fn saved_gprs_and_xmms(&self, batch: bool) -> (Vec<u8>, Vec<u8>) {
         let mut gpr_mask = self.used_gpr;
@@ -1186,22 +1219,31 @@ impl<const L: usize> X64<L> {
                 + self.code.len()
                 + epi.code.len()
                 + LEGACY_MEM_OPERAND_ALIGN
-                + self.pool.len() * Self::POOL_ENTRY_BYTES,
+                + self.wide_pool.len() * Self::POOL_ENTRY_BYTES
+                + self.scalar_pool.len() * F64_BYTES,
         );
         out.extend_from_slice(&pro.code);
         out.extend_from_slice(&self.code);
         out.extend_from_slice(&epi.code);
-        if !self.pool.is_empty() {
+        if !self.wide_pool.is_empty() || !self.scalar_pool.is_empty() {
             out.resize(out.len().next_multiple_of(LEGACY_MEM_OPERAND_ALIGN), INT3);
-            let base = out.len();
-            for c in &self.pool {
+            let wide_base = out.len();
+            for c in &self.wide_pool {
                 for _ in 0..Self::POOL_ENTRY_BYTES / F64_BYTES {
                     out.extend_from_slice(&c.to_le_bytes());
                 }
             }
+            let scalar_base = out.len();
+            for c in &self.scalar_pool {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
             for fix in &self.fixups {
-                let disp = (base + Self::POOL_ENTRY_BYTES * fix.constant) as i64
-                    - (body_start + fix.insn_end) as i64;
+                let target = if fix.wide {
+                    wide_base + Self::POOL_ENTRY_BYTES * fix.constant
+                } else {
+                    scalar_base + F64_BYTES * fix.constant
+                };
+                let disp = target as i64 - (body_start + fix.insn_end) as i64;
                 let disp = i32::try_from(disp).map_err(|_| {
                     crate::JitError::Codegen(
                         "a constant of a chunk lies beyond a 32-bit displacement".into(),
@@ -1243,7 +1285,8 @@ impl<const L: usize> Isa for X64<L> {
             avx,
             fma: avx && rsdag_graph::semantics::fused(),
             hot,
-            pool: Vec::new(),
+            wide_pool: Vec::new(),
+            scalar_pool: Vec::new(),
             fixups: Vec::new(),
             used_gpr,
             used_xmm: 0,
@@ -1329,7 +1372,9 @@ impl<const L: usize> Isa for X64<L> {
             self.sse(Self::PFX, opc, d, b);
         }
     }
-    const MEM_OPERANDS: bool = !Self::LEGACY_PACKED || WORK_ARRAY_ALIGN >= LEGACY_MEM_OPERAND_ALIGN;
+    fn mem_operands(&self) -> bool {
+        L == 1 || self.avx
+    }
     fn arith_mem(&mut self, op: Arith, d: u8, a: u8, base: Base, off: usize) {
         self.touch_xmm(d);
         let base = self.base_reg(base);
@@ -1343,6 +1388,13 @@ impl<const L: usize> Isa for X64<L> {
         }
         self.b(Self::arith_op(op));
         self.modrm_mem(d, base, off);
+    }
+    fn const_operands(&self) -> bool {
+        true
+    }
+    fn arith_const(&mut self, op: Arith, d: u8, a: u8, c: f64) {
+        self.touch_xmm(d);
+        self.fc(op, d, a, c);
     }
     const MINMAX: bool = true;
     // https://github.com/milanofthe/rsdag/issues/240
@@ -1364,11 +1416,11 @@ impl<const L: usize> Isa for X64<L> {
     }
     fn neg(&mut self, d: u8, a: u8) {
         self.touch_xmm(d);
-        self.op_const(PFX_66, VEX_PP_66, XORPD, d, a, SIGN_BIT);
+        self.op_const(PFX_66, VEX_PP_66, XORPD, d, a, SIGN_BIT, true);
     }
     fn abs(&mut self, d: u8, a: u8) {
         self.touch_xmm(d);
-        self.op_const(PFX_66, VEX_PP_66, ANDPD, d, a, !SIGN_BIT);
+        self.op_const(PFX_66, VEX_PP_66, ANDPD, d, a, !SIGN_BIT, true);
     }
     fn sqrt(&mut self, d: u8, a: u8) {
         self.touch_xmm(d);
@@ -1404,16 +1456,15 @@ impl<const L: usize> Isa for X64<L> {
         self.b(imm);
     }
     fn cmp_select(&mut self, op: CmpOp, a: u8, b: u8, t: u8, e: u8, d: u8) {
-        let (x, y, pred) = match op {
-            CmpOp::Gt => (b, a, CMP_LT_OS),
-            CmpOp::Ge => (b, a, CMP_LE_OS),
-            CmpOp::Lt => (a, b, CMP_LT_OS),
-            CmpOp::Le => (a, b, CMP_LE_OS),
-            CmpOp::Eq => (a, b, CMP_EQ_OQ),
-            CmpOp::Ne => (a, b, CMP_NEQ_UQ),
-        };
+        let (x, y, pred) = cmp_pred(op, a, b);
         self.cmp_mask_into_xmm0(x, y, pred);
         self.blend_by_xmm0_mask(t, e, d);
+    }
+    fn cmp_flag(&mut self, op: CmpOp, a: u8, b: u8, d: u8) {
+        self.touch_xmm(d);
+        let (x, y, pred) = cmp_pred(op, a, b);
+        self.cmp_mask_into_xmm0(x, y, pred);
+        self.op_const(PFX_66, VEX_PP_66, ANDPD, d, XMM0, 1.0f64.to_bits(), true);
     }
     fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8) {
         self.zero(XMM1);
@@ -1540,6 +1591,28 @@ mod tests {
             let biased = ((tmp >> F64_FRAC_BITS) ^ LN_K_OFFSET).wrapping_add(MAGIC.to_bits());
             let kd = f64::from_bits(biased) - LN_K_MAGIC;
             assert_eq!(kd, ((tmp as i64) >> F64_FRAC_BITS) as f64, "tmp {tmp:#x}");
+        }
+    }
+
+    #[test]
+    fn scalar_constants_use_eight_byte_pool_entries_separate_from_masks() {
+        let mut x = X64::<1>::new(&[]);
+        for k in 1..=8 {
+            x.fconst(2, k as f64 + 0.5);
+        }
+        x.neg(3, 2);
+        assert_eq!(x.wide_pool.len(), 1);
+        assert_eq!(x.scalar_pool.len(), 8);
+        let bytes = x.emit_wrapped(false).expect("emit");
+        let tail_start = bytes.len() - (X64::<1>::POOL_ENTRY_BYTES + 8 * F64_BYTES);
+        assert_eq!(
+            u64::from_le_bytes(bytes[tail_start..tail_start + 8].try_into().unwrap()),
+            SIGN_BIT
+        );
+        for k in 0..8 {
+            let off = tail_start + X64::<1>::POOL_ENTRY_BYTES + k * F64_BYTES;
+            let val = f64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            assert_eq!(val, (k + 1) as f64 + 0.5);
         }
     }
 }

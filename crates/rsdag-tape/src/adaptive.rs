@@ -103,11 +103,65 @@ struct Spec {
     spec: Option<(u64, Arc<SpecializedTape>, Option<Native>)>,
 }
 
+struct SpecCache {
+    off: AtomicBool,
+    state: Mutex<Spec>,
+}
+
 impl Spec {
     fn current(&self) -> Option<(u64, Arc<SpecializedTape>, Option<Native>)> {
         let v = self.learned.current()?;
         self.spec.clone().filter(|(at, ..)| *at == v)
     }
+}
+
+fn with_work(
+    needed: usize,
+    state_len: usize,
+    copy_in: bool,
+    copy_out: bool,
+    work: &mut [f64],
+    f: impl FnOnce(&mut [f64]),
+) {
+    if work.len() >= needed {
+        f(work);
+        return;
+    }
+    rsdag_graph::scratch::with_len(needed, 0.0, |w| {
+        if copy_in {
+            w[..state_len].copy_from_slice(&work[..state_len]);
+        }
+        f(w);
+        if copy_out {
+            work[..state_len].copy_from_slice(&w[..state_len]);
+        }
+    });
+}
+
+fn eval_spec_native_into(
+    native: &dyn Program,
+    sp: &SpecializedTape,
+    main: bool,
+    inputs: &[f64],
+    work: &mut [f64],
+    out: &mut [f64],
+) -> bool {
+    let state_len = native.state_len();
+    let mut ok = false;
+    with_work(native.work_len(), state_len, main, false, work, |w| {
+        rsdag_graph::scratch::with_len(native.out_len(), 0.0, |buf| {
+            if main {
+                native.eval_main_into(inputs, w, buf);
+            } else {
+                native.eval_into(inputs, w, buf);
+            }
+            ok = sp.holds(&buf[sp.n_real()..]);
+            if ok {
+                out.copy_from_slice(&buf[..sp.n_real()]);
+            }
+        });
+    });
+    ok
 }
 
 /// What an [`Adaptive`] has done so far (see [`Adaptive::stats`]).
@@ -146,7 +200,7 @@ pub struct Adaptive {
     tape: Arc<Tape>,
     policy: Policy,
     compiler: Option<Arc<dyn Compiler>>,
-    spec: Option<Arc<Mutex<Spec>>>,
+    spec: Option<Arc<SpecCache>>,
     jit: Arc<Jit>,
 }
 
@@ -168,10 +222,13 @@ impl Adaptive {
         });
         let learned = Specializer::new(tape.n_selects());
         let spec = learned.eligible(&policy.choices).then(|| {
-            Arc::new(Mutex::new(Spec {
-                learned,
-                spec: None,
-            }))
+            Arc::new(SpecCache {
+                off: AtomicBool::new(false),
+                state: Mutex::new(Spec {
+                    learned,
+                    spec: None,
+                }),
+            })
         });
         let (pass_prior, compile_expected) = expected(&tape);
         Adaptive {
@@ -195,6 +252,19 @@ impl Adaptive {
         &self.tape
     }
 
+    /// Work buffer length required by the active full form (at least
+    /// `self.tape().work_len()`).
+    pub fn work_len(&self) -> usize {
+        self.native()
+            .map_or(0, Program::work_len)
+            .max(self.tape.work_len())
+    }
+
+    /// Number of outputs written by evaluation.
+    pub fn out_len(&self) -> usize {
+        self.tape.out_len()
+    }
+
     /// What the program has done so far (diagnostics; the specialization
     /// counters are read only when no evaluation holds them).
     pub fn stats(&self) -> Stats {
@@ -202,7 +272,7 @@ impl Adaptive {
             native: self.native().is_some(),
             ..Stats::default()
         };
-        if let Some(Ok(st)) = self.spec.as_ref().map(|c| c.try_lock()) {
+        if let Some(Ok(st)) = self.spec.as_ref().map(|c| c.state.try_lock()) {
             s.specializations = st.learned.built;
             s.flips = st.learned.flips;
             s.spec_native = st.current().is_some_and(|(.., native)| native.is_some());
@@ -221,22 +291,42 @@ impl Adaptive {
         self.tape.forms_epoch().wrapping_add(u64::from(native))
     }
 
-    /// The whole program on the best rung: native specialization, native
-    /// full tape, interpreted specialization, interpreter.
-    pub fn eval(&self, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
+    /// The whole program on the best rung into caller-owned slices with no
+    /// allocation after warm-up: native specialization, native full tape,
+    /// interpreted specialization, interpreter.
+    pub fn eval_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
+        assert!(work.len() >= self.tape.work_len(), "work buffer too short");
+        assert_eq!(out.len(), self.out_len(), "output buffer of the wrong size");
         self.maybe_kick();
         self.await_native();
         let clock = self.clock();
-        self.eval_rung(inputs, work, out);
+        self.eval_rung_into(inputs, work, out);
         self.clocked(clock);
     }
 
+    /// The whole program on the best rung: native specialization, native
+    /// full tape, interpreted specialization, interpreter.
+    pub fn eval(&self, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
+        crate::tape::grow_work_and_size_out(self.work_len(), work, Some((self.out_len(), out)));
+        self.eval_into(inputs, work, out);
+    }
+
     // https://github.com/milanofthe/rsdag/issues/242
-    fn eval_rung(&self, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
-        if let Some(cache) = &self.spec {
+    fn eval_rung_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
+        if let Some(cache) = self
+            .spec
+            .as_ref()
+            .filter(|c| !c.off.load(Ordering::Acquire))
+        {
             let mut compile = None;
-            let served = match cache.try_lock() {
-                Ok(mut st) => self.eval_spec(&mut st, cache, (inputs, work, out), &mut compile),
+            let served = match cache.state.try_lock() {
+                Ok(mut st) => {
+                    let s = self.eval_spec(&mut st, cache, (inputs, work, out), &mut compile);
+                    if st.learned.off {
+                        cache.off.store(true, Ordering::Release);
+                    }
+                    s
+                }
                 Err(_) => false,
             };
             self.submit(compile);
@@ -244,18 +334,25 @@ impl Adaptive {
                 return;
             }
         }
-        self.eval_full(inputs, work, out);
+        self.eval_full_into(inputs, work, out);
     }
 
-    fn eval_full(&self, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
+    fn eval_full_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
         match self.native() {
             Some(native) => {
                 rsprobe::add!("evals native", 1);
-                native.eval(inputs, work, out)
+                with_work(
+                    native.work_len(),
+                    native.state_len(),
+                    false,
+                    true,
+                    work,
+                    |w| native.eval_into(inputs, w, out),
+                );
             }
             None => {
                 rsprobe::add!("evals interpreted", 1);
-                self.tape.eval(inputs, work, out)
+                self.tape.eval_into(inputs, work, out);
             }
         }
     }
@@ -263,8 +360,8 @@ impl Adaptive {
     fn eval_spec(
         &self,
         st: &mut Spec,
-        cache: &Arc<Mutex<Spec>>,
-        (inputs, work, out): (&[f64], &mut Vec<f64>, &mut Vec<f64>),
+        cache: &Arc<SpecCache>,
+        (inputs, work, out): (&[f64], &mut [f64], &mut [f64]),
         compile: &mut Option<Job>,
     ) -> bool {
         st.learned.ran(1);
@@ -278,8 +375,7 @@ impl Adaptive {
         let held = match native {
             Some(native) => {
                 rsprobe::add!("evals specialized", 1);
-                native.eval(inputs, work, out);
-                sp.check_outputs(out)
+                eval_spec_native_into(&*native, &sp, false, inputs, work, out)
             }
             None if !self.interpreted_serves(&sp) => {
                 *compile = self.maybe_compile_spec(st, cache);
@@ -287,7 +383,11 @@ impl Adaptive {
             }
             None => {
                 rsprobe::add!("evals specialized", 1);
-                sp.eval_checked(inputs, work, out)
+                let mut ok = false;
+                with_work(sp.tape().work_len(), 0, false, false, work, |w| {
+                    ok = sp.eval_into(inputs, w, out);
+                });
+                ok
             }
         };
         if held {
@@ -304,23 +404,39 @@ impl Adaptive {
         Specializer::interpreted_serves(&self.policy.choices, ops, full, self.native().is_some())
     }
 
-    /// Phase 1 of an episode: prepare `work` for the main passes and name
-    /// the backend that prepared it, which [`eval_main`](Self::eval_main)
-    /// stays compatible with.
-    pub fn eval_prolog(&self, inputs: &[f64], work: &mut Vec<f64>) -> Episode {
+    /// Phase 1 of an episode into a caller-owned `work` slice with no
+    /// allocation after warm-up.
+    pub fn eval_prolog_into(&self, inputs: &[f64], work: &mut [f64]) -> Episode {
+        assert!(work.len() >= self.tape.work_len(), "work buffer too short");
         self.maybe_kick();
         self.await_native();
         let clock = self.clock();
-        let ep = self.prolog_rung(inputs, work);
+        let ep = self.prolog_rung_into(inputs, work);
         self.clocked(clock);
         ep
     }
 
-    fn prolog_rung(&self, inputs: &[f64], work: &mut Vec<f64>) -> Episode {
+    /// Phase 1 of an episode: prepare `work` for the main passes and name
+    /// the backend that prepared it, which [`eval_main`](Self::eval_main)
+    /// stays compatible with.
+    pub fn eval_prolog(&self, inputs: &[f64], work: &mut Vec<f64>) -> Episode {
+        crate::tape::grow_work_and_size_out(self.work_len(), work, None);
+        self.eval_prolog_into(inputs, work)
+    }
+
+    fn prolog_rung_into(&self, inputs: &[f64], work: &mut [f64]) -> Episode {
         let forms_epoch_before_prolog = self.forms_epoch();
-        if let Some(cache) = &self.spec {
-            if let Ok(mut st) = cache.try_lock() {
-                if let Some(kind) = self.spec_prolog(&mut st, inputs, work) {
+        if let Some(cache) = self
+            .spec
+            .as_ref()
+            .filter(|c| !c.off.load(Ordering::Acquire))
+        {
+            if let Ok(mut st) = cache.state.try_lock() {
+                let kind = self.spec_prolog_into(&mut st, inputs, work);
+                if st.learned.off {
+                    cache.off.store(true, Ordering::Release);
+                }
+                if let Some(kind) = kind {
                     return Episode {
                         kind,
                         forms_epoch: forms_epoch_before_prolog,
@@ -328,41 +444,86 @@ impl Adaptive {
                 }
             }
         }
-        self.full_prolog(inputs, work);
+        self.full_prolog_into(inputs, work);
         Episode {
             kind: Kind::Full,
             forms_epoch: forms_epoch_before_prolog,
         }
     }
 
-    fn spec_prolog(&self, st: &mut Spec, inputs: &[f64], work: &mut Vec<f64>) -> Option<Kind> {
+    fn spec_prolog_into(&self, st: &mut Spec, inputs: &[f64], work: &mut [f64]) -> Option<Kind> {
         st.learned.ran(1);
         if st.current().is_none() {
             if !st.learned.due(&self.policy.choices) {
                 return None;
             }
-            self.retrace(st, inputs, work, &mut Vec::new());
+            rsdag_graph::scratch::with_len(self.out_len(), 0.0, |o| {
+                self.retrace(st, inputs, work, o);
+            });
         }
         let (ver, sp, native) = st.current()?;
+        let sp_state = sp.tape().state_len();
+        if work.len() < sp_state {
+            return None;
+        }
         if let Some(native) = native {
-            native.eval_prolog(inputs, work);
-            if sp.check_prolog_guards(inputs, work) {
+            let mut ok = false;
+            with_work(native.work_len(), sp_state, false, true, work, |w| {
+                native.eval_prolog_into(inputs, w);
+                ok = sp.check_prolog_guards(inputs, w);
+            });
+            if ok {
                 return Some(Kind::SpecNative(native, sp, ver));
             }
         } else if !self.interpreted_serves(&sp) {
             return None;
-        } else if sp.eval_prolog_checked(inputs, work) {
-            return Some(Kind::SpecInterp(sp, ver));
+        } else {
+            let mut ok = false;
+            with_work(sp.tape().work_len(), sp_state, false, true, work, |w| {
+                ok = sp.eval_prolog_into(inputs, w);
+            });
+            if ok {
+                return Some(Kind::SpecInterp(sp, ver));
+            }
         }
-        self.on_flip(st, ver, inputs, work, &mut Vec::new());
+        rsdag_graph::scratch::with_len(self.out_len(), 0.0, |o| {
+            self.on_flip(st, ver, inputs, work, o);
+        });
         Some(Kind::Full)
     }
 
-    fn full_prolog(&self, inputs: &[f64], work: &mut Vec<f64>) {
+    fn full_prolog_into(&self, inputs: &[f64], work: &mut [f64]) {
         match self.native() {
-            Some(native) => native.eval_prolog(inputs, work),
-            None => self.tape.eval_prolog(inputs, work),
+            Some(native) => {
+                with_work(
+                    native.work_len(),
+                    native.state_len(),
+                    false,
+                    true,
+                    work,
+                    |w| native.eval_prolog_into(inputs, w),
+                );
+            }
+            None => self.tape.eval_prolog_into(inputs, work),
         }
+    }
+
+    /// Phase 2 into caller-owned slices with no allocation after warm-up:
+    /// a main pass over the buffer the episode's prolog prepared.
+    pub fn eval_main_into(
+        &self,
+        ep: &mut Episode,
+        inputs: &[f64],
+        work: &mut [f64],
+        out: &mut [f64],
+    ) {
+        assert!(work.len() >= self.tape.work_len(), "work buffer too short");
+        assert_eq!(out.len(), self.out_len(), "output buffer of the wrong size");
+        self.maybe_kick();
+        self.await_native();
+        let clock = self.clock();
+        self.main_rung_into(ep, inputs, work, out);
+        self.clocked(clock);
     }
 
     /// Phase 2: a main pass over the buffer the episode's prolog prepared.
@@ -379,23 +540,19 @@ impl Adaptive {
         work: &mut Vec<f64>,
         out: &mut Vec<f64>,
     ) {
-        self.maybe_kick();
-        self.await_native();
-        let clock = self.clock();
-        self.main_rung(ep, inputs, work, out);
-        self.clocked(clock);
+        crate::tape::grow_work_and_size_out(self.work_len(), work, Some((self.out_len(), out)));
+        self.eval_main_into(ep, inputs, work, out);
     }
 
     // https://github.com/milanofthe/rsdag/issues/242
-    fn main_rung(&self, ep: &mut Episode, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
+    fn main_rung_into(&self, ep: &mut Episode, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
         if self.forms_epoch() != ep.forms_epoch {
-            *ep = self.eval_prolog(inputs, work);
+            *ep = self.eval_prolog_into(inputs, work);
         }
         match &ep.kind {
             Kind::SpecNative(native, sp, ver) => {
                 rsprobe::add!("evals specialized", 1);
-                native.eval_main(inputs, work, out);
-                if sp.check_outputs(out) {
+                if eval_spec_native_into(&**native, sp, true, inputs, work, out) {
                     return;
                 }
                 self.flip_retrace(*ver, inputs, work, out);
@@ -403,9 +560,18 @@ impl Adaptive {
             }
             Kind::SpecInterp(sp, ver) => {
                 rsprobe::add!("evals specialized", 1);
-                if sp.eval_main_checked(inputs, work, out) {
+                let mut ok = false;
+                with_work(
+                    sp.tape().work_len(),
+                    sp.tape().state_len(),
+                    true,
+                    false,
+                    work,
+                    |w| ok = sp.eval_main_into(inputs, w, out),
+                );
+                if ok {
                     if let Some(cache) = &self.spec {
-                        let compile = cache.try_lock().ok().and_then(|mut st| {
+                        let compile = cache.state.try_lock().ok().and_then(|mut st| {
                             st.learned.ran(1);
                             st.learned.held(*ver, 1);
                             self.maybe_compile_spec(&mut st, cache)
@@ -420,55 +586,62 @@ impl Adaptive {
             Kind::Full => match self.native() {
                 Some(native) => {
                     rsprobe::add!("evals native", 1);
-                    native.eval_main(inputs, work, out)
+                    with_work(
+                        native.work_len(),
+                        native.state_len(),
+                        true,
+                        false,
+                        work,
+                        |w| native.eval_main_into(inputs, w, out),
+                    );
                 }
                 None => {
                     rsprobe::add!("evals interpreted", 1);
-                    self.tape.eval_main(inputs, work, out)
+                    self.tape.eval_main_into(inputs, work, out);
                 }
             },
         }
     }
 
-    fn retrace(&self, st: &mut Spec, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
-        let mut fresh = Vec::new();
-        rsprobe::add!("evals interpreted", 1);
-        self.tape.eval_with(inputs, work, out, &mut fresh);
-        let tape = &self.tape;
-        let built = st
-            .learned
-            .learn(&self.policy.choices, [&fresh[..]], tape.n_ops(), |t, p| {
-                let sp = tape.specialize(t, p);
-                let ops = sp.n_ops();
-                (sp, ops)
-            });
-        if let Some((ver, sp)) = built {
-            st.spec = Some((ver, Arc::new(sp), None));
-        }
+    fn retrace(&self, st: &mut Spec, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
+        rsdag_graph::scratch::with(|fresh: &mut Vec<u8>| {
+            fresh.clear();
+            rsprobe::add!("evals interpreted", 1);
+            self.tape.eval_with_into(inputs, work, out, fresh);
+            let tape = &self.tape;
+            let built =
+                st.learned
+                    .learn(&self.policy.choices, [&fresh[..]], tape.n_ops(), |t, p| {
+                        let sp = tape.specialize(t, p);
+                        let ops = sp.n_ops();
+                        (sp, ops)
+                    });
+            if let Some((ver, sp)) = built {
+                st.spec = Some((ver, Arc::new(sp), None));
+            }
+        });
     }
 
-    fn flip_retrace(&self, ver: u64, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) {
-        match self.spec.as_ref().map(|c| c.lock()) {
-            Some(Ok(mut st)) => self.on_flip(&mut st, ver, inputs, work, out),
+    fn flip_retrace(&self, ver: u64, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
+        match self.spec.as_ref().map(|c| (c, c.state.lock())) {
+            Some((cache, Ok(mut st))) => {
+                self.on_flip(&mut st, ver, inputs, work, out);
+                if st.learned.off {
+                    cache.off.store(true, Ordering::Release);
+                }
+            }
             _ => {
                 rsprobe::add!("evals interpreted", 1);
-                self.tape.eval(inputs, work, out)
+                self.tape.eval_into(inputs, work, out)
             }
         }
     }
 
-    fn on_flip(
-        &self,
-        st: &mut Spec,
-        ver: u64,
-        inputs: &[f64],
-        work: &mut Vec<f64>,
-        out: &mut Vec<f64>,
-    ) {
+    fn on_flip(&self, st: &mut Spec, ver: u64, inputs: &[f64], work: &mut [f64], out: &mut [f64]) {
         if st.learned.failed(&self.policy.choices, ver, 1) {
             self.retrace(st, inputs, work, out);
         } else {
-            self.eval_full(inputs, work, out);
+            self.eval_full_into(inputs, work, out);
         }
     }
 
@@ -479,7 +652,7 @@ impl Adaptive {
     }
 
     // https://github.com/milanofthe/rspool/pull/39
-    fn maybe_compile_spec(&self, st: &mut Spec, cache: &Arc<Mutex<Spec>>) -> Option<Job> {
+    fn maybe_compile_spec(&self, st: &mut Spec, cache: &Arc<SpecCache>) -> Option<Job> {
         let c = self.compiler.clone().filter(|_| self.policy.jit)?;
         let (at, sp, native) = st.current()?;
         let (have, serves) = (native.map(|_| at), self.interpreted_serves(&sp));
@@ -489,7 +662,7 @@ impl Adaptive {
             let materialized_guard_slots: Vec<u32> =
                 sp.prolog_guards().iter().map(|&(s, _)| s).collect();
             let compiled = c.compile(sp.tape(), &materialized_guard_slots);
-            let mut st = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = cache.state.lock().unwrap_or_else(|e| e.into_inner());
             if let (true, Some(compiled)) = (st.learned.landed(ver), compiled) {
                 rsprobe::debug!("specialized tape compiled, native backend active");
                 if let Some((_, _, native)) = &mut st.spec {
@@ -598,9 +771,53 @@ impl Session {
         &mut self.inputs
     }
 
+    /// `program` at the inputs into caller-owned `out` with no allocation
+    /// after warm-up.
+    pub fn eval_into(&mut self, program: &Adaptive, out: &mut [f64]) {
+        program.eval_main_into(&mut self.episode, &self.inputs, &mut self.work, out);
+    }
+
+    /// Re-run the parameter-pure prolog in place at the current inputs with
+    /// no allocation after warm-up (for example after updating pure
+    /// parameters through [`inputs_mut`](Self::inputs_mut)).
+    pub fn eval_prolog_into(&mut self, program: &Adaptive) {
+        self.episode = program.eval_prolog_into(&self.inputs, &mut self.work);
+    }
+
+    /// Run the main phase into caller-owned `out` with no allocation after
+    /// warm-up.
+    pub fn eval_main_into(&mut self, program: &Adaptive, out: &mut [f64]) {
+        self.eval_into(program, out);
+    }
+
     /// `program` at the inputs into `out`.
     pub fn eval(&mut self, program: &Adaptive, out: &mut Vec<f64>) {
-        program.eval_main(&mut self.episode, &self.inputs, &mut self.work, out);
+        out.resize(program.out_len(), 0.0);
+        self.eval_into(program, out);
+    }
+
+    /// `program` at `n` points into caller-owned `out`, output-major: output
+    /// `o` of point `k` at `out[o * n + k]`, with no allocation after
+    /// warm-up. `set(k, inputs)` sets point `k`'s inputs; `row` is the
+    /// caller's scratch of length `program.out_len()`.
+    pub fn eval_points_into(
+        &mut self,
+        program: &Adaptive,
+        n: usize,
+        mut set: impl FnMut(usize, &mut [f64]),
+        row: &mut [f64],
+        out: &mut [f64],
+    ) {
+        let width = program.out_len();
+        assert_eq!(row.len(), width, "row scratch of the wrong size");
+        assert_eq!(out.len(), width * n, "output buffer of the wrong size");
+        for k in 0..n {
+            set(k, &mut self.inputs);
+            self.eval_into(program, row);
+            for (o, &v) in row.iter().enumerate() {
+                out[o * n + k] = v;
+            }
+        }
     }
 
     /// `program` at `n` points into `out`, output-major: output `o` of point
@@ -610,20 +827,14 @@ impl Session {
         &mut self,
         program: &Adaptive,
         n: usize,
-        mut set: impl FnMut(usize, &mut [f64]),
+        set: impl FnMut(usize, &mut [f64]),
         row: &mut Vec<f64>,
         out: &mut Vec<f64>,
     ) {
-        let width = program.tape().n_outputs();
-        out.clear();
+        let width = program.out_len();
+        row.resize(width, 0.0);
         out.resize(width * n, 0.0);
-        for k in 0..n {
-            set(k, &mut self.inputs);
-            self.eval(program, row);
-            for (o, &v) in row.iter().take(width).enumerate() {
-                out[o * n + k] = v;
-            }
-        }
+        self.eval_points_into(program, n, set, row, out);
     }
 }
 

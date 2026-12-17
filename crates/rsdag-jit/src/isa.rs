@@ -92,11 +92,22 @@ pub(crate) trait Isa {
     /// `d = a op b`; `d` may alias `a`.
     fn arith(&mut self, op: Arith, d: u8, a: u8, b: u8);
     /// Whether [`arith_mem`](Self::arith_mem) is available.
-    const MEM_OPERANDS: bool = false;
+    fn mem_operands(&self) -> bool {
+        false
+    }
     /// `d = a op [base + off]`, the second operand read from memory; `d`
     /// may alias `a`.
     fn arith_mem(&mut self, _op: Arith, _d: u8, _a: u8, _base: Base, _off: usize) {
         unreachable!("no memory operands")
+    }
+    /// Whether [`arith_const`](Self::arith_const) is available.
+    fn const_operands(&self) -> bool {
+        false
+    }
+    /// `d = a op c`, the second operand read from the constant pool; `d`
+    /// may alias `a`.
+    fn arith_const(&mut self, _op: Arith, _d: u8, _a: u8, _c: f64) {
+        unreachable!("no constant operands")
     }
     fn neg(&mut self, d: u8, a: u8);
     fn abs(&mut self, d: u8, a: u8);
@@ -114,6 +125,8 @@ pub(crate) trait Isa {
 
     /// `d = (a op b) ? t : e`, every comparison with a NaN false except `Ne`.
     fn cmp_select(&mut self, op: CmpOp, a: u8, b: u8, t: u8, e: u8, d: u8);
+    /// `d = (a op b) ? 1.0 : 0.0`, every comparison with a NaN false except `Ne`.
+    fn cmp_flag(&mut self, op: CmpOp, a: u8, b: u8, d: u8);
     /// `d = (c != 0) ? t : e` (a NaN condition selects `t`).
     fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8);
 

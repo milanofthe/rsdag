@@ -134,4 +134,85 @@ fn an_adaptive_program_and_its_session_do_not_allocate_once_warm() {
         0,
         "the session allocated"
     );
+    let mut work_slice = vec![0.0; program.work_len()];
+    let mut out_slice = vec![0.0; program.out_len()];
+    let mut ep_slice = program.eval_prolog_into(&ins, &mut work_slice);
+    assert_eq!(
+        warm(&mut || program.eval_into(&ins, &mut work_slice, &mut out_slice)),
+        0,
+        "Adaptive::eval_into allocated"
+    );
+    assert_eq!(
+        warm(&mut || {
+            ep_slice = program.eval_prolog_into(&ins, &mut work_slice);
+        }),
+        0,
+        "Adaptive::eval_prolog_into allocated"
+    );
+    assert_eq!(
+        warm(&mut || program.eval_main_into(&mut ep_slice, &ins, &mut work_slice, &mut out_slice)),
+        0,
+        "Adaptive::eval_main_into allocated"
+    );
+    let mut out_vec = Vec::new();
+    program.eval(&ins, &mut work, &mut out_vec);
+    assert!(
+        common::same(&out_slice, &out_vec),
+        "Adaptive::eval_main_into matches eval"
+    );
+    assert_eq!(
+        warm(&mut || session.eval_prolog_into(&program)),
+        0,
+        "Session::eval_prolog_into allocated"
+    );
+    assert_eq!(
+        warm(&mut || session.eval_into(&program, &mut out_slice)),
+        0,
+        "Session::eval_into allocated"
+    );
+    assert!(
+        common::same(&out_slice, &out_vec),
+        "Session::eval_into matches eval"
+    );
+    assert_eq!(
+        warm(&mut || session.eval_main_into(&program, &mut out_slice)),
+        0,
+        "Session::eval_main_into allocated"
+    );
+    assert!(
+        common::same(&out_slice, &out_vec),
+        "Session::eval_main_into matches eval"
+    );
+
+    let mut trace = Vec::new();
+    program
+        .tape()
+        .eval_with(&ins, &mut work, &mut out_vec, &mut trace);
+    let pin = vec![true; trace.len()];
+    let spec_tape = program.tape().specialize(&trace, &pin);
+    let mut sw = vec![0.0; spec_tape.tape().work_len()];
+    let mut so = vec![0.0; spec_tape.n_real()];
+    assert_eq!(
+        after_a_warm_up(20, || {
+            assert!(spec_tape.eval_into(&ins, &mut sw, &mut so));
+        }),
+        0,
+        "SpecializedTape::eval_into allocated"
+    );
+    assert!(
+        common::same(&so, &out_vec),
+        "SpecializedTape::eval_into matches eval"
+    );
+    assert_eq!(
+        after_a_warm_up(20, || {
+            assert!(spec_tape.eval_prolog_into(&ins, &mut sw));
+            assert!(spec_tape.eval_main_into(&ins, &mut sw, &mut so));
+        }),
+        0,
+        "SpecializedTape::eval_prolog_into/eval_main_into allocated"
+    );
+    assert!(
+        common::same(&so, &out_vec),
+        "SpecializedTape::eval_main_into matches eval"
+    );
 }

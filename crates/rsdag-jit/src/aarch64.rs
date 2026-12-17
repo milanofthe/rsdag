@@ -54,9 +54,12 @@ const INSN_BYTES: usize = 4;
 const IMM12_REACH: usize = 4096;
 const ADD_IMM12_LSL12_REACH: usize = 1 << 24;
 const WINDOW_BYTES: usize = IMM12_REACH * F64_BYTES;
+const MAX_IMM19: usize = (1 << 18) - 1;
 
+const NOP: u32 = 0xD503_201F;
 const PRFM_LITERAL: u32 = 0xD800_0000;
 const PLIL2KEEP: u32 = 0b01010;
+const LDR_D_LITERAL: u32 = 0x5C00_0000;
 const MOVZ_X: u32 = 0xD280_0000;
 const MOVK_X: u32 = 0xF280_0000;
 const ADD_X_IMM12: u32 = 0x9100_0000;
@@ -126,8 +129,16 @@ const BATCH_COUNT_OFF: usize = 32;
 const BATCH_IN_STRIDE_OFF: usize = 40;
 const BATCH_OUT_STRIDE_OFF: usize = 48;
 
+struct LiteralFixup {
+    insn_at: usize,
+    constant: usize,
+    rd: u32,
+}
+
 pub(crate) struct A64 {
     code: Vec<u32>,
+    pool: Vec<u64>,
+    fixups: Vec<LiteralFixup>,
     window_base_in_caller_saved_x9: Option<usize>,
     hot: Vec<*const ()>,
     used_gpr: u32,
@@ -406,7 +417,7 @@ impl A64 {
         }
     }
 
-    fn wrap(&self, batch: bool) -> Vec<u32> {
+    fn wrap(&self, batch: bool) -> Result<Vec<u32>, crate::JitError> {
         let used = |r: u32| (self.used_gpr & (1u32 << r)) != 0;
         let gpr_pairs = [
             (used(19) || used(20), STP_X19_X20_PRE, LDP_X19_X20_POST),
@@ -494,43 +505,87 @@ impl A64 {
             let a = self.hot[k] as usize as u64;
             pro.mov_imm(FIRST_HOT_REG + k as u32, a);
         }
-        let mut out = pro.code;
-        let loop_top = out.len();
+        let emit_epi = |out: &mut Vec<u32>, loop_top: usize| -> Result<(), crate::JitError> {
+            let mut epi = A64::new(&[]);
+            if batch {
+                if used(INPUTS) {
+                    epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 8);
+                    epi.add_lsl(INPUTS, INPUTS, SCRATCH_X10, 0);
+                }
+                if used(OUTPUT) {
+                    epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 16);
+                    epi.add_lsl(OUTPUT, OUTPUT, SCRATCH_X10, 0);
+                }
+                epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 0);
+                epi.w(SUBS_X_IMM1 | (SCRATCH_X10 << 5) | SCRATCH_X10);
+                epi.ldst_imm(STR_X_IMM, SCRATCH_X10, SP_REG, 0);
+                let branch_at = out.len() + epi.code.len();
+                let rel = loop_top as isize - branch_at as isize;
+                if rel.unsigned_abs() > MAX_IMM19 {
+                    return Err(crate::JitError::Codegen(
+                        "batch loop exceeds a 19-bit branch".into(),
+                    ));
+                }
+                epi.w(B_NE | (((rel as i32 as u32) & 0x7_FFFF) << 5));
+                epi.w(ADD_SP_IMM12 | (BATCH_STACK_BYTES << 10));
+            }
+            for &(save, _, ldp) in d_pairs.iter().rev() {
+                if save {
+                    epi.w(ldp);
+                }
+            }
+            for &(save, _, ldp) in gpr_pairs.iter().rev() {
+                if save {
+                    epi.w(ldp);
+                }
+            }
+            if self.has_calls {
+                epi.w(LDP_X29_X30_POST);
+            }
+            epi.w(RET);
+            out.extend_from_slice(&epi.code);
+            Ok(())
+        };
+        let mut out = pro.code.clone();
+        let body_start = out.len();
         out.extend_from_slice(&self.code);
-        let mut epi = A64::new(&[]);
-        if batch {
-            if used(INPUTS) {
-                epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 8);
-                epi.add_lsl(INPUTS, INPUTS, SCRATCH_X10, 0);
-            }
-            if used(OUTPUT) {
-                epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 16);
-                epi.add_lsl(OUTPUT, OUTPUT, SCRATCH_X10, 0);
-            }
-            epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 0);
-            epi.w(SUBS_X_IMM1 | (SCRATCH_X10 << 5) | SCRATCH_X10);
-            epi.ldst_imm(STR_X_IMM, SCRATCH_X10, SP_REG, 0);
-            let branch_at = out.len() + epi.code.len();
-            let rel = loop_top as isize - branch_at as isize;
-            epi.w(B_NE | (((rel as i32 as u32) & 0x7_FFFF) << 5));
-            epi.w(ADD_SP_IMM12 | (BATCH_STACK_BYTES << 10));
+        emit_epi(&mut out, body_start)?;
+        if self.pool.is_empty() {
+            return Ok(out);
         }
-        for &(save, _, ldp) in d_pairs.iter().rev() {
-            if save {
-                epi.w(ldp);
+        if !out.len().is_multiple_of(2) {
+            out.push(NOP);
+        }
+        let pool_start = out.len();
+        let all_fit = self
+            .fixups
+            .iter()
+            .all(|fix| (pool_start + 2 * fix.constant) - (body_start + fix.insn_at) <= MAX_IMM19);
+        if all_fit {
+            for &c in &self.pool {
+                out.push(c as u32);
+                out.push((c >> 32) as u32);
             }
-        }
-        for &(save, _, ldp) in gpr_pairs.iter().rev() {
-            if save {
-                epi.w(ldp);
+            for fix in &self.fixups {
+                let rel = (pool_start + 2 * fix.constant) - (body_start + fix.insn_at);
+                out[body_start + fix.insn_at] |= ((rel as u32) & 0x7_FFFF) << 5;
             }
+            return Ok(out);
         }
-        if self.has_calls {
-            epi.w(LDP_X29_X30_POST);
+        out.truncate(body_start);
+        let mut cursor = 0usize;
+        let mut mat = A64::new(&[]);
+        for fix in &self.fixups {
+            out.extend_from_slice(&self.code[cursor..fix.insn_at]);
+            mat.code.clear();
+            mat.mov_imm(SCRATCH_X10, self.pool[fix.constant]);
+            mat.float_of(fix.rd, SCRATCH_X10);
+            out.extend_from_slice(&mat.code);
+            cursor = fix.insn_at + 1;
         }
-        epi.w(RET);
-        out.extend_from_slice(&epi.code);
-        out
+        out.extend_from_slice(&self.code[cursor..]);
+        emit_epi(&mut out, body_start)?;
+        Ok(out)
     }
 }
 
@@ -604,6 +659,8 @@ impl Isa for A64 {
         }
         A64 {
             code: Vec::with_capacity(4096),
+            pool: Vec::new(),
+            fixups: Vec::new(),
             window_base_in_caller_saved_x9: None,
             hot,
             used_gpr,
@@ -612,12 +669,15 @@ impl Isa for A64 {
         }
     }
     fn finish(self, with_batch: bool) -> Result<(Vec<u8>, Option<usize>), crate::JitError> {
-        let mut words = self.wrap(false);
+        let mut words = self.wrap(false)?;
         if !with_batch {
             return Ok((words.iter().flat_map(|w| w.to_le_bytes()).collect(), None));
         }
+        if !words.len().is_multiple_of(2) {
+            words.push(NOP);
+        }
         let batch_off = words.len() * INSN_BYTES;
-        words.extend_from_slice(&self.wrap(true));
+        words.extend_from_slice(&self.wrap(true)?);
         Ok((
             words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             Some(batch_off),
@@ -638,12 +698,25 @@ impl Isa for A64 {
     }
     fn fconst(&mut self, r: u8, v: f64) {
         self.touch_d(r);
-        if v.to_bits() == 0 {
+        let bits = v.to_bits();
+        if bits == 0 {
             self.float_of(r as u32, XZR);
-        } else {
-            self.mov_imm(SCRATCH_X10, v.to_bits());
-            self.float_of(r as u32, SCRATCH_X10);
+            return;
         }
+        let k = match self.pool.iter().position(|&c| c == bits) {
+            Some(k) => k,
+            None => {
+                self.pool.push(bits);
+                self.pool.len() - 1
+            }
+        };
+        let insn_at = self.code.len();
+        self.w(LDR_D_LITERAL | r as u32);
+        self.fixups.push(LiteralFixup {
+            insn_at,
+            constant: k,
+            rd: r as u32,
+        });
     }
     fn mov(&mut self, d: u8, a: u8) {
         if d != a {
@@ -710,6 +783,11 @@ impl Isa for A64 {
         };
         self.fcsel(d as u32, t as u32, e as u32, cond);
     }
+    fn cmp_flag(&mut self, op: CmpOp, a: u8, b: u8, d: u8) {
+        self.fconst(D0 as u8, 1.0);
+        self.float_of(D1, XZR);
+        self.cmp_select(op, a, b, D0 as u8, D1 as u8, d);
+    }
     fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8) {
         self.touch_d(d);
         self.w(FCMP_D_ZERO | ((c as u32) << 5));
@@ -760,5 +838,53 @@ impl Isa for A64 {
             }
         }
         self.window_base_in_caller_saved_x9 = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fconst_uses_pc_relative_literal_pool_and_deduplicates() {
+        let mut a = A64::new(&[]);
+        a.fconst(8, 1.5);
+        a.fconst(9, 1.5);
+        a.fconst(10, -2.25);
+        assert_eq!(a.pool.len(), 2);
+        assert_eq!(a.fixups.len(), 3);
+        let words = a.wrap(false).expect("wrap");
+        assert!(words.len().is_multiple_of(2), "pool is 8-byte aligned");
+        let pool_start = words.len() - 2 * a.pool.len();
+        let read_pool = |idx: usize| -> u64 {
+            let lo = u64::from(words[pool_start + 2 * idx]);
+            let hi = u64::from(words[pool_start + 2 * idx + 1]);
+            lo | (hi << 32)
+        };
+        assert_eq!(read_pool(0), 1.5f64.to_bits());
+        assert_eq!(read_pool(1), (-2.25f64).to_bits());
+        let ldr_indices: Vec<usize> = words[..pool_start]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| ((w & 0xFF00_0000) == LDR_D_LITERAL).then_some(i))
+            .collect();
+        assert_eq!(ldr_indices.len(), 3);
+        let expected_targets = [pool_start, pool_start, pool_start + 2];
+        for (&at, &target) in ldr_indices.iter().zip(&expected_targets) {
+            let imm19 = ((words[at] >> 5) & 0x7_FFFF) as usize;
+            assert_eq!(at + imm19, target);
+        }
+    }
+
+    #[test]
+    fn fconst_falls_back_when_chunk_exceeds_literal_range() {
+        let mut a = A64::new(&[]);
+        a.fconst(8, 3.25);
+        a.code.resize(MAX_IMM19 + 8, NOP);
+        let words = a.wrap(false).expect("wrap");
+        assert!(
+            words.iter().all(|&w| (w & 0xFF00_0000) != LDR_D_LITERAL),
+            "fallback emits movz/movk + fmov instead of LDR literal"
+        );
     }
 }

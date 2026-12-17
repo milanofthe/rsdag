@@ -103,7 +103,7 @@ pub struct NativeTape {
     prolog_chunks: usize,
     _descs_the_code_points_to: Vec<Descs>,
     bundles: Bundles,
-    _tables_the_code_points_to: Vec<Box<[u32]>>,
+    _tables_the_code_points_to: Vec<StableArray<u32>>,
     outputs: Vec<u32>,
     deferred: Vec<std::ops::Range<usize>>,
     n_out: usize,
@@ -776,20 +776,101 @@ pub(crate) struct Layout {
     pub(crate) n_inputs: usize,
 }
 
+struct StableArray<T> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: `StableArray<T>` has sole ownership of its allocation during emission
+// and is immutable while `NativeTape` is shared across threads.
+unsafe impl<T: Send> Send for StableArray<T> {}
+unsafe impl<T: Sync> Sync for StableArray<T> {}
+
+impl<T> StableArray<T> {
+    fn with_capacity(cap: usize) -> Self {
+        if cap == 0 || std::mem::size_of::<T>() == 0 {
+            return StableArray {
+                ptr: std::ptr::NonNull::dangling(),
+                len: 0,
+                cap,
+            };
+        }
+        let layout = std::alloc::Layout::array::<T>(cap).expect("descriptor array layout");
+        // SAFETY: `cap > 0` and `size_of::<T>() > 0`, so `layout.size() > 0`.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let ptr = std::ptr::NonNull::new(raw.cast::<T>())
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        StableArray { ptr, len: 0, cap }
+    }
+
+    fn push_and_addr(&mut self, value: T) -> (usize, *const T) {
+        assert!(self.len < self.cap, "descriptors counted before emission");
+        let idx = self.len;
+        // SAFETY: `idx < self.cap` lies within the allocation and is written
+        // through the raw base pointer without creating an `&mut [T]` over
+        // earlier elements whose addresses are already baked into code.
+        let slot = unsafe { self.ptr.as_ptr().add(idx) };
+        unsafe { slot.write(value) };
+        self.len += 1;
+        (idx, slot as *const T)
+    }
+
+    fn addr_of(&self, idx: usize) -> *const T {
+        assert!(idx < self.len, "descriptor index out of bounds");
+        // SAFETY: `idx < self.len <= self.cap` lies within the allocation.
+        unsafe { self.ptr.as_ptr().add(idx) as *const T }
+    }
+}
+
+impl<T: Copy> StableArray<T> {
+    fn from_slice(src: &[T]) -> Self {
+        let mut arr = Self::with_capacity(src.len());
+        if !src.is_empty() {
+            // SAFETY: `arr.ptr` has capacity for `src.len()` elements and does
+            // not overlap `src`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), arr.ptr.as_ptr(), src.len());
+            }
+            arr.len = src.len();
+        }
+        arr
+    }
+}
+
+impl<T> Drop for StableArray<T> {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: elements `0..self.len` are initialized and owned by `self`.
+            unsafe {
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                    self.ptr.as_ptr(),
+                    self.len,
+                ));
+            }
+        }
+        if self.cap > 0 && std::mem::size_of::<T>() > 0 {
+            let layout = std::alloc::Layout::array::<T>(self.cap).expect("descriptor array layout");
+            // SAFETY: `self.ptr` was allocated with `layout` in `with_capacity`.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
+        }
+    }
+}
+
 struct Emitted {
     bytes: Vec<u8>,
     batch_off: Option<usize>,
     has_host_call: bool,
-    calls: Vec<Call<'static>>,
-    kernels: Vec<host::KernelDesc>,
-    sums: Vec<host::SumsDesc>,
-    tables: Vec<Box<[u32]>>,
+    calls: StableArray<Call<'static>>,
+    kernels: StableArray<host::KernelDesc>,
+    sums: StableArray<host::SumsDesc>,
+    tables: Vec<StableArray<u32>>,
 }
 
 type Descs = (
-    Vec<Call<'static>>,
-    Vec<host::KernelDesc>,
-    Vec<host::SumsDesc>,
+    StableArray<Call<'static>>,
+    StableArray<host::KernelDesc>,
+    StableArray<host::SumsDesc>,
 );
 
 // SAFETY: the mapping is immutable after `Mapping::new`, so calling the
@@ -1162,21 +1243,24 @@ struct Emitter<'a, I: Isa> {
     layout: Layout,
     live: &'a Liveness,
     pos: u32,
+    chunk_end: u32,
     next_host_call: u32,
     slot_of_cache: Vec<Option<u32>>,
     dirty: Vec<bool>,
     death: Vec<u32>,
     cache_of_slot: FxHashMap<u32, usize>,
+    const_of_slot: FxHashMap<u32, f64>,
     cache_of_reg: [u8; FLOAT_REG_NUMBERS],
     pinned: Vec<bool>,
     reads_left_in_op: FxHashMap<u32, u32>,
-    calls: Vec<Call<'static>>,
-    kernels: Vec<host::KernelDesc>,
-    sums: Vec<host::SumsDesc>,
-    tables: Vec<Box<[u32]>>,
+    calls: StableArray<Call<'static>>,
+    kernels: StableArray<host::KernelDesc>,
+    sums: StableArray<host::SumsDesc>,
+    tables: Vec<StableArray<u32>>,
 }
 
 impl<'a, I: Isa> Emitter<'a, I> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tape: &'a Tape,
         bundles: &'a Bundles,
@@ -1184,6 +1268,10 @@ impl<'a, I: Isa> Emitter<'a, I> {
         layout: Layout,
         live: &'a Liveness,
         hot: &[*const ()],
+        chunk_end: u32,
+        n_calls: usize,
+        n_kernels: usize,
+        n_sums: usize,
     ) -> Emitter<'a, I> {
         let mut index = [0u8; FLOAT_REG_NUMBERS];
         for (i, &r) in I::CACHE.iter().enumerate() {
@@ -1197,17 +1285,19 @@ impl<'a, I: Isa> Emitter<'a, I> {
             layout,
             live,
             pos: 0,
+            chunk_end,
             next_host_call: u32::MAX,
             slot_of_cache: vec![None; I::CACHE.len()],
             dirty: vec![false; I::CACHE.len()],
             death: vec![0; I::CACHE.len()],
             cache_of_slot: Default::default(),
+            const_of_slot: Default::default(),
             cache_of_reg: index,
             pinned: vec![false; I::CACHE.len()],
             reads_left_in_op: FxHashMap::default(),
-            calls: Vec::new(),
-            kernels: Vec::new(),
-            sums: Vec::new(),
+            calls: StableArray::with_capacity(n_calls),
+            kernels: StableArray::with_capacity(n_kernels),
+            sums: StableArray::with_capacity(n_sums),
             tables: Vec::new(),
         }
     }
@@ -1303,7 +1393,11 @@ impl<'a, I: Isa> Emitter<'a, I> {
             (None, None) => {
                 let death = self.live.death(slot, self.pos, false);
                 let r = self.fresh_until(death);
-                self.isa.load(r, Base::Work, Self::slot_off(slot));
+                if let Some(&v) = self.const_of_slot.get(&slot) {
+                    self.isa.fconst(r, v);
+                } else {
+                    self.isa.load(r, Base::Work, Self::slot_off(slot));
+                }
                 self.bind(r, slot, death);
                 r
             }
@@ -1328,6 +1422,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
     }
     fn invalidate(&mut self, dst: u32, n: u32) {
         for s in dst..dst + n {
+            self.const_of_slot.remove(&s);
             if let Some(i) = self.cache_of_slot.remove(&s) {
                 self.slot_of_cache[i] = None;
                 self.dirty[i] = false;
@@ -1346,6 +1441,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
         self.cache_of_slot.insert(slot, i);
     }
     fn put(&mut self, slot: u32, r: u8) {
+        self.const_of_slot.remove(&slot);
         for &k in self.live.stores(self.pos) {
             self.isa.store(r, Base::Output, Self::slot_off(k));
         }
@@ -1432,13 +1528,24 @@ impl<'a, I: Isa> Emitter<'a, I> {
         base
     }
 
+    fn materialize_slot(&mut self, s: u32) {
+        let was_const = self.const_of_slot.remove(&s);
+        if let Some(&i) = self.cache_of_slot.get(&s) {
+            if self.dirty[i] || was_const.is_some() {
+                self.isa.store(I::CACHE[i], Base::Work, Self::slot_off(s));
+                self.dirty[i] = false;
+            }
+        } else if let Some(v) = was_const {
+            let r = self.fconst(v);
+            self.isa.store(r, Base::Work, Self::slot_off(s));
+            self.release_except(&[]);
+        }
+    }
+
     fn publish(&mut self, slots: &[u32]) {
-        for s in slots {
-            if let Some(&i) = self.cache_of_slot.get(s) {
-                if self.dirty[i] {
-                    self.isa.store(I::CACHE[i], Base::Work, Self::slot_off(*s));
-                    self.dirty[i] = false;
-                }
+        for &s in slots {
+            if input_index(s).is_none() {
+                self.materialize_slot(s);
             }
         }
     }
@@ -1448,6 +1555,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
             Operand::Inputs(k) => (host::Place::INPUTS, k as usize * F64_BYTES),
             Operand::Run(s) => {
                 for slot in s..s + len {
+                    self.materialize_slot(slot);
                     if let Some(&i) = self.cache_of_slot.get(&slot) {
                         self.drop_index(i);
                     }
@@ -1467,10 +1575,11 @@ impl<'a, I: Isa> Emitter<'a, I> {
     }
 
     fn keep(&mut self, v: &[u32]) -> &'static [u32] {
-        let t: Box<[u32]> = v.into();
-        // SAFETY: the box goes with the code (`NativeTape::_tables`), and
-        // its contents never move.
-        let r = unsafe { std::slice::from_raw_parts(t.as_ptr(), t.len()) };
+        let t = StableArray::from_slice(v);
+        // SAFETY: the array goes with the code (`NativeTape::_tables`), its
+        // contents never move, and `StableArray` owns via `NonNull` so moving
+        // the handle does not retag the allocation.
+        let r = unsafe { std::slice::from_raw_parts(t.ptr.as_ptr(), t.len) };
         self.tables.push(t);
         r
     }
@@ -1485,19 +1594,45 @@ impl<'a, I: Isa> Emitter<'a, I> {
         let (op, dst) = (t.ops()[i], t.dst(i));
         match op {
             Op::Const(v) => {
-                let r = self.fconst(v);
-                self.put(dst, r);
+                let death = self.live.death(dst, self.pos, true);
+                let stores = self.live.stores(self.pos);
+                let chunk_local = death < self.chunk_end;
+                if chunk_local && stores.is_empty() {
+                    self.invalidate(dst, 1);
+                    self.const_of_slot.insert(dst, v);
+                } else {
+                    let r = self.fconst(v);
+                    for &k in stores {
+                        self.isa.store(r, Base::Output, Self::slot_off(k));
+                    }
+                    self.bind(r, dst, death);
+                    if chunk_local {
+                        self.const_of_slot.insert(dst, v);
+                    } else {
+                        self.const_of_slot.remove(&dst);
+                        self.dirty[self.cache_of_reg[r as usize] as usize] = true;
+                    }
+                }
             }
             Op::Add(a, b) => self.bin2(Arith::Add, dst, a, b),
             Op::Sub(a, b) => self.bin2(Arith::Sub, dst, a, b),
             Op::Div(a, b) => self.bin2(Arith::Div, dst, a, b),
             Op::Mul(a, b) => self.bin2(Arith::Mul, dst, a, b),
             Op::MulAdd(a, b, c) => {
+                let (a, b) = if self.can_fold_operand(a) && !self.can_fold_operand(b) {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
                 let x = self.get(a);
-                let m = self.fresh();
-                self.arith_rm(Arith::Mul, m, x, b);
                 let r = self.fresh_for(dst);
-                self.arith_rm(Arith::Add, r, m, c);
+                self.arith_rm(Arith::Mul, r, x, b);
+                if c == a {
+                    self.release_except(&[r, x]);
+                } else {
+                    self.release_except(&[r]);
+                }
+                self.arith_rm(Arith::Add, r, r, c);
                 self.put(dst, r);
             }
             Op::Neg(a) => self.neg(dst, a),
@@ -1569,10 +1704,8 @@ impl<'a, I: Isa> Emitter<'a, I> {
             }
             Op::Cmp(cop, a, b) => {
                 let (x, y) = (self.get(a), self.get(b));
-                let one = self.fconst(1.0);
-                let zero = self.fconst(0.0);
                 let r = self.fresh_for(dst);
-                self.isa.cmp_select(cop, x, y, one, zero, r);
+                self.isa.cmp_flag(cop, x, y, r);
                 self.put(dst, r);
             }
             Op::Select(c, a, b) => {
@@ -1624,13 +1757,8 @@ impl<'a, I: Isa> Emitter<'a, I> {
                     counts: self.keep(counts),
                     dst: dst as u64,
                 };
-                let d = self.sums.len();
-                assert!(
-                    d < self.sums.capacity(),
-                    "sums descriptors counted before emission"
-                );
-                self.sums.push(desc);
-                let ptr = &self.sums[d] as *const host::SumsDesc as u64;
+                let (_, ptr) = self.sums.push_and_addr(desc);
+                let ptr = ptr as u64;
                 let args = [
                     Arg::I(IArg::Layout),
                     Arg::I(IArg::Imm(ptr)),
@@ -1755,21 +1883,23 @@ impl<'a, I: Isa> Emitter<'a, I> {
             state: c.state,
             ops: c.ops,
         };
-        let d = self.calls.len();
-        assert!(d < self.calls.capacity(), "calls counted before emission");
-        self.calls.push(call);
-        let at = |e: &Self, k: usize| Arg::I(IArg::Imm(&e.calls[k] as *const Call as u64));
+        let (d, ptr) = self.calls.push_and_addr(call);
         let (work, inputs) = (Arg::I(IArg::WorkAddr(0)), Arg::I(IArg::InputAddr(0)));
         match stage_of(t, i) {
             None => {
-                let args = [Arg::I(IArg::Layout), at(self, d), work, inputs];
+                let args = [
+                    Arg::I(IArg::Layout),
+                    Arg::I(IArg::Imm(ptr as u64)),
+                    work,
+                    inputs,
+                ];
                 self.call(host::h_call as *const (), &args);
                 self.invalidate(t.dst(i), t.width(i));
             }
             Some(st) if i + 1 < st.hi as usize => {}
             Some(st) => {
                 let n = (st.hi - st.lo) as usize;
-                let first = at(self, d + 1 - n);
+                let first = Arg::I(IArg::Imm(self.calls.addr_of(d + 1 - n) as u64));
                 let args = [
                     Arg::I(IArg::Layout),
                     first,
@@ -1811,13 +1941,8 @@ impl<'a, I: Isa> Emitter<'a, I> {
             fold_codes_addr_or_zero: codes,
             out_byte_offset: dst as u64 * F64_BYTES as u64,
         };
-        let d = self.kernels.len();
-        assert!(
-            d < self.kernels.capacity(),
-            "kernel descriptors counted before emission"
-        );
-        self.kernels.push(desc);
-        let ptr = &self.kernels[d] as *const host::KernelDesc as u64;
+        let (_, ptr) = self.kernels.push_and_addr(desc);
+        let ptr = ptr as u64;
         let args = [
             Arg::I(IArg::Imm(ptr)),
             Arg::I(IArg::WorkAddr(0)),
@@ -1896,7 +2021,31 @@ impl<'a, I: Isa> Emitter<'a, I> {
         self.put(dst, r);
     }
 
+    fn can_fold_operand(&self, slot: u32) -> bool {
+        if self.cache_of_slot.contains_key(&slot) {
+            return false;
+        }
+        if input_index(slot).is_some() {
+            return self.isa.mem_operands() && I::LANES == 1;
+        }
+        if self.live.death(slot, self.pos, false) != self.pos {
+            return false;
+        }
+        if self.const_of_slot.contains_key(&slot) {
+            return self.isa.const_operands();
+        }
+        self.isa.mem_operands()
+    }
+
     fn bin2(&mut self, op: Arith, dst: u32, a: u32, b: u32) {
+        let (a, b) = if matches!(op, Arith::Add | Arith::Mul)
+            && self.can_fold_operand(a)
+            && !self.can_fold_operand(b)
+        {
+            (b, a)
+        } else {
+            (a, b)
+        };
         let x = self.get(a);
         let r = self.fresh_for(dst);
         self.arith_rm(op, r, x, b);
@@ -1904,15 +2053,28 @@ impl<'a, I: Isa> Emitter<'a, I> {
     }
 
     fn arith_rm(&mut self, op: Arith, d: u8, a: u8, slot: u32) {
-        if I::MEM_OPERANDS
-            && input_index(slot).is_none()
-            && !self.cache_of_slot.contains_key(&slot)
-            && self.live.death(slot, self.pos, false) == self.pos
-        {
-            self.isa
-                .arith_mem(op, d, a, Base::Work, Self::slot_off(slot));
-            self.read_one(slot);
-            return;
+        if !self.cache_of_slot.contains_key(&slot) {
+            if let Some(k) = input_index(slot) {
+                if self.isa.mem_operands() && I::LANES == 1 {
+                    self.isa
+                        .arith_mem(op, d, a, Base::Inputs, Self::slot_off(k));
+                    self.read_one(slot);
+                    return;
+                }
+            } else if self.live.death(slot, self.pos, false) == self.pos {
+                if let Some(&v) = self.const_of_slot.get(&slot) {
+                    if self.isa.const_operands() {
+                        self.isa.arith_const(op, d, a, v);
+                        self.read_one(slot);
+                        return;
+                    }
+                } else if self.isa.mem_operands() {
+                    self.isa
+                        .arith_mem(op, d, a, Base::Work, Self::slot_off(slot));
+                    self.read_one(slot);
+                    return;
+                }
+            }
         }
         let b = self.get(slot);
         self.isa.arith(op, d, a, b);
@@ -2084,15 +2246,23 @@ fn emit_chunk<A: Isa>(
         };
     }
     let has_host_call = next_host_call_at_or_after[0] != u32::MAX;
-    let mut e: Emitter<A> = Emitter::new(tape, bundles, gather_areas, *layout, live, &hot);
     let count = |f: fn(&Op) -> bool| ops.iter().filter(|op| f(op)).count();
-    e.calls = Vec::with_capacity(count(|op| {
-        matches!(op, Op::Call { .. } | Op::CallProlog { .. })
-    }));
-    e.kernels = Vec::with_capacity(count(|op| {
-        matches!(op, Op::Gemv { .. } | Op::Gemm { .. }) && !inline_product(op)
-    }));
-    e.sums = Vec::with_capacity(count(|op| matches!(op, Op::Sums { .. })));
+    let n_calls = count(|op| matches!(op, Op::Call { .. } | Op::CallProlog { .. }));
+    let n_kernels =
+        count(|op| matches!(op, Op::Gemv { .. } | Op::Gemm { .. }) && !inline_product(op));
+    let n_sums = count(|op| matches!(op, Op::Sums { .. }));
+    let mut e: Emitter<A> = Emitter::new(
+        tape,
+        bundles,
+        gather_areas,
+        *layout,
+        live,
+        &hot,
+        range.end as u32,
+        n_calls,
+        n_kernels,
+        n_sums,
+    );
     for (k, i) in range.clone().enumerate() {
         e.pos = i as u32;
         e.next_host_call = next_host_call_at_or_after[k];
@@ -2101,12 +2271,20 @@ fn emit_chunk<A: Isa>(
     // https://github.com/milanofthe/rsdag/issues/240
     e.pos = range.end as u32;
     e.flush();
-    let (bytes, batch_off) = e.isa.finish(with_batch)?;
+    let Emitter {
+        isa,
+        calls,
+        kernels,
+        sums,
+        tables,
+        ..
+    } = e;
+    let (bytes, batch_off) = isa.finish(with_batch)?;
     Ok(Emitted {
-        calls: std::mem::take(&mut e.calls),
-        kernels: std::mem::take(&mut e.kernels),
-        sums: std::mem::take(&mut e.sums),
-        tables: std::mem::take(&mut e.tables),
+        calls,
+        kernels,
+        sums,
+        tables,
         bytes,
         batch_off,
         has_host_call,
@@ -2275,7 +2453,7 @@ impl rsdag_tape::Program for NativeTape {
     fn widest_block(&self) -> usize {
         self.many_widest
     }
-    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+    fn eval_many_chunk(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
         if stride == 0 || self.n_out == 0 {
             return;
         }

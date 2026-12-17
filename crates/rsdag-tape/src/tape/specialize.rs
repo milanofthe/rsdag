@@ -75,8 +75,9 @@ impl Tape {
             .enumerate()
             .take(self.prolog_ops)
         {
-            if (self.dst[i] as usize) < self.state_len {
-                *a = self.dst[i];
+            let d = self.dst(i);
+            if (d as usize) < self.state_len {
+                *a = d;
             }
         }
         p.state = Some((state_slot_of_inst, self.state_len as u32));
@@ -312,21 +313,61 @@ impl SpecializedTape {
             .all(|(&v, &e)| (v != 0.0) == (e != 0))
     }
 
+    /// Evaluate the shortened tape into caller-owned slices with no
+    /// allocation after warm-up. `out` holds the [`n_real`](Self::n_real)
+    /// real outputs. Returns `true` if every pinned choice still holds, in
+    /// which case `out` is bit-exact against the full tape; on `false` a
+    /// region flipped and `out` is left untouched.
+    pub fn eval_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) -> bool {
+        self.run_checked_into(out, |buf| self.tape.eval_into(inputs, work, buf))
+    }
+
+    /// Evaluate the inherited prolog prefix into caller-owned `work` and
+    /// check the prolog-resident guards.
+    pub fn eval_prolog_into(&self, inputs: &[f64], work: &mut [f64]) -> bool {
+        self.tape.eval_prolog_into(inputs, work);
+        self.check_prolog_guards(inputs, work)
+    }
+
+    /// Evaluate the main phase into caller-owned slices over a buffer
+    /// prepared by [`eval_prolog_into`](Self::eval_prolog_into), checking
+    /// guards like [`eval_into`](Self::eval_into).
+    pub fn eval_main_into(&self, inputs: &[f64], work: &mut [f64], out: &mut [f64]) -> bool {
+        self.run_checked_into(out, |buf| self.tape.eval_main_into(inputs, work, buf))
+    }
+
+    fn run_checked_into(&self, out: &mut [f64], run: impl FnOnce(&mut [f64])) -> bool {
+        assert_eq!(out.len(), self.n_real, "output buffer of the wrong size");
+        let full_out = self.tape.out_len();
+        if full_out == self.n_real {
+            run(out);
+            return true;
+        }
+        rsdag_graph::scratch::with_len(full_out, 0.0, |buf| {
+            run(buf);
+            let ok = self.holds(&buf[self.n_real..]);
+            if ok {
+                out.copy_from_slice(&buf[..self.n_real]);
+            }
+            ok
+        })
+    }
+
     /// Evaluate the shortened tape. Returns `true` if every pinned choice still
     /// holds, in which case `out` is bit-exact against the full tape. On
     /// `false` a region flipped and `out` is NOT valid: re-trace on the full
     /// tape ([`Tape::eval_with`]) and respecialize.
     pub fn eval_checked(&self, inputs: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) -> bool {
-        self.tape.eval(inputs, work, out);
-        self.check_outputs(out)
+        super::grow_work_and_size_out(self.tape.work_len(), work, Some((self.n_real, out)));
+        self.eval_into(inputs, work, out)
     }
 
     /// Evaluate the inherited prolog prefix into `work` and check the guards
     /// that live in it. `false` means a *parameter* change flipped a pinned
     /// region: respecialize before running any main pass.
     pub fn eval_prolog_checked(&self, inputs: &[f64], work: &mut Vec<f64>) -> bool {
-        self.tape.eval_prolog(inputs, work);
-        self.check_prolog_guards(inputs, work)
+        super::grow_work_and_size_out(self.tape.work_len(), work, None);
+        self.eval_prolog_into(inputs, work)
     }
 
     /// The prolog-resident guards as `(operand, expected)`, for a backend
@@ -356,8 +397,8 @@ impl SpecializedTape {
         work: &mut Vec<f64>,
         out: &mut Vec<f64>,
     ) -> bool {
-        self.tape.eval_main(inputs, work, out);
-        self.check_outputs(out)
+        super::grow_work_and_size_out(self.tape.work_len(), work, Some((self.n_real, out)));
+        self.eval_main_into(inputs, work, out)
     }
 
     /// Verify guard outputs produced by another backend's evaluation of

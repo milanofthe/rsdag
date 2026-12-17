@@ -38,3 +38,68 @@ fn a_larger_buffer_from_another_tape_serves_prolog_and_main() {
     small_tape.eval_main(&inputs, &mut poisoned, &mut out);
     assert_eq!(out[0].to_bits(), fresh_o[0].to_bits());
 }
+
+#[test]
+fn multi_output_blocks_recycle_dead_slots() {
+    use rsdag_graph::{ExprId, OutputRole, ParamRole, Scope};
+    use rsdag_tape::Cache;
+
+    let mut g: Graph<F64> = Graph::new();
+    let f = {
+        let mut s = Scope::new(&mut g, "cell");
+        let a = s.param("a", ParamRole::Free);
+        let b = s.param("b", ParamRole::Free);
+        let mut y = s.add(a, b);
+        for _ in 0..8 {
+            let t = s.tanh(y);
+            y = s.add(t, a);
+        }
+        let z = s.mul(y, b);
+        s.close([(y, OutputRole::Plain), (z, OutputRole::Plain)])
+    };
+    let n = 16;
+    let xs: Vec<ExprId> = (0..n).map(|i| g.sym(&format!("x{i}"))).collect();
+    let syms: Vec<_> = xs
+        .iter()
+        .map(|&e| match *g.node(e) {
+            rsdag_graph::Node::Symbol(s) => s,
+            _ => unreachable!(),
+        })
+        .collect();
+    let mut layer: Vec<ExprId> = xs.clone();
+    for _ in 0..4 {
+        let mut next = Vec::with_capacity(n);
+        for i in 0..n {
+            let c = g.calls(f, &[0, 1], &[layer[i], layer[(i + 1) % n]]);
+            next.push(g.add(c[0], c[1]));
+        }
+        layer = next;
+    }
+    let tape = Tape::compile(&g, &layer, &syms, &Cache::new());
+    let total_call_outputs: usize = tape
+        .ops()
+        .iter()
+        .map(|op| match *op {
+            rsdag_tape::tape::Op::Call {
+                n_groups, n_out, ..
+            } => (n_groups * n_out) as usize,
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        tape.n_slots() < total_call_outputs,
+        "dead call output blocks were recycled: {} slots vs {} total call outputs",
+        tape.n_slots(),
+        total_call_outputs
+    );
+    let ins: Vec<f64> = (0..n).map(|i| 0.1 + 0.03 * i as f64).collect();
+    let env: std::collections::HashMap<_, _> =
+        syms.iter().copied().zip(ins.iter().copied()).collect();
+    let want = rsdag_tape::eval(&g, &layer, &env);
+    let mut work = vec![0.0; tape.work_len()];
+    let mut out = vec![0.0; tape.out_len()];
+    tape.eval_into(&ins, &mut work, &mut out);
+    for (k, (a, b)) in want.iter().zip(&out).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "output {k}");
+    }
+}

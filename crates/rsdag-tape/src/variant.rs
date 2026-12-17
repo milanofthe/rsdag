@@ -104,16 +104,22 @@ struct Shared {
 }
 
 struct Choice {
+    n_selects: usize,
     learned: Mutex<Specializer>,
     shortened_main: RwLock<Option<(u64, Arc<InterpretedBody>)>>,
+    has_shortened: AtomicBool,
+    off: AtomicBool,
 }
 
 impl Choice {
     fn new(body: &InterpretedBody) -> Arc<Choice> {
-        let t = &body.tape;
+        let n_selects = body.tape.n_main_selects();
         Arc::new(Choice {
-            learned: Mutex::new(Specializer::new(t.n_main_selects())),
+            n_selects,
+            learned: Mutex::new(Specializer::new(n_selects)),
             shortened_main: RwLock::new(None),
+            has_shortened: AtomicBool::new(false),
+            off: AtomicBool::new(false),
         })
     }
 }
@@ -213,8 +219,13 @@ impl Shared {
                 ver,
                 Arc::new(InterpretedBody::new(sp.into_tape(), n_out, pure)),
             ));
+            choice.has_shortened.store(true, Ordering::Release);
         } else if learned.current().is_none() {
             *spec = None;
+            choice.has_shortened.store(false, Ordering::Release);
+        }
+        if learned.off {
+            choice.off.store(true, Ordering::Release);
         }
     }
 
@@ -255,6 +266,7 @@ struct Form {
     making: Box<[AtomicBool]>,
     conds: OnceLock<Arc<dyn ExternBundle>>,
     pending: Mutex<Pending>,
+    queued: AtomicBool,
 }
 
 #[derive(Default)]
@@ -320,6 +332,7 @@ impl Form {
         if std::mem::replace(&mut p.queued, true) {
             return;
         }
+        self.queued.store(true, Ordering::Release);
         drop(p);
         let form = self.clone();
         submit(Box::new(move || loop {
@@ -327,6 +340,7 @@ impl Form {
                 let mut p = form.pending.lock().unwrap();
                 if p.rows.is_empty() {
                     p.queued = false;
+                    form.queued.store(false, Ordering::Release);
                     p.seen.clear();
                     return;
                 }
@@ -344,7 +358,7 @@ impl Form {
     }
 
     fn advancing(&self) -> bool {
-        self.pending.lock().unwrap().queued
+        self.queued.load(Ordering::Acquire)
     }
 
     fn serves(&self, v: usize, body: &InterpretedBody) -> bool {
@@ -406,6 +420,7 @@ pub struct VariantBody {
     shared: Arc<Shared>,
     full: Arc<InterpretedBody>,
     interp: Box<[OnceLock<Arc<InterpretedBody>>]>,
+    choices: Box<[OnceLock<Arc<Choice>>]>,
     form: Arc<Form>,
     reads: Arc<[u32]>,
     backend: BodyBackend,
@@ -446,10 +461,12 @@ impl VariantBody {
             making: (0..n).map(|_| AtomicBool::new(false)).collect(),
             conds: OnceLock::new(),
             pending: Mutex::default(),
+            queued: AtomicBool::new(false),
         });
         let v = VariantBody {
             reads: reads.into(),
             interp: (0..n).map(|_| OnceLock::new()).collect(),
+            choices: (0..n).map(|_| OnceLock::new()).collect(),
             form,
             full,
             shared,
@@ -531,6 +548,10 @@ impl VariantBody {
         b.as_ref()
     }
 
+    fn choice(&self, v: usize) -> &Arc<Choice> {
+        self.choices[v].get_or_init(|| self.shared.choice(v))
+    }
+
     fn specializes(&self) -> bool {
         self.policy.choices.enabled && (self.backend.compile.is_some() || self.policy.interpreted)
     }
@@ -539,13 +560,11 @@ impl VariantBody {
         if !self.specializes() {
             return None;
         }
-        let (ver, body) = self
-            .shared
-            .choice(v)
-            .shortened_main
-            .read()
-            .unwrap()
-            .clone()?;
+        let choice = self.choice(v);
+        if !choice.has_shortened.load(Ordering::Acquire) {
+            return None;
+        }
+        let (ver, body) = choice.shortened_main.read().unwrap().clone()?;
         if let Some(form) = self.form.compiled(&body) {
             return Some((ver, form, true));
         }
@@ -601,7 +620,10 @@ impl VariantBody {
         compiled: bool,
     ) {
         let policy = self.policy.choices;
-        let choice = self.shared.choice(v);
+        let choice = self.choice(v);
+        if choice.n_selects < policy.min_selects || choice.off.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(mut learned) = choice.learned.try_lock() else {
             return;
         };
@@ -611,6 +633,10 @@ impl VariantBody {
                 let trace = learned.failed(&policy, ver, failed.len() as u64);
                 if learned.current().is_none() {
                     *choice.shortened_main.write().unwrap() = None;
+                    choice.has_shortened.store(false, Ordering::Release);
+                }
+                if learned.off {
+                    choice.off.store(true, Ordering::Release);
                 }
                 if !trace {
                     return;
@@ -749,17 +775,40 @@ impl ExternBundle for VariantBody {
         self.full.pure_args()
     }
     // https://github.com/milanofthe/rsdag/issues/242
-    fn prolog_into(&self, pure: &[f64], _work: &mut [f64], state: &mut [f64]) {
+    fn prolog_into(&self, pure: &[f64], work: &mut [f64], state: &mut [f64]) {
         let v = self.variant(pure) as usize;
         let b = self.bundle(v);
         let sl = b.state_len();
-        rsdag_graph::scratch::with_len(b.work_len(), 0.0, |w| {
-            b.prolog_into(pure, w, &mut state[..sl])
-        });
+        let needed = b.work_len();
+        if work.len() >= needed {
+            b.prolog_into(pure, work, &mut state[..sl]);
+        } else {
+            rsdag_graph::scratch::with_len(needed, 0.0, |w| {
+                b.prolog_into(pure, w, &mut state[..sl])
+            });
+        }
         state[sl..self.variant_slot()].fill(0.0);
         state[self.variant_slot()] = v as f64;
     }
-    fn main_into(&self, args: &[f64], state: &[f64], _work: &mut [f64], out: &mut [f64]) {
+    fn main_into(&self, args: &[f64], state: &[f64], work: &mut [f64], out: &mut [f64]) {
+        let v = state[self.variant_slot()] as u32 as usize;
+        if self.spec_form(v).is_none() {
+            let full = self.bundle(v);
+            let sl = full.state_len();
+            let needed = full.work_len();
+            if work.len() >= needed {
+                full.main_into(args, &state[..sl], work, out);
+            } else {
+                rsdag_graph::scratch::with_len(needed, 0.0, |w| {
+                    full.main_into(args, &state[..sl], w, out)
+                });
+            }
+            if self.specializes() {
+                let at = Instances::first(1, args.len(), state.len());
+                self.observe(v, args, state, &at, None, false);
+            }
+            return;
+        }
         let at = Instances::first(1, args.len(), state.len());
         self.main_batch(args, state, out, &at);
     }

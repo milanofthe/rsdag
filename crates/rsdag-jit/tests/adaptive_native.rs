@@ -161,3 +161,56 @@ fn a_pass_dearer_than_the_compile_waits_for_it() {
         assert!(same(&o, &ro), "wait {wait}");
     }
 }
+
+#[test]
+fn adaptive_and_session_into_match_vec_paths_with_native_code() {
+    let (tape, mut ins, pure) = program(11);
+    let policy = Policy {
+        choices: rsdag_tape::ChoicePolicy {
+            min_selects: 1,
+            min_shrink_pct: 0,
+            ..Default::default()
+        },
+        kick_after: 2,
+        ..Policy::default()
+    };
+    let a = Adaptive::new(tape, policy, Some(rsdag_jit::compiler()));
+    let reference = a.tape();
+    let mut rng = Rng::new(77);
+    let mut work = vec![0.0; a.work_len()];
+    let mut out = vec![0.0; a.out_len()];
+    let (mut rw, mut ro) = (Vec::new(), Vec::new());
+    let mut session = rsdag_tape::Session::new(&a, ins.clone());
+    for episode in 0..30 {
+        drift(&mut rng, &mut ins, &pure, true);
+        if episode % 3 == 0 {
+            a.eval_into(&ins, &mut work, &mut out);
+            reference.eval(&ins, &mut rw, &mut ro);
+            assert!(same(&out, &ro), "episode {episode}: eval_into");
+            continue;
+        }
+        let mut ep = a.eval_prolog_into(&ins, &mut work);
+        session.inputs_mut().copy_from_slice(&ins);
+        session.eval_prolog_into(&a);
+        for it in 0..6 {
+            drift(&mut rng, &mut ins, &pure, false);
+            a.eval_main_into(&mut ep, &ins, &mut work, &mut out);
+            reference.eval(&ins, &mut rw, &mut ro);
+            assert!(
+                same(&out, &ro),
+                "episode {episode} iter {it}: eval_main_into"
+            );
+            session.inputs_mut().copy_from_slice(&ins);
+            session.eval_into(&a, &mut out);
+            assert!(
+                same(&out, &ro),
+                "episode {episode} iter {it}: session.eval_into"
+            );
+        }
+        if episode % 8 == 4 {
+            rspool::background::drain();
+        }
+    }
+    rspool::background::drain();
+    assert!(a.stats().native, "native code landed during *_into calls");
+}
