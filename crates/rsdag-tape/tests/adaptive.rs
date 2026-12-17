@@ -181,3 +181,223 @@ fn a_specialization_is_compiled_where_the_interpreted_one_does_not_serve() {
         "the specialization's native code serves: {st:?}"
     );
 }
+
+fn xorshift_unit(s: &mut u64) -> f64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    (*s >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[test]
+fn bodies_specialize_over_their_choices_and_stay_the_full_bodies() {
+    use common::{choice_device, choice_tape, Circuit};
+    use rsdag_graph::ExprId;
+
+    let circuit = |n: usize| common::circuit(n, |g| choice_device(g, false), &["p"]);
+    let spec_counts = |f: Box<dyn FnOnce()>| -> Option<[u64; 2]> {
+        let ctx = rsprobe::Context::new();
+        {
+            let _on = ctx.enter();
+            let _s = rsprobe::scope!("counted");
+            f();
+        }
+        let r = ctx.record();
+        r.find(&["counted"])?;
+        let sum = |m: &str| r.nodes.iter().map(|n| n.get(m)).sum();
+        Some([sum("specializations built"), sum("specializations off")])
+    };
+    let match_plain = |n: usize, steps: usize, step: Box<dyn Fn(usize, usize) -> f64>| {
+        let c = circuit(n);
+        let (spec, plain) = (choice_tape(&c, true), choice_tape(&c, false));
+        let mut ins: Vec<f64> = (0..n)
+            .flat_map(|i| [0.7 + 0.2 * i as f64 / n as f64, 0.6 + 0.001 * i as f64])
+            .collect();
+        let (mut ws, mut wp) = (vec![0.0; spec.work_len()], vec![0.0; plain.work_len()]);
+        let (mut got, mut want) = (vec![0.0; spec.out_len()], vec![0.0; plain.out_len()]);
+        spec.eval_prolog_into(&ins, &mut ws);
+        plain.eval_prolog_into(&ins, &mut wp);
+        for k in 0..steps {
+            for i in 0..n {
+                ins[2 * i] += step(i, k);
+            }
+            spec.eval_main_into(&ins, &mut ws, &mut got);
+            plain.eval_main_into(&ins, &mut wp, &mut want);
+            assert!(same(&got, &want), "{n} instances, step {k}");
+        }
+    };
+    let drift = spec_counts(Box::new(|| {
+        match_plain(
+            64,
+            60,
+            Box::new(|i, _| 0.004 * if i % 2 == 0 { 1.0 } else { -1.0 }),
+        )
+    }));
+    let change = spec_counts(Box::new(|| {
+        match_plain(64, 30, Box::new(|_, k| if k == 4 { 1.2 } else { 0.0 }))
+    }));
+    let seed = std::cell::Cell::new(11u64);
+    let jumps = spec_counts(Box::new(move || {
+        match_plain(
+            64,
+            40,
+            Box::new(move |_, k| {
+                if k < 3 {
+                    return 0.0;
+                }
+                let mut s = seed.get();
+                let d = 2.4 * xorshift_unit(&mut s) - 1.2;
+                seed.set(s);
+                d
+            }),
+        )
+    }));
+    if let (Some(drift), Some(change), Some(jumps)) = (drift, change, jumps) {
+        assert!(drift[0] >= 2 && drift[1] == 0, "drift: {drift:?}");
+        assert!(change[0] > 0 && change[1] == 0, "change: {change:?}");
+        assert!(jumps[1] > 0, "jumps turn specialization off: {jumps:?}");
+    }
+
+    let n = 32;
+    let mut c = circuit(n);
+    let jac = rsdag_graph::sparse_jacobian(&mut c.g, &c.roots, &c.syms);
+    let entries: Vec<ExprId> = jac.iter().flat_map(|r| r.iter().map(|&(_, e)| e)).collect();
+    let d = Circuit {
+        roots: entries,
+        ..c
+    };
+    let (spec, plain) = (choice_tape(&d, true), choice_tape(&d, false));
+    let mut ins: Vec<f64> = (0..n)
+        .flat_map(|i| [0.7 + 0.2 * i as f64 / n as f64, 0.6])
+        .collect();
+    let (mut ws, mut wp) = (vec![0.0; spec.work_len()], vec![0.0; plain.work_len()]);
+    let (mut got, mut want) = (vec![0.0; spec.out_len()], vec![0.0; plain.out_len()]);
+    spec.eval_prolog_into(&ins, &mut ws);
+    plain.eval_prolog_into(&ins, &mut wp);
+    for k in 0..30 {
+        for i in 0..n {
+            ins[2 * i] += 0.005 * if (i + k) % 3 == 0 { 1.0 } else { -0.5 };
+        }
+        spec.eval_main_into(&ins, &mut ws, &mut got);
+        plain.eval_main_into(&ins, &mut wp, &mut want);
+        assert!(same(&got, &want), "deriv step {k}");
+    }
+}
+
+#[test]
+fn specialize_main_guards_and_unpinned_selects() {
+    use common::sym;
+    use rsdag_graph::node::CmpOp;
+    use rsdag_tape::Guards;
+
+    let mut g: Graph<F64> = Graph::new();
+    let (a, sa) = sym(&mut g, "a");
+    let (b, sb) = sym(&mut g, "b");
+    let (p, sp) = sym(&mut g, "p");
+    let (q, sq) = sym(&mut g, "q");
+    let pq = g.mul(p, q);
+    let e = g.exp(pq);
+    let ab = g.mul(a, b);
+    let x = g.add(ab, e);
+    let c1 = g.cmp(CmpOp::Lt, a, q);
+    let t1 = g.mul(b, pq);
+    let t1 = g.add(t1, x);
+    let sx = g.sin(x);
+    let e1 = g.mul(sx, e);
+    let s1 = g.select(c1, t1, e1);
+    let zero = g.zero();
+    let c2 = g.cmp(CmpOp::Gt, x, zero);
+    let sq1 = g.mul(s1, s1);
+    let ns1 = g.neg(s1);
+    let s2 = g.select(c2, sq1, ns1);
+    let c3 = g.cmp(CmpOp::Gt, b, p);
+    let eb = g.exp(b);
+    let half = g.konst_f64(0.5);
+    let a2 = g.mul(a, a);
+    let a2 = g.add(a2, half);
+    let la = g.ln(a2);
+    let s3 = g.select(c3, eb, la);
+    let s4 = g.select(c1, e, s3);
+    let inner = g.select(c3, s1, x);
+    let s5 = g.select(c2, inner, s4);
+    let o1 = g.add(s2, s3);
+    let o2 = g.mul(s4, s5);
+    let cond = g.add(a, b);
+    let s6 = g.select(cond, s2, e1);
+    let t = Tape::compile_split(
+        &g,
+        &[o1, o2, s1, x, s6],
+        &[sa, sb, sp, sq],
+        &[false, false, true, true],
+        &rsdag_tape::Cache::new(),
+    );
+    let n = t.n_main_selects();
+    assert!(n >= 5);
+    let sl = t.state_len();
+    let draw = |s: &mut u64| xorshift_unit(s) * 4.0 - 2.0;
+    let trace_main = |x: &[f64], w: &mut [f64]| {
+        let mut out = vec![0.0; t.out_len()];
+        let mut tr = Vec::new();
+        t.eval_main_with(x, w, &mut out, &mut tr);
+        (out, tr)
+    };
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let (mut held, mut flipped) = (0, 0);
+    for _ in 0..100 {
+        let (pv, qv) = (draw(&mut s), draw(&mut s));
+        let x0 = [draw(&mut s), draw(&mut s), pv, qv];
+        let mut w = Vec::new();
+        t.eval_prolog(&x0, &mut w);
+        let (_, trace) = trace_main(&x0, &mut w);
+        let sp = t.specialize_main(&trace, &vec![true; n], Guards::Each);
+        let counted = t.specialize_main(&trace, &vec![true; n], Guards::Count);
+        let st = sp.tape();
+        assert!(sp.n_ops() < t.n_ops() && st.state_len() == sl);
+        let mut ws = Vec::new();
+        st.eval_prolog(&x0, &mut ws);
+        assert!(same(&ws[..sl], &w[..sl]));
+        ws.resize(st.work_len().max(ws.len()), 0.0);
+        for _ in 0..20 {
+            let mut x = [draw(&mut s), draw(&mut s), pv, qv];
+            if draw(&mut s) > 1.8 {
+                x[(s % 2) as usize] = f64::NAN;
+            }
+            let (want, _) = trace_main(&x, &mut w);
+            ws[..sl].copy_from_slice(&w[..sl]);
+            let mut got = vec![0.0; st.out_len()];
+            st.eval_main_into(&x, &mut ws, &mut got);
+            let (real, guards) = got.split_at(sp.n_real());
+            let ct = counted.tape();
+            let mut wc = vec![0.0; ct.work_len()];
+            wc[..sl].copy_from_slice(&w[..sl]);
+            let mut gc = vec![0.0; ct.out_len()];
+            ct.eval_main_into(&x, &mut wc, &mut gc);
+            let (real_c, count) = gc.split_at(counted.n_real());
+            assert_eq!(counted.holds(count), sp.holds(guards));
+            if sp.holds(guards) {
+                held += 1;
+                assert!(same(real, &want) && same(real_c, &want));
+            } else {
+                flipped += 1;
+            }
+        }
+    }
+    assert!(held > 50 && flipped > 50);
+
+    let x0 = [0.3, -0.7, 0.2, 0.9];
+    let mut w = Vec::new();
+    t.eval_prolog(&x0, &mut w);
+    let (_, trace) = trace_main(&x0, &mut w);
+    let none = t.specialize_main(&trace, &vec![false; n], Guards::Each);
+    assert_eq!(none.tape().out_len(), none.n_real());
+    let mut ws = vec![0.0; none.tape().work_len()];
+    none.tape().eval_prolog_into(&x0, &mut ws);
+    for _ in 0..50 {
+        let x = [draw(&mut s), draw(&mut s), 0.2, 0.9];
+        let (want, _) = trace_main(&x, &mut w);
+        ws[..sl].copy_from_slice(&w[..sl]);
+        let mut got = vec![0.0; none.tape().out_len()];
+        none.tape().eval_main_into(&x, &mut ws, &mut got);
+        assert!(same(&got, &want));
+    }
+}

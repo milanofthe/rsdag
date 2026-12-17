@@ -15,6 +15,9 @@
 //! evaluates, traces, builds and keeps the forms, by the version it hands
 //! out.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
+
 use crate::constants::PERCENT;
 
 /// When specializing against the choices pays. The defaults are what a
@@ -51,19 +54,224 @@ impl Default for ChoicePolicy {
     }
 }
 
+impl ChoicePolicy {
+    pub(crate) fn interpreted_serves(&self, ops: usize, full: usize, compiled: bool) -> bool {
+        !compiled || ops * self.interp_cost <= full
+    }
+}
+
+pub(crate) enum Outcome {
+    Full {
+        evals: u64,
+        may_trace: bool,
+    },
+    Held {
+        ver: u64,
+        evals: u64,
+        compiled: bool,
+    },
+    Failed {
+        ver: u64,
+        evals: u64,
+        flips: u64,
+    },
+}
+
+pub(crate) enum Action<S> {
+    None,
+    Trace,
+    Compile(u64, S),
+}
+
+pub(crate) struct ChoiceDriver<S> {
+    n_selects: usize,
+    off: AtomicBool,
+    has_current: AtomicBool,
+    current: RwLock<Option<(u64, S)>>,
+    learned: Mutex<Specializer>,
+}
+
+impl<S: Clone> ChoiceDriver<S> {
+    pub(crate) fn new(selects: usize) -> Self {
+        ChoiceDriver {
+            n_selects: selects,
+            off: AtomicBool::new(false),
+            has_current: AtomicBool::new(false),
+            current: RwLock::new(None),
+            learned: Mutex::new(Specializer::new(selects)),
+        }
+    }
+
+    pub(crate) fn is_off(&self) -> bool {
+        self.off.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn eligible(&self, policy: &ChoicePolicy) -> bool {
+        policy.enabled && self.n_selects >= policy.min_selects && !self.is_off()
+    }
+
+    pub(crate) fn current(&self) -> Option<(u64, S)> {
+        if !self.has_current.load(Ordering::Acquire) {
+            return None;
+        }
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn try_stats(&self) -> Option<(u64, u64, bool)> {
+        let st = self.learned.try_lock().ok()?;
+        Some((st.built, st.flips, st.off))
+    }
+
+    pub(crate) fn ran(&self, n: u64) {
+        if let Ok(mut st) = self.learned.try_lock() {
+            st.ran(n);
+        }
+    }
+
+    pub(crate) fn cool(&self, policy: &ChoicePolicy) {
+        self.learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cool(policy);
+    }
+
+    pub(crate) fn landed(&self, ver: u64) -> bool {
+        self.learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .landed(ver)
+    }
+
+    pub(crate) fn learn<'t>(
+        &self,
+        policy: &ChoicePolicy,
+        traces: impl IntoIterator<Item = &'t [u8]>,
+        full: usize,
+        build: impl FnOnce(&[u8], &[bool]) -> (S, usize),
+    ) -> Option<(u64, S)> {
+        let mut st = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        let built = st.learn(policy, traces, full, build);
+        let mut cur = self.current.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((ver, spec)) = built {
+            *cur = Some((ver, spec.clone()));
+            self.has_current.store(true, Ordering::Release);
+            if st.off {
+                self.off.store(true, Ordering::Release);
+            }
+            return Some((ver, spec));
+        }
+        if st.current().is_none() {
+            *cur = None;
+            self.has_current.store(false, Ordering::Release);
+        }
+        if st.off {
+            self.off.store(true, Ordering::Release);
+        }
+        None
+    }
+
+    pub(crate) fn observe(
+        &self,
+        policy: &ChoicePolicy,
+        outcome: Outcome,
+        blocking: bool,
+        can_compile: bool,
+        status: impl FnOnce(&S) -> (bool, bool),
+    ) -> Action<S> {
+        let mut st = if blocking {
+            self.learned.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            let Ok(st) = self.learned.try_lock() else {
+                return Action::None;
+            };
+            st
+        };
+        match outcome {
+            Outcome::Failed { ver, evals, flips } => {
+                if evals > 0 {
+                    st.ran(evals);
+                }
+                let trace = st.failed(policy, ver, flips);
+                if st.current().is_none() {
+                    *self.current.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.has_current.store(false, Ordering::Release);
+                }
+                if st.off {
+                    self.off.store(true, Ordering::Release);
+                }
+                if trace {
+                    Action::Trace
+                } else {
+                    Action::None
+                }
+            }
+            Outcome::Held {
+                ver,
+                evals,
+                compiled,
+            } => {
+                st.ran(evals);
+                st.held(ver, evals);
+                if compiled || !can_compile {
+                    return Action::None;
+                }
+                self.compile_due_locked(&mut st, policy, status)
+                    .map_or(Action::None, |(v, s)| Action::Compile(v, s))
+            }
+            Outcome::Full { evals, may_trace } => {
+                st.ran(evals);
+                if may_trace && st.due(policy) {
+                    return Action::Trace;
+                }
+                if !can_compile {
+                    return Action::None;
+                }
+                self.compile_due_locked(&mut st, policy, status)
+                    .map_or(Action::None, |(v, s)| Action::Compile(v, s))
+            }
+        }
+    }
+
+    pub(crate) fn compile_due(
+        &self,
+        policy: &ChoicePolicy,
+        status: impl FnOnce(&S) -> (bool, bool),
+    ) -> Option<(u64, S)> {
+        let mut st = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        self.compile_due_locked(&mut st, policy, status)
+    }
+
+    fn compile_due_locked(
+        &self,
+        st: &mut Specializer,
+        policy: &ChoicePolicy,
+        status: impl FnOnce(&S) -> (bool, bool),
+    ) -> Option<(u64, S)> {
+        st.current()?;
+        let (at, spec) = self.current()?;
+        let (compiled, serves) = status(&spec);
+        let have = compiled.then_some(at);
+        let ver = st.compile_due(policy, have, serves)?;
+        Some((ver, spec))
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct Specializer {
+struct Specializer {
     n_selects: usize,
     held_trace: Vec<u8>,
     unpinned: Vec<bool>,
     evals: u64,
-    pub(crate) flips: u64,
+    flips: u64,
     region_changes: u64,
     cooldown_until: u64,
-    pub(crate) off: bool,
+    off: bool,
     version: u64,
     has_current: bool,
-    pub(crate) built: u64,
+    built: u64,
     held_since_built: u64,
     compiles: u32,
     compiling: bool,
@@ -71,7 +279,7 @@ pub(crate) struct Specializer {
 }
 
 impl Specializer {
-    pub(crate) fn new(selects: usize) -> Specializer {
+    fn new(selects: usize) -> Specializer {
         Specializer {
             n_selects: selects,
             unpinned: vec![false; selects],
@@ -79,25 +287,21 @@ impl Specializer {
         }
     }
 
-    pub(crate) fn eligible(&self, policy: &ChoicePolicy) -> bool {
-        policy.enabled && self.n_selects >= policy.min_selects
-    }
-
-    pub(crate) fn current(&self) -> Option<u64> {
+    fn current(&self) -> Option<u64> {
         (self.has_current && !self.off).then_some(self.version)
     }
 
-    pub(crate) fn ran(&mut self, n: u64) {
+    fn ran(&mut self, n: u64) {
         self.evals += n;
     }
 
-    pub(crate) fn held(&mut self, version: u64, n: u64) {
+    fn held(&mut self, version: u64, n: u64) {
         if self.current() == Some(version) {
             self.held_since_built += n;
         }
     }
 
-    pub(crate) fn failed(&mut self, policy: &ChoicePolicy, version: u64, n: u64) -> bool {
+    fn failed(&mut self, policy: &ChoicePolicy, version: u64, n: u64) -> bool {
         if self.current() != Some(version) {
             return false;
         }
@@ -117,11 +321,15 @@ impl Specializer {
         self.claim_trace()
     }
 
-    pub(crate) fn due(&mut self, policy: &ChoicePolicy) -> bool {
-        self.eligible(policy) && self.current().is_none() && self.ready() && self.claim_trace()
+    fn due(&mut self, policy: &ChoicePolicy) -> bool {
+        policy.enabled
+            && self.n_selects >= policy.min_selects
+            && self.current().is_none()
+            && self.ready()
+            && self.claim_trace()
     }
 
-    pub(crate) fn cool(&mut self, policy: &ChoicePolicy) {
+    fn cool(&mut self, policy: &ChoicePolicy) {
         self.cooldown_until = self.evals + policy.flip_cooldown;
     }
 
@@ -133,7 +341,7 @@ impl Specializer {
         !std::mem::replace(&mut self.trace_on_its_way, true)
     }
 
-    pub(crate) fn learn<'t, S>(
+    fn learn<'t, S>(
         &mut self,
         policy: &ChoicePolicy,
         traces: impl IntoIterator<Item = &'t [u8]>,
@@ -176,16 +384,7 @@ impl Specializer {
         self.held_trace.extend_from_slice(trace);
     }
 
-    pub(crate) fn interpreted_serves(
-        policy: &ChoicePolicy,
-        ops: usize,
-        full: usize,
-        compiled: bool,
-    ) -> bool {
-        !compiled || ops * policy.interp_cost <= full
-    }
-
-    pub(crate) fn compile_due(
+    fn compile_due(
         &mut self,
         policy: &ChoicePolicy,
         have: Option<u64>,
@@ -204,7 +403,7 @@ impl Specializer {
         Some(v)
     }
 
-    pub(crate) fn landed(&mut self, version: u64) -> bool {
+    fn landed(&mut self, version: u64) -> bool {
         self.compiling = false;
         self.current() == Some(version)
     }
