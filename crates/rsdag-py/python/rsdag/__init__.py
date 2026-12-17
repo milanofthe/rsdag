@@ -17,6 +17,15 @@ and batched where they are leaves:
 
     cell = jit(lambda a, b: [a * b, np.sin(a)])
     chain = jit(lambda x: [cell(x[k], x[k + 1])[0] for k in range(3)])
+
+A system states what its parameters and outputs stand for with roles: a
+`Scope` hands out parameters with a `ParamRole` and closes a `Function` over
+outputs with an `OutputRole`, and a function is called with tracers inside
+another scope:
+
+    s = Scope()
+    x, u, tau = s.param(ParamRole.State(0)), s.param(ParamRole.Input(0, 0)), s.param(ParamRole.Param())
+    lag = s.close([((u - x) / tau, OutputRole.StateDeriv(0))])
 """
 
 import builtins
@@ -25,13 +34,14 @@ import math
 import numpy as np
 
 from ._rsdag import (
-    Dispatch, Program, Scope, Tracer,
+    Crossing, Dispatch, Function, OutputRole, ParamRole, Program, Scope, Tracer,
     select as _select, matmul as _matmul, reduce as _reduce, solve as _solve,
     set_threads, threads,
 )
 
 __all__ = [
-    "Scope", "Tracer", "Program", "trace", "jit", "jacobian", "grad", "where", "clip",
+    "Scope", "Tracer", "Program", "Function", "ParamRole", "OutputRole", "Crossing",
+    "trace", "jit", "jacobian", "grad", "where", "clip",
     "gt", "ge", "lt", "le", "eq", "ne",
     "dot", "matmul", "sum", "solve", "set_threads", "threads",
 ]
@@ -106,8 +116,7 @@ def where(cond, a, b):
 
 def _compare_as_objects(ufunc, a, b):
     if _is_traced(a) or _is_traced(b):
-        out = ufunc(np.asarray(a, dtype=object), np.asarray(b, dtype=object), dtype=object)
-        return out if np.ndim(out) else out[()]
+        return ufunc(np.asarray(a, dtype=object), np.asarray(b, dtype=object), dtype=object)
     return ufunc(a, b)
 
 
