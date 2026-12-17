@@ -1533,9 +1533,9 @@ impl Forest {
         if let Some(mask) = pure_inputs {
             let mut pure_list: HashMap<(u32, Site), bool> = HashMap::default();
             let mut site_pure = |f: u32, site: Site, pure: &[bool]| {
-                *pure_list
-                    .entry((f, site))
-                    .or_insert_with(|| call_ops(f, site).iter().all(|a| pure[bp(*a)]))
+                *pure_list.entry((f, site)).or_insert_with(|| {
+                    !runs_every_evaluation(ctx, f) && call_ops(f, site).iter().all(|a| pure[bp(*a)])
+                })
             };
             for (i, id) in base.iter().enumerate() {
                 pure[i] = match *ctx.node(*id) {
@@ -1638,7 +1638,8 @@ impl Forest {
     }
 
     fn site_pure<K: Field>(&self, ctx: &Graph<K>, f: u32, site: Site) -> bool {
-        (self.call_ops(ctx, f, site).iter()).all(|&a| self.pure[self.pos(a)])
+        !runs_every_evaluation(ctx, f)
+            && (self.call_ops(ctx, f, site).iter()).all(|&a| self.pure[self.pos(a)])
     }
 
     fn lower<K: Field>(
@@ -2465,6 +2466,10 @@ fn divisor_power(n: i64) -> Option<i32> {
         true => i32::try_from(n.unsigned_abs()).ok(),
         false => None,
     }
+}
+
+fn runs_every_evaluation<K: Field>(ctx: &Graph<K>, f: u32) -> bool {
+    (ctx.func(FuncId(f)).extern_body()).is_some_and(|b| b.ordered())
 }
 
 // https://github.com/milanofthe/rsdag/issues/279

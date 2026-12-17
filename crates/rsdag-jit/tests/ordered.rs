@@ -113,3 +113,33 @@ fn ordered_calls_run_in_program_order_on_the_evaluating_thread() {
         assert!(here, "{name}: every call on the evaluating thread");
     }
 }
+
+#[test]
+fn ordered_calls_over_parameters_run_in_every_main_phase() {
+    let log: Log = Arc::default();
+    let mut g: Graph<F64> = Graph::new();
+    let bundle = Arc::new(Logged {
+        log: log.clone(),
+        ordered: true,
+    });
+    let plain = [(Output::Slot(0), OutputRole::Plain)];
+    let f = g.define_extern_func("ordered", &[ParamRole::Free], bundle, plain);
+    let ((p, ps), (x, xs)) = (sym(&mut g, "p"), sym(&mut g, "x"));
+    let three = g.konst_f64(3.0);
+    let of_parameter = g.call(f, 0, &[p]);
+    let of_constant = g.call(f, 0, &[three]);
+    let scaled = g.mul(of_parameter, of_constant);
+    let root = g.add(scaled, x);
+    let tape = Tape::compile_split(&g, &[root], &[ps, xs], &[true, false], &Default::default());
+    let native = NativeTape::compile(&tape).expect("native code");
+    for p in [&tape as &dyn Program, &native] {
+        let (mut w, mut out) = (Vec::new(), Vec::new());
+        log.lock().unwrap().clear();
+        p.eval_prolog(&[0.5, 0.0], &mut w);
+        for x in [1.0, 2.0, 3.0] {
+            p.eval_main(&[0.5, x], &mut w, &mut out);
+            assert_eq!(out, [1.0 * 6.0 + x]);
+        }
+        assert_eq!(log.lock().unwrap().len(), 6, "two calls per main phase");
+    }
+}

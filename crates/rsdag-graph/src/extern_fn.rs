@@ -136,8 +136,10 @@ pub trait ExternBundle: Send + Sync {
     /// whose result depends on the calls before it (a random number, a
     /// state of its own) or that runs code that two threads may not enter
     /// at once needs this. A tape runs such a call on its own and never in
-    /// a stage. The body of a function has no calls, because a function
-    /// that calls others is compiled into the program that calls it.
+    /// a stage, and in the main phase also where its arguments are
+    /// parameters, so that every evaluation calls it. The body of a
+    /// function has no calls, because a function that calls others is
+    /// compiled into the program that calls it.
     fn ordered(&self) -> bool {
         false
     }
