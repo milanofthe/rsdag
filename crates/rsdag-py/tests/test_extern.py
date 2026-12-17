@@ -184,6 +184,43 @@ def test_the_jacobian_may_be_an_array():
     assert s.jacobian(f(x, y)).eval(0.3, 0.4) == list(np.ravel(pair_jacobian(0.3, 0.4)))
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_a_jacobian_of_some_inputs_leaves_the_others_to_central_differences(native):
+    f = Counted(pair)
+    first = Counted(lambda a, b: [[math.cos(a) * b], [math.exp(a - b)]])
+    s = Scope()
+    x, y = s.input(), s.input()
+    J = s.jacobian(s.extern(f, 2, 2, jacobian=first, wrt=[0])(x, y))
+    swapped = lambda a, b: [row[::-1] for row in pair_jacobian(a, b)]
+    P = s.jacobian(s.extern(pair, 2, 2, jacobian=swapped, wrt=[1, 0])(x, y))
+    if native:
+        J.compile_native()
+        P.compile_native()
+    for a, b in POINTS:
+        exact = np.array(pair_jacobian(a, b))
+        partial = np.array(J.eval(a, b)).reshape(2, 2)
+        assert np.array_equal(partial[:, 0], exact[:, 0])
+        assert np.max(np.abs(partial[:, 1] - exact[:, 1])) <= EXTERN_DIFFERENCE
+        assert (len(f.take()), len(first.take())) == (2, 1), "two calls for the other input"
+        assert P.eval(a, b) == list(exact.ravel())
+
+
+def test_the_inputs_of_a_jacobian_are_distinct_inputs_of_the_function():
+    s = Scope()
+    with pytest.raises(ValueError, match="wrt names the inputs of a jacobian"):
+        s.extern(pair, 2, 2, wrt=[0])
+    for wrong in ([0, 0], [2], [0, 1, 2]):
+        with pytest.raises(ValueError, match="wrt takes distinct indices of the 2 inputs"):
+            s.extern(pair, 2, 2, jacobian=pair_jacobian, wrt=wrong)
+    x, y = s.input(), s.input()
+    f = s.extern(pair, 2, 2, jacobian=pair_jacobian, wrt=[0])
+    with pytest.raises(ValueError, match="expected 2 rows of 1 floats"):
+        s.jacobian(f(x, y)).eval(0.1, 0.2)
+    empty = s.extern(pair, 2, 2, jacobian=pair_jacobian, wrt=[])
+    central = np.array(s.jacobian(empty(x, y)).eval(0.3, -0.4))
+    assert np.max(np.abs(central - np.ravel(pair_jacobian(0.3, -0.4)))) <= EXTERN_DIFFERENCE
+
+
 def residual(x, y):
     if x > 100.0:
         raise AssertionError("diverged")

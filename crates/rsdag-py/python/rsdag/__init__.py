@@ -37,7 +37,8 @@ function of a scope. Every evaluation of a program that reads a call of it
 calls the function with the values of the arguments. The derivatives come
 from `jacobian`, which returns the `n_outputs` by `n_inputs` matrix, or
 from central differences without it, and only a program that reads a
-derivative computes them:
+derivative computes them. With `wrt`, the matrix has one column for each of
+the inputs that `wrt` lists, and central differences give the others:
 
     table = s.extern(lambda v: float(np.interp(v, grid, values)), 1)
     y = table(x) * tau

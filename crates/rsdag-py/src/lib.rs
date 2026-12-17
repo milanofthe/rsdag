@@ -577,20 +577,24 @@ impl Scope {
     /// floats. The derivatives come from `jacobian(*floats)`, an
     /// `n_outputs` by `n_inputs` matrix, or from central differences of
     /// `func` without it, and only a program that reads one computes them.
+    /// With `wrt`, a list of input indices, the Jacobian has one column for
+    /// each of these inputs in their order, and the derivatives with respect
+    /// to the other inputs come from central differences.
     /// A program that reads a second derivative is refused.
-    #[pyo3(name = "extern", signature = (func, n_inputs, n_outputs = 1, jacobian = None))]
+    #[pyo3(name = "extern", signature = (func, n_inputs, n_outputs = 1, jacobian = None, wrt = None))]
     pub fn extern_fn(
         &self,
         func: &Bound<'_, PyAny>,
         n_inputs: usize,
         n_outputs: usize,
         jacobian: Option<&Bound<'_, PyAny>>,
+        wrt: Option<Vec<usize>>,
     ) -> PyResult<Extern> {
         if n_outputs == 0 {
             return Err(PyValueError::new_err("an extern function has an output"));
         }
         let mut g = self.g.graph.borrow_mut();
-        let f = callable::define(&mut g, func, jacobian, n_inputs, n_outputs)?;
+        let f = callable::define(&mut g, func, jacobian, wrt, n_inputs, n_outputs)?;
         Ok(Extern {
             g: self.g.clone(),
             f,
