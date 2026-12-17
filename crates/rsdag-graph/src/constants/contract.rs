@@ -59,24 +59,6 @@ pub const F64_EXP_BIAS: i64 = 1023;
 /// The fraction bits of an `f64`, below its exponent.
 pub const F64_FRAC_BITS: u32 = 52;
 
-/// The column-panel widths of the blocked elimination in
-/// [`solve`](crate::semantics::solve): the panel's own updates run one
-/// element at a time, the trailing update as a product, and the balance
-/// moves with the size (measured: 16 wins below about five hundred
-/// unknowns, 32 above). A width is a constant of its instantiation so the
-/// panel loops unroll. The panel decides the order of a solve's
-/// operations, so it is part of the contract.
-pub const LU_PANEL_SMALL: usize = 16;
-/// See [`LU_PANEL_SMALL`].
-pub const LU_PANEL_LARGE: usize = 32;
-/// Systems of fewer unknowns than this use [`LU_PANEL_SMALL`].
-pub const LU_PANEL_SWITCH: usize = 512;
-/// Systems of at most this many unknowns are eliminated right-looking
-/// without panels: each pivot updates the whole trailing matrix and the
-/// right-hand sides row by row (one product and one difference per entry),
-/// which at these sizes beats the panel machinery.
-pub const LU_UNBLOCKED_MAX: usize = 64;
-
 /// Largest exponent [`Field::powi`](crate::Field::powi) folds exactly for a
 /// rational base other than `1` or `-1`; past it (the digits grow with the
 /// exponent) a power of a constant stays a node and evaluates in floating
@@ -87,4 +69,4 @@ pub const EXACT_POWI_MAX: u64 = 1024;
 /// meaning of an existing node changes; adding a variant at the end of an
 /// enum does not need it, because an older reader fails on the unknown
 /// discriminant anyway.
-pub const MODULE_VERSION: u32 = 2;
+pub const MODULE_VERSION: u32 = 3;

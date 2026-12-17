@@ -189,10 +189,6 @@ impl Cone {
         self.at.get(e).expect("a node of the cone") as usize
     }
 
-    pub(crate) fn find(&self, e: ExprId) -> Option<usize> {
-        self.at.get(e).map(|k| k as usize)
-    }
-
     pub(crate) fn in_arena_order(mut self) -> Cone {
         self.nodes.sort_unstable();
         for (k, &e) in self.nodes.iter().enumerate() {

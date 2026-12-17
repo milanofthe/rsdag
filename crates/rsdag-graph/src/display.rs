@@ -143,10 +143,6 @@ fn write_node<K: Field>(
             out.push(')');
         }
         Node::Reduce(op, l) => list(op.name(), ctx.args(l), out),
-        Node::Solve(l, i) => {
-            let (n, _, _) = ctx.solve_args(l);
-            out.push_str(&format!("solve{n}[{i}]"));
-        }
         Node::Dot(l) => {
             let (a, b) = ctx.dot_args(l);
             out.push_str("dot(");

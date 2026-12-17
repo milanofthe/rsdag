@@ -61,35 +61,6 @@ fn the_evaluation_paths_do_not_allocate() {
         0,
         "a call of a body allocated"
     );
-
-    let orders = [3usize, 80];
-    assert!(orders[0] <= rsdag_graph::constants::LU_UNBLOCKED_MAX);
-    assert!(orders[1] > rsdag_graph::constants::LU_UNBLOCKED_MAX);
-    for n in orders {
-        let mut g: Graph<F64> = Graph::new();
-        let xs: Vec<_> = (0..n).map(|i| g.sym(&format!("x{i}"))).collect();
-        let syms: Vec<_> = xs.iter().map(|&x| symbol_of(&g, x)).collect();
-        let one = g.one();
-        let a: Vec<_> = (0..n * n)
-            .map(|k| {
-                if k / n == k % n {
-                    g.add(xs[k % n], one)
-                } else {
-                    xs[(k + 1) % n]
-                }
-            })
-            .collect();
-        let x = g.solve_dense(a, xs.clone());
-        let tape = Tape::compile(&g, &x, &syms, &rsdag_tape::Cache::new());
-        let vals: Vec<f64> = (0..n).map(|i| 1.0 + i as f64 * 0.01).collect();
-        let mut work = vec![0.0; tape.work_len()];
-        let mut out = vec![0.0; tape.out_len()];
-        assert_eq!(
-            after_a_warm_up(5, || tape.eval_into(&vals, &mut work, &mut out)),
-            0,
-            "solve of {n} allocated"
-        );
-    }
 }
 
 #[test]

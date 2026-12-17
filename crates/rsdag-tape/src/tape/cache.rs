@@ -78,9 +78,6 @@ impl Cache {
 
     pub(crate) fn body_exact<K: Field>(&self, ctx: &Graph<K>, f: FuncId, needed: &[u32]) -> Body {
         let func = ctx.func(f);
-        if func.root().is_some() {
-            return self.body_for(ctx, f, needed);
-        }
         if func.extern_body().is_none() {
             let mut exprs: Vec<u32> = (needed.iter().copied())
                 .filter(|&k| matches!(func.outputs()[k as usize], Output::Expr(_)))
@@ -111,32 +108,16 @@ impl Cache {
 
     fn build_body<K: Field>(&self, ctx: &Graph<K>, f: FuncId, needed: &[u32]) -> Body {
         let func = ctx.func(f);
-        let slot_of = || -> Vec<Option<u32>> {
-            (func.outputs().iter())
-                .map(|o| match o {
-                    Output::Slot(k) => Some(*k),
-                    _ => None,
-                })
-                .collect()
-        };
         if let Some(b) = func.extern_body() {
             return Body {
                 bundle: Bundle::Extern(b.clone()),
-                slot_of: slot_of(),
+                slot_of: (func.outputs().iter())
+                    .map(|o| match o {
+                        Output::Slot(k) => Some(*k),
+                        _ => None,
+                    })
+                    .collect(),
             };
-        }
-        if let Some(root) = func.root() {
-            let n_args = ctx.func(root.f).params().len();
-            let tape = self.view(ctx, f, &root.program, &func.params()[..n_args], &[]);
-            let program = body_bundle(tape, root.program.len(), Vec::new());
-            let iteration = crate::root::RootBody::new(program, root, n_args);
-            let body = Body {
-                bundle: Bundle::Body(Arc::new(iteration)),
-                slot_of: slot_of(),
-            };
-            let mut funcs = self.funcs.lock().unwrap();
-            funcs.entry(f).or_default().interpreted.push(body.clone());
-            return body;
         }
         let mut roots = Vec::new();
         let mut slot_of = vec![None; func.outputs().len()];
@@ -160,7 +141,7 @@ impl Cache {
             Vec::new()
         };
         let tape = self.view(ctx, f, &roots, &params_then_globals, &pure);
-        let bundle = Bundle::Body(body_bundle(tape, roots.len(), pure));
+        let bundle = body_bundle(tape, roots.len(), pure);
         let body = Body { bundle, slot_of };
         let mut funcs = self.funcs.lock().unwrap();
         funcs.entry(f).or_default().interpreted.push(body.clone());
@@ -279,12 +260,12 @@ impl TapeBody for InterpretedBody {
     }
 }
 
-pub(crate) fn body_bundle(tape: Tape, n_out: usize, pure: Vec<bool>) -> Arc<dyn TapeBody> {
+pub(crate) fn body_bundle(tape: Tape, n_out: usize, pure: Vec<bool>) -> Bundle {
     let specializes =
         (!pure.is_empty() && tape.has_param_selects(&pure)) || tape.n_main_selects() > 0;
     let full = InterpretedBody::new(tape, n_out, pure);
-    match specializes {
+    Bundle::Body(match specializes {
         true => Arc::new(crate::variant::VariantBody::new(full)),
         false => Arc::new(full),
-    }
+    })
 }

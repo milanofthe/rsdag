@@ -104,7 +104,7 @@ def ops():
 def dense():
     r = rows("dense.csv")
     fig, a = plt.subplots(1, 1, figsize=(4.6, 3.2))
-    kernels = (("gemv", BLUE), ("gemm", AMBER), ("solve", GREEN))
+    kernels = (("gemv", BLUE), ("gemm", AMBER))
     for kernel, color in kernels:
         sel = [x for x in r if x["kernel"] == kernel]
         a.plot([int(x["n"]) for x in sel], [float(x["gflops"]) for x in sel], "o-", color=color, ms=4)
@@ -116,12 +116,12 @@ def dense():
 
 
 def matrices():
-    """Small matrices through a tape (matrices.csv): `A x`, `A B` and
-    `A \\ b` of n by n inputs, one instance and sixteen of one shape (the
-    solves batched), per instance, interpreted and native."""
+    """Small matrices through a tape (matrices.csv): `A x` and `A B` of n by
+    n inputs, one instance and sixteen of one shape, per instance,
+    interpreted and native."""
     r = rows("matrices.csv")
     fig, axes = plt.subplots(1, 2, figsize=(7.6, 3.2), sharey=True)
-    kinds = (("gemv", "A x", BLUE), ("gemm", "A B", AMBER), ("solve", "A \\ b", GREEN))
+    kinds = (("gemv", "A x", BLUE), ("gemm", "A B", AMBER))
     for a, (count, title) in zip(axes, (("1", "One instance"), ("16", "Sixteen instances"))):
         for kind, _, color in kinds:
             sel = [x for x in r if x["kind"] == kind and x["instances"] == count]

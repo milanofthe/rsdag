@@ -18,7 +18,7 @@
   }
   \foreach \a/\b/\p/\d in {
       graph/forest/analyze/{reachability, purity, use counts, multiply-add},
-      forest/prog/lower/{Gemv, Gemm, Solve, solve batches, batched calls},
+      forest/prog/lower/{Gemv, Gemm, batched calls},
       prog/tape/{fuse, schedule, emit}/{folds; register pressure; prolog first, slots by liveness},
       tape/mc/{emit\_chunk}/{chunks of 1024 ops in parallel, register cache}} {
     \draw[data] (\a) -- (\b);

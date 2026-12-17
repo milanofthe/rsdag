@@ -26,15 +26,6 @@ another scope:
     s = Scope()
     x, u, tau = s.param(ParamRole.State(0)), s.param(ParamRole.Input(0, 0)), s.param(ParamRole.Param())
     lag = s.close([((u - x) / tau, OutputRole.StateDeriv(0))])
-
-A quantity that a model defines implicitly is the root of residuals.
-`root(f, iterations)` takes a function with `Free` parameters and as many
-`Residual` outputs and gives a function that is called with the guesses,
-the other parameters and the absolute and relative tolerance. It returns
-the unknowns at the root and the scaled residual, which is at most 1 where
-the Newton iteration arrived:
-
-    z, scaled = root(kepler, 20)(0.0, a, 1e-12, 1e-12)
 """
 
 import builtins
@@ -44,15 +35,14 @@ import numpy as np
 
 from ._rsdag import (
     Crossing, Dispatch, Function, OutputRole, ParamRole, Program, Scope, Tracer,
-    select as _select, matmul as _matmul, reduce as _reduce, solve as _solve,
-    root, set_threads, threads,
+    select as _select, matmul as _matmul, reduce as _reduce, set_threads, threads,
 )
 
 __all__ = [
     "Scope", "Tracer", "Program", "Function", "ParamRole", "OutputRole", "Crossing",
     "trace", "jit", "jacobian", "grad", "where", "maximum", "minimum", "clip",
     "gt", "ge", "lt", "le", "eq", "ne",
-    "dot", "matmul", "sum", "solve", "root", "set_threads", "threads",
+    "dot", "matmul", "sum", "set_threads", "threads",
 ]
 
 
@@ -92,20 +82,6 @@ def sum(x):
     if _is_traced(x):
         return _reduce("sum", _flat(x))
     return np.sum(x)
-
-
-def solve(a, b):
-    """The solution of the dense system `a x = b`, one pivoting kernel once
-    compiled, differentiable through the inverse."""
-    if not (_is_traced(a) or _is_traced(b)):
-        return np.linalg.solve(a, b)
-    a = np.asarray(a, dtype=object)
-    b = np.asarray(b, dtype=object)
-    n = b.shape[0]
-    if a.shape != (n, n):
-        raise ValueError("solve takes an n by n matrix and n right-hand sides")
-    xs = _solve(a.ravel(), b)
-    return np.asarray(xs, dtype=object)
 
 
 def where(cond, a, b):

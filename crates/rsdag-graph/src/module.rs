@@ -44,10 +44,6 @@ pub struct FunctionData {
     /// An extern function names the body it expects; the loader is handed
     /// the bodies by name (see [`Graph::load_module_with`]).
     pub extern_body: Option<String>,
-    /// A root function names the function whose residuals it solves and
-    /// its number of steps (see [`Graph::root`]).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub root: Option<(FuncId, u32)>,
 }
 
 /// A scatter as data (see [`Graph::scatter`]).
@@ -122,11 +118,6 @@ pub enum ModuleError {
     Function { func: usize, what: &'static str },
     /// No body was supplied for the extern function of this name.
     MissingExtern(String),
-    /// Function `func` is the root of a function that has none.
-    Root {
-        func: usize,
-        why: crate::graph::RootError,
-    },
 }
 
 impl std::fmt::Display for ModuleError {
@@ -142,7 +133,6 @@ impl std::fmt::Display for ModuleError {
             ModuleError::MissingExtern(name) => {
                 write!(f, "no body supplied for the extern function '{name}'")
             }
-            ModuleError::Root { func, why } => write!(f, "function {func}: {why}"),
         }
     }
 }
@@ -198,9 +188,6 @@ impl<K> Module<K> {
             }
             if f.param_roles.len() > f.params.len() || f.output_roles.len() > f.outputs.len() {
                 return bad("more roles than slots");
-            }
-            if f.root.is_some_and(|(of, _)| of.0 as usize >= fi) {
-                return bad("root of a function that does not precede it");
             }
             for s in &f.params {
                 match sym_node[s.0 as usize] {
@@ -326,7 +313,7 @@ impl<K> Module<K> {
                         }
                     }
                 }
-                Node::Reduce(_, l) | Node::Dot(l) | Node::Solve(l, _) | Node::Call(_, l) => {
+                Node::Reduce(_, l) | Node::Dot(l) | Node::Call(_, l) => {
                     let Some(args) = list(&l) else {
                         return dangling("operand list");
                     };
@@ -336,12 +323,6 @@ impl<K> Module<K> {
                     let n = args.len();
                     match *node {
                         Node::Dot(_) if n % 2 != 0 => return shape("dot of uneven halves"),
-                        Node::Solve(_, k) => {
-                            let m = n.isqrt();
-                            if m == 0 || m * m + m != n || k as usize >= m {
-                                return shape("solve list of no square system");
-                            }
-                        }
                         Node::Call(o, _) => {
                             let Some(&(f, k)) = self.call_outputs.get(o.0 as usize) else {
                                 return dangling("call output");
@@ -407,8 +388,7 @@ impl<K: Field> Graph<K> {
                     param_roles: f.param_roles().to_vec(),
                     outputs: f.outputs().to_vec(),
                     output_roles: f.output_roles().to_vec(),
-                    extern_body: f.extern_body().map(|_| f.name().to_string()),
-                    root: f.root().map(|r| (r.f, r.iterations)),
+                    extern_body: f.is_extern().then(|| f.name().to_string()),
                 })
                 .collect(),
             call_outputs: self.call_outputs_slice().to_vec(),
@@ -538,7 +518,7 @@ impl<K: Field> Graph<K> {
                 }
                 Node::Call(o, _) => {
                     let (f, k) = module.call_outputs[o.0 as usize];
-                    let id = self.sync_loaded(module, f, &mut map, &bodies)?;
+                    let id = self.sync_loaded(module, f, &mut map, &bodies);
                     match &module.call_contexts[o.0 as usize] {
                         None => self.call(id, k, &ops),
                         Some((at, l)) => {
@@ -560,7 +540,7 @@ impl<K: Field> Graph<K> {
                         &module.scatters[s.0 as usize],
                         &mut map,
                         &bodies,
-                    )?;
+                    );
                     entries[0]
                 }
                 Node::Scatter(_, t) => entries[t as usize],
@@ -569,7 +549,7 @@ impl<K: Field> Graph<K> {
             map.exprs.push(e);
         }
         if let Some(last) = module.funcs.len().checked_sub(1) {
-            self.sync_loaded(module, FuncId(last as u32), &mut map, &bodies)?;
+            self.sync_loaded(module, FuncId(last as u32), &mut map, &bodies);
         }
         Ok(IdMap {
             exprs: map.exprs,
@@ -584,7 +564,7 @@ impl<K: Field> Graph<K> {
         data: &ScatterData,
         map: &mut LoadMap,
         bodies: &[Option<Arc<dyn ExternBundle>>],
-    ) -> Result<Vec<ExprId>, ModuleError> {
+    ) -> Vec<ExprId> {
         let list = |l: &ArgList, map: &LoadMap| -> Vec<ExprId> {
             module.arg_pool[l.start as usize..(l.start + l.len) as usize]
                 .iter()
@@ -593,7 +573,7 @@ impl<K: Field> Graph<K> {
         };
         let mut parts = Vec::with_capacity(data.parts.len());
         for p in &data.parts {
-            let func = self.sync_loaded(module, p.func, map, bodies)?;
+            let func = self.sync_loaded(module, p.func, map, bodies);
             let ctx = match &p.context {
                 None => crate::graph::NO_CONTEXT,
                 Some((at, l)) => {
@@ -625,7 +605,7 @@ impl<K: Field> Graph<K> {
         for (t, e) in self.scatter_placed(parts, placed) {
             entries[t as usize] = e;
         }
-        Ok(entries)
+        entries
     }
 
     fn sync_loaded(
@@ -634,9 +614,9 @@ impl<K: Field> Graph<K> {
         f: FuncId,
         map: &mut LoadMap,
         bodies: &[Option<Arc<dyn ExternBundle>>],
-    ) -> Result<FuncId, ModuleError> {
+    ) -> FuncId {
         for g in 0..f.0 as usize {
-            self.sync_one(module, g, map, bodies)?;
+            self.sync_one(module, g, map, bodies);
         }
         self.sync_one(module, f.0 as usize, map, bodies)
     }
@@ -647,18 +627,10 @@ impl<K: Field> Graph<K> {
         g: usize,
         map: &mut LoadMap,
         bodies: &[Option<Arc<dyn ExternBundle>>],
-    ) -> Result<FuncId, ModuleError> {
+    ) -> FuncId {
         let data = &module.funcs[g];
         let id = match map.funcs.get(g) {
             Some(&id) => id,
-            None if data.root.is_some() => {
-                let (of, iterations) = data.root.expect("a root");
-                let of = map.funcs[of.0 as usize];
-                let id = (self.root(of, iterations))
-                    .map_err(|why| ModuleError::Root { func: g, why })?;
-                map.funcs.push(id);
-                id
-            }
             None => {
                 let params = data
                     .params
@@ -666,11 +638,7 @@ impl<K: Field> Graph<K> {
                     .map(|s| map.symbols[s.0 as usize])
                     .collect();
                 let roles = data.param_roles.clone();
-                let body = match &bodies[g] {
-                    Some(b) => crate::func::Body::Extern(b.clone()),
-                    None => crate::func::Body::Exprs,
-                };
-                let func = crate::func::Function::new(&data.name, params, roles, body);
+                let func = crate::func::Function::new(&data.name, params, roles, bodies[g].clone());
                 let id = self.push_function(func);
                 map.funcs.push(id);
                 id
@@ -692,7 +660,7 @@ impl<K: Field> Graph<K> {
                 .unwrap_or(OutputRole::Plain);
             self.push_output(id, o, role);
         }
-        Ok(id)
+        id
     }
 }
 

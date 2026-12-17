@@ -14,7 +14,7 @@
 //! power as the reciprocal of the positive one. A fused form rounds at most
 //! as often as its parts (`a * b + c`, `a / b^k`), so it is bounded too.
 //!
-//! A node outside the ring (an elementary function, a call, a solve), a
+//! A node outside the ring (an elementary function or a call), a
 //! comparison or a selection whose condition the bound does not decide, a
 //! divisor that the bound does not keep from zero and a value that may
 //! overflow have no reference: [`reference`] returns `None` for every root
@@ -253,7 +253,7 @@ fn node<K: Field>(
                 false => of(f).cloned(),
             }
         }
-        Node::Unary(..) | Node::Binary(..) | Node::Solve(..) | Node::Call(..) => None,
+        Node::Unary(..) | Node::Binary(..) | Node::Call(..) => None,
         Node::Scatter(..) => None,
     }
 }

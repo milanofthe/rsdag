@@ -27,15 +27,12 @@ three operations on terms of magnitude below 30, so an evaluation is within
 x + h and x - h move the step by at most ulp(4) / 2h = 4.4e-10 of itself.
 The bound is 2e-8.
 
-LINEAR_ALGEBRA: Error of a dense solve and a matrix product against numpy or
-the exact solution, relative to 1 + |value|. The product of A (8 x 6) and
-B (6 x 3) in two orders differs by 2 gamma_6 |A| |B|, at most
-1.2e-14 (1 + |AB|) for the matrices of the test. Solving A x = y for y = A x
-with n = 10 and partial pivoting has the backward error gamma_3n |L| |U|
-(Higham, Accuracy and Stability of Numerical Algorithms, 2002, thm. 9.4) and
-y the error gamma_n |A| |x|, so x is within
-40 u || |A^-1| |L| |U| |x| || = 40 u 3.15 = 1.4e-14 of the exact solution.
-The bound is 1.5e-14.
+LINEAR_ALGEBRA: Error of a matrix product against numpy, relative to
+1 + |value|. The product of A (8 x 6) and B (6 x 3) in two orders differs by
+2 gamma_6 |A| |B|, at most 1.2e-14 (1 + |AB|) for the matrices of the test.
+The product of the 10 x 10 matrix A with the vector x of the test, whose
+entries are all positive, differs by 2 gamma_10 |A x| = 2.2e-15 |A x|. The
+bound is 1.2e-14.
 """
 
 import numpy as np
@@ -50,4 +47,4 @@ SUM_ORDER = 3 * EPS
 
 FINITE_DIFFERENCE = 2e-8
 
-LINEAR_ALGEBRA = 1.5e-14
+LINEAR_ALGEBRA = 1.2e-14

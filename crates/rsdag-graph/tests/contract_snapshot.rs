@@ -1,15 +1,11 @@
 //! The contract constants, to the bit: the values every backend
 //! reproduces (the domain guards, the exponential's and the logarithm's
 //! constants and bit fields, the fold order, the integer powers, the
-//! elimination's panels, the shift and the series of digamma and
-//! trigamma) and the module format. Changing one changes
+//! shift and the series of digamma and trigamma) and the module format. Changing one changes
 //! results, so it takes an edit here in the same commit, where review sees
 //! it.
 
-use rsdag_graph::constants::{
-    DIGAMMA_COEFFS, LU_PANEL_LARGE, LU_PANEL_SMALL, LU_PANEL_SWITCH, LU_UNBLOCKED_MAX,
-    POLYGAMMA_SHIFT, TRIGAMMA_COEFFS,
-};
+use rsdag_graph::constants::{DIGAMMA_COEFFS, POLYGAMMA_SHIFT, TRIGAMMA_COEFFS};
 use rsdag_graph::semantics::exp_ln::*;
 
 fn bits(name: &str, v: f64, want: u64) {
@@ -189,15 +185,7 @@ fn exp_and_ln_tables() {
 }
 
 #[test]
-fn elimination_panels() {
-    assert_eq!(LU_PANEL_SMALL, 16);
-    assert_eq!(LU_PANEL_LARGE, 32);
-    assert_eq!(LU_PANEL_SWITCH, 512);
-    assert_eq!(LU_UNBLOCKED_MAX, 64);
-}
-
-#[test]
 fn exact_powers_and_module_format() {
     assert_eq!(rsdag_graph::field::EXACT_POWI_MAX, 1024);
-    assert_eq!(rsdag_graph::MODULE_VERSION, 2);
+    assert_eq!(rsdag_graph::MODULE_VERSION, 3);
 }

@@ -216,21 +216,16 @@ def test_repr_of_a_deep_shared_expression_is_bounded():
     assert repr(x * 2.0).startswith("Tracer(")
 
 
-def test_matvec_and_solve_trace_to_kernels():
-    from rsdag import matmul, solve, dot
+def test_matvec_traces_to_a_kernel():
+    from rsdag import matmul, dot
     n = 10
     A0 = np.eye(n) * 4.0 + 0.1 * np.arange(n * n).reshape(n, n) / n
     x0 = np.linspace(0.1, 1.0, n)
 
-    def f(A, x):
-        y = matmul(A, x)
-        return solve(A, y)
-
-    p = trace(f, A0, x0).program(A0, x0)
-    d = p.dump()
-    assert "Gemv" in d and "Solve" in d
+    p = trace(lambda A, x: matmul(A, x), A0, x0).program(A0, x0)
+    assert "Gemv" in p.dump()
     got = np.asarray(p.eval(np.concatenate([A0.ravel(), x0])))
-    assert np.allclose(got, x0, rtol=LINEAR_ALGEBRA, atol=LINEAR_ALGEBRA)
+    assert np.allclose(got, A0 @ x0, rtol=LINEAR_ALGEBRA, atol=LINEAR_ALGEBRA)
     J = jacobian(lambda A, x: matmul(A, x), wrt=1)(A0, x0)
     assert np.allclose(J, A0)
     assert np.isclose(trace(lambda a, b: dot(a, b), x0, x0)(x0, x0), np.dot(x0, x0))

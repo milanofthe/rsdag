@@ -8,7 +8,7 @@
 //! 2. [`Forest::lower`]: one [`Inst`] per node, or one per *kernel*: the
 //!    calls of a function with distinct argument lists at one call depth
 //!    are one batched call, the row dots of one vector one matrix-vector
-//!    product, the components of one dense system one solve. A kernel is
+//!    product. A kernel is
 //!    an instruction with several outputs; the nodes it stands for are its
 //!    output values. Leaves are operands, never instructions: an input is
 //!    read where it is used, a constant is an instruction of its own. The
@@ -55,7 +55,6 @@ use rsdag_graph::node::{ArgList, ExprId, Node, SymbolId};
 
 type Site = (u32, ArgList);
 use crate::constants::{GEMV_MIN_ROWS, INLINE_MAX_OPS, PIECE_OPS, PLACE_MIN_RUN, REGION_MIN_OPS};
-use rsdag_graph::constants::{SOLVE_BATCH_MAX_K, SOLVE_BATCH_MAX_N};
 
 fn split_state(o: &[u32], stateful: bool) -> (&[u32], u32) {
     match (stateful, o.split_last()) {
@@ -407,11 +406,6 @@ pub(super) enum Kind {
         k: u32,
         n: u32,
         acc: Option<Vec<u32>>,
-    },
-    Solve {
-        n: u32,
-        k: u32,
-        count: u32,
     },
     Sums {
         starts: Arc<[u32]>,
@@ -1400,7 +1394,6 @@ impl Tape {
                     n,
                     acc: codes(acc),
                 },
-                Op::Solve { n, k, count, .. } => Kind::Solve { n, k, count },
                 Op::Sums { counts, n, .. } => Kind::Sums {
                     starts: self.pool(counts, n + 1).into(),
                 },
@@ -1859,7 +1852,6 @@ impl Forest {
         for (i, &id) in base.iter().enumerate() {
             is_member[i] |= match *ctx.node(id) {
                 Node::Call(..) => batched(calls.site_of_node[i]),
-                Node::Solve(..) => true,
                 _ => false,
             };
         }
@@ -1957,25 +1949,18 @@ impl Forest {
                     depth: depth[i],
                     pure: self.pure[i],
                 },
-                Node::Solve(l, _) => GroupKey::Solve(l, self.pure[i]),
                 _ => continue,
             };
             let g = group(key, &mut groups, &mut sites);
             groups[g].1.push(i);
         }
         self.merge_gemm(ctx, &mut groups);
-        self.merge_solves(ctx, &mut groups, &depth);
-        self.merge_solve_batches(ctx, &mut groups, &depth);
         let mut kernel_of: Vec<Option<u32>> = vec![None; m];
         for (g, (key, members)) in groups.iter().enumerate() {
             let is_kernel = match key {
                 GroupKey::Gemv { .. } => members.len() >= GEMV_MIN_ROWS,
                 GroupKey::Call { .. } | GroupKey::Composite { .. } => sites[g].len() >= 2,
-                GroupKey::Gemm { .. }
-                | GroupKey::Solve(..)
-                | GroupKey::SolveMany { .. }
-                | GroupKey::SolveBatch(..)
-                | GroupKey::Scatter { .. } => true,
+                GroupKey::Gemm { .. } | GroupKey::Scatter { .. } => true,
             };
             if is_kernel {
                 for &i in members {
@@ -2061,100 +2046,6 @@ impl Forest {
                 },
                 members,
             );
-        }
-    }
-
-    // https://github.com/milanofthe/rsdag/issues/241
-    fn merge_solves<K: Field>(
-        &self,
-        ctx: &Graph<K>,
-        groups: &mut [(GroupKey, Vec<usize>)],
-        depth: &[u32],
-    ) {
-        let mut by_matrix: HashMap<(Vec<ExprId>, u32, bool), Vec<usize>> = HashMap::default();
-        for (g, (key, members)) in groups.iter().enumerate() {
-            if let GroupKey::Solve(l, pure) = key {
-                let (n, all) = (Graph::<K>::solve_n(l.len()), ctx.args(*l));
-                by_matrix
-                    .entry((all[..n * n].to_vec(), depth[members[0]], *pure))
-                    .or_default()
-                    .push(g);
-            }
-        }
-        let mut merged: Vec<(Vec<usize>, Vec<ExprId>)> = by_matrix
-            .into_iter()
-            .filter(|(_, gs)| gs.len() >= 2)
-            .map(|((a, _, _), gs)| (gs, a))
-            .collect();
-        merged.sort();
-        for (gs, a) in merged {
-            debug_assert!(gs.windows(2).all(|w| w[0] < w[1]));
-            let lists: Vec<ArgList> = gs
-                .iter()
-                .map(|&g| match &groups[g].0 {
-                    GroupKey::Solve(l, _) => *l,
-                    _ => unreachable!(),
-                })
-                .collect();
-            let members: Vec<usize> = gs
-                .iter()
-                .flat_map(|&g| std::mem::take(&mut groups[g].1))
-                .collect();
-            groups[gs[0]] = (
-                GroupKey::SolveMany {
-                    matrix: a,
-                    rhs_lists: lists,
-                },
-                members,
-            );
-        }
-    }
-
-    fn merge_solve_batches<K: Field>(
-        &self,
-        ctx: &Graph<K>,
-        groups: &mut [(GroupKey, Vec<usize>)],
-        depth: &[u32],
-    ) {
-        let system = |key: &GroupKey| -> Option<System> {
-            match key {
-                GroupKey::Solve(l, _) => {
-                    let n = Graph::<K>::solve_n(l.len());
-                    Some((ctx.args(*l)[..n * n].to_vec(), vec![*l]))
-                }
-                GroupKey::SolveMany {
-                    matrix,
-                    rhs_lists: lists,
-                } => Some((matrix.clone(), lists.clone())),
-                _ => None,
-            }
-        };
-        let mut by_shape: HashMap<(usize, usize, u32, bool), Vec<usize>> = HashMap::default();
-        for (g, (key, members)) in groups.iter().enumerate() {
-            let (Some((a, lists)), Some(&first)) = (system(key), members.first()) else {
-                continue;
-            };
-            let n_matrix_entries = a.len();
-            if n_matrix_entries > SOLVE_BATCH_MAX_N * SOLVE_BATCH_MAX_N
-                || lists.len() > SOLVE_BATCH_MAX_K
-            {
-                continue;
-            }
-            by_shape
-                .entry((a.len(), lists.len(), depth[first], self.pure[first]))
-                .or_default()
-                .push(g);
-        }
-        let mut batches: Vec<Vec<usize>> =
-            by_shape.into_values().filter(|gs| gs.len() >= 2).collect();
-        batches.sort();
-        for gs in batches {
-            let systems: Vec<System> = gs.iter().filter_map(|&g| system(&groups[g].0)).collect();
-            let members: Vec<usize> = gs
-                .iter()
-                .flat_map(|&g| std::mem::take(&mut groups[g].1))
-                .collect();
-            groups[gs[0]] = (GroupKey::SolveBatch(systems), members);
         }
     }
 
@@ -2341,67 +2232,6 @@ impl Forest {
                     let (a, x) = ctx.dot_args(l);
                     let (r, c) = (row_index[a], col_index[x]);
                     lw.value[mi] = Some(Ref::Value(inst, (r * cn + c) as u32));
-                }
-            }
-            GroupKey::SolveMany {
-                matrix: a,
-                rhs_lists: lists,
-            } => {
-                let n = (a.len() as f64).sqrt() as u32;
-                let k = lists.len() as u32;
-                let mut ins: Vec<Ref> = a.iter().map(|&e| val(lw, e)).collect();
-                for &l in lists {
-                    ins.extend(ctx.args(l)[(n * n) as usize..].iter().map(|&e| val(lw, e)));
-                }
-                let col_of: HashMap<ArgList, u32> = lists
-                    .iter()
-                    .enumerate()
-                    .map(|(c, &l)| (l, c as u32))
-                    .collect();
-                let inst = lw.push(Kind::Solve { n, k, count: 1 }, ins, n * k, pure);
-                for &mi in members {
-                    let Node::Solve(l, c) = *ctx.node(base[mi]) else {
-                        unreachable!()
-                    };
-                    lw.value[mi] = Some(Ref::Value(inst, col_of[&l] * n + c));
-                }
-            }
-            GroupKey::SolveBatch(systems) => {
-                let n = Graph::<K>::solve_n(ctx.args(systems[0].1[0]).len());
-                let k = systems[0].1.len();
-                let mut ins: Vec<Ref> = systems
-                    .iter()
-                    .flat_map(|(a, _)| a.iter().map(|&e| val(lw, e)))
-                    .collect();
-                let mut col_of: HashMap<ArgList, usize> = HashMap::default();
-                for (l, &list) in systems.iter().flat_map(|(_, lists)| lists).enumerate() {
-                    ins.extend(ctx.args(list)[n * n..].iter().map(|&e| val(lw, e)));
-                    col_of.insert(list, l);
-                }
-                let count = systems.len();
-                let kind = Kind::Solve {
-                    n: n as u32,
-                    k: k as u32,
-                    count: count as u32,
-                };
-                let inst = lw.push(kind, ins, (count * n * k) as u32, pure);
-                for &mi in members {
-                    let Node::Solve(l, c) = *ctx.node(base[mi]) else {
-                        unreachable!()
-                    };
-                    lw.value[mi] = Some(Ref::Value(inst, (col_of[&l] * n) as u32 + c));
-                }
-            }
-            GroupKey::Solve(l, _) => {
-                let all = ctx.args(*l);
-                let n = Graph::<K>::solve_n(all.len()) as u32;
-                let ins: Vec<Ref> = all.iter().map(|&a| val(lw, a)).collect();
-                let inst = lw.push(Kind::Solve { n, k: 1, count: 1 }, ins, n, pure);
-                for &mi in members {
-                    let Node::Solve(_, c) = *ctx.node(base[mi]) else {
-                        unreachable!()
-                    };
-                    lw.value[mi] = Some(Ref::Value(inst, c));
                 }
             }
         }
@@ -2602,8 +2432,8 @@ impl Forest {
                 let ins: Vec<Ref> = ctx.args(l).iter().map(|&a| val(lw, a)).collect();
                 return self.push_node(lw, i, Kind::Dot(l.len() as u32 / 2), ins);
             }
-            Node::Call(..) | Node::Solve(..) | Node::Scatter(..) => {
-                unreachable!("calls, solves and scatters lower as groups")
+            Node::Call(..) | Node::Scatter(..) => {
+                unreachable!("calls and scatters lower as groups")
             }
         };
         self.push_node(lw, i, kind, ins.iter().copied());
@@ -2654,7 +2484,7 @@ fn small_leaves<K: Field>(
 
 fn body_ops_at_most<K: Field>(ctx: &Graph<K>, f: FuncId, limit: usize) -> bool {
     let func = ctx.func(f);
-    if func.is_numeric() {
+    if func.extern_body().is_some() {
         return false;
     }
     let mut stack: Vec<ExprId> = (func.outputs().iter().zip(func.output_roles()))
@@ -2752,7 +2582,6 @@ enum GroupKey {
         sorted_rows: Vec<Vec<ExprId>>,
         vectors: Vec<Vec<ExprId>>,
     },
-    Solve(ArgList, bool),
     Composite {
         func: u32,
         depth: u32,
@@ -2764,14 +2593,7 @@ enum GroupKey {
         depth: u32,
         pure: bool,
     },
-    SolveMany {
-        matrix: Vec<ExprId>,
-        rhs_lists: Vec<ArgList>,
-    },
-    SolveBatch(Vec<System>),
 }
-
-type System = (Vec<ExprId>, Vec<ArgList>);
 
 struct Groups {
     groups: Vec<(GroupKey, Vec<usize>)>,
@@ -3068,7 +2890,7 @@ impl Between {
             true => pure_in.to_vec(),
             false => Vec::new(),
         };
-        Bundle::Body(super::cache::body_bundle(tape, n_out, pure_args))
+        super::cache::body_bundle(tape, n_out, pure_args)
     }
 
     fn narrowed(&self, read: &[bool]) -> Arc<Narrowed> {
@@ -3522,7 +3344,6 @@ impl Program {
                 | Kind::CallProlog { .. }
                 | Kind::Gemv { .. }
                 | Kind::Gemm { .. }
-                | Kind::Solve { .. }
                 | Kind::Sums { .. }
                 | Kind::Reduce(ReduceOp::Min | ReduceOp::Max) => false,
                 _ => inst.n_out == 1,
@@ -3740,9 +3561,6 @@ impl Program {
                         r.push((rows * n) as usize);
                     }
                     r
-                }
-                Kind::Solve { n, k, count } => {
-                    vec![(count * n * n) as usize, (count * n * k) as usize]
                 }
                 _ => continue,
             };
@@ -4006,13 +3824,6 @@ impl Program {
                         acc,
                     }
                 }
-                Kind::Solve { n, k, count } => {
-                    let (a, b) = o.split_at((count * n * n) as usize);
-                    let a = dense(&mut arg_pool, &mut max_args, a);
-                    let b = dense(&mut arg_pool, &mut max_args, b);
-                    max_args = max_args.max((count * (n * n + n * k)) as usize);
-                    Op::Solve { a, b, n, k, count }
-                }
                 Kind::Sums { ref starts } => {
                     let start = arg_pool.len() as u32;
                     arg_pool.extend_from_slice(o);
@@ -4029,19 +3840,8 @@ impl Program {
             dst.push(d);
         }
         let outputs: Vec<u32> = self.roots.iter().map(|&r| slot_of(r, &base)).collect();
-        let solves = ops.iter().map(|op| match *op {
-            Op::Solve { n, k, .. } => {
-                rsdag_graph::semantics::solve_scratch_len(n as usize, k as usize)
-            }
-            _ => 0,
-        });
-        let lent_to_one_borrower_at_a_time = self
-            .bundles
-            .iter()
-            .map(|b| b.work_len())
-            .chain(solves)
-            .max()
-            .unwrap_or(0);
+        let lent_to_one_borrower_at_a_time =
+            self.bundles.iter().map(|b| b.work_len()).max().unwrap_or(0);
         let stages = super::plan_stages(&ops, &dst, &arg_pool, &self.bundles, prolog_ops);
         Tape {
             interp: super::Interp::new(&ops, &dst, &arg_pool, &outputs, next as usize, prolog_ops),

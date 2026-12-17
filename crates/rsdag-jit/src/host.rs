@@ -179,7 +179,6 @@ pub(crate) struct KernelDesc {
 impl KernelDesc {
     pub(crate) const GEMV: u64 = 0;
     pub(crate) const GEMM: u64 = 1;
-    pub(crate) const SOLVE_M_SYSTEMS_K_RHS: u64 = 2;
 }
 
 #[repr(C)]
@@ -205,14 +204,9 @@ pub(crate) extern "C" fn h_sums(
     });
 }
 
-pub(crate) extern "C" fn h_kernel(
-    layout: *const Layout,
-    d: *const KernelDesc,
-    work: *mut f64,
-    inputs: *const f64,
-) {
+pub(crate) extern "C" fn h_kernel(d: *const KernelDesc, work: *mut f64, inputs: *const f64) {
     use rsdag_graph::semantics as s;
-    let (l, d) = unsafe { (&*layout, &*d) };
+    let d = unsafe { &*d };
     let (m, k, n) = (d.m as usize, d.k as usize, d.n as usize);
     // SAFETY: the code placed every operand, in the work array or the
     // inputs, and the output block apart from all of them (a kernel's
@@ -228,8 +222,7 @@ pub(crate) extern "C" fn h_kernel(
     };
     let len_out = match d.kind {
         KernelDesc::GEMV => m,
-        KernelDesc::GEMM => m * n,
-        _ => m * n * k,
+        _ => m * n,
     };
     let out = unsafe {
         std::slice::from_raw_parts_mut(work.byte_add(d.out_byte_offset as usize), len_out)
@@ -239,21 +232,13 @@ pub(crate) extern "C" fn h_kernel(
     });
     let (a, b) = match d.kind {
         KernelDesc::GEMV => (operand(0, m * n), operand(1, n)),
-        KernelDesc::GEMM => (operand(0, m * k), operand(1, n * k)),
-        _ => (operand(0, m * n * n), operand(1, m * n * k)),
+        _ => (operand(0, m * k), operand(1, n * k)),
     };
     let (a, b) = (a.expect("a kernel's first operand"), b.expect("its second"));
     match (d.kind, codes) {
         (KernelDesc::GEMV, None) => s::gemv(a, b, m, n, out),
         (KernelDesc::GEMV, Some(codes)) => s::gemv_fold(a, b, m, n, operand(2, m), codes, out),
-        (KernelDesc::GEMM, None) => s::gemm(a, b, m, k, n, out),
-        (KernelDesc::GEMM, Some(codes)) => {
-            s::gemm_fold(a, b, m, k, n, operand(2, m * n), codes, out)
-        }
-        _ => {
-            let scratch =
-                unsafe { std::slice::from_raw_parts_mut(work.add(l.scratch_start), l.scratch_len) };
-            s::solve_batch_into(a, b, n, k, m, out, scratch)
-        }
+        (_, None) => s::gemm(a, b, m, k, n, out),
+        (_, Some(codes)) => s::gemm_fold(a, b, m, k, n, operand(2, m * n), codes, out),
     }
 }

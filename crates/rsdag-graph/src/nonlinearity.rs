@@ -306,15 +306,15 @@ fn classify<K: Field>(
             }
         }
         // https://github.com/milanofthe/rsdag/issues/242
-        Node::Binary(..) | Node::Cmp(..) | Node::Solve(..) => {
+        Node::Binary(..) | Node::Cmp(..) => {
             let parts = parts();
             if parts.iter().all(Nonlinearity::is_constant) {
                 return Nonlinearity::constant();
             }
-            let out = Nonlinearity::unbounded(|o| match g.node(expr) {
-                Node::Cmp(..) => o.piecewise = true,
-                Node::Solve(..) => o.rational = true,
-                _ => {}
+            let out = Nonlinearity::unbounded(|o| {
+                if let Node::Cmp(..) = g.node(expr) {
+                    o.piecewise = true;
+                }
             });
             joined(&parts, out)
         }

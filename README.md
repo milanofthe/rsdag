@@ -43,8 +43,8 @@ NOTICE); for a commercial license contact info@milanrother.com.
   function), `semantics` (the reference arithmetic and its kernels), `dot`
   (a graph's DAG as data for a viewer).
 - `rsdag-tape`: `Tape` (compiler and interpreter, hierarchies compiled
-  through templates, choice specialization, instance batching, `Gemv`,
-  `Gemm` and dense `Solve` kernels, prolog/main split), `Cache` (the
+  through templates, choice specialization, instance batching, `Gemv` and
+  `Gemm` kernels, prolog/main split), `Cache` (the
   compiled bodies of a graph's functions, which its tapes share),
   `Adaptive`, `parallel` (a program's independent calls on the lent pool),
   `Program` (what every backend implements; `eval_many` runs many input
@@ -54,7 +54,7 @@ NOTICE); for a commercial license contact info@milanrother.com.
   instances, on x86-64 in vector lanes.
   `rsdag_jit::compiler()` is the native `Compiler` for `Adaptive`.
 - `rsdag-py`: Python package `rsdag` (`trace`, `jit`, `jacobian`, `grad`,
-  `where`, `matmul`, `solve`; traced programs compose), built with maturin.
+  `where`, `matmul`; traced programs compose), built with maturin.
 - `rsdag-synth`, not published: synthetic programs for the tests and
   benchmarks of the workspace.
 
@@ -116,9 +116,9 @@ reuses the product `x y`; its own nodes are dashed.
 `Tape::compile` lowers a set of roots into an instruction IR, schedules it
 for register pressure, allocates slots by liveness and emits the
 instruction list. Row dots against one vector lower to `Gemv`, against
-several vectors to `Gemm`, a dense system to a pivoting `Solve`; calls of
-one function on distinct argument lists lower to one batched call. A
-kernel output whose one consumer subtracts it, adds it or negates it is
+several vectors to `Gemm`; calls of one function on distinct argument
+lists lower to one batched call. A kernel output whose one consumer
+subtracts it, adds it or negates it is
 folded by the kernel (`Fold`): the consumer vanishes and the kernel writes
 `c - d`, `c + d` or `-d`, the accumulator `c` an operand or another
 output of the same kernel.
@@ -448,13 +448,10 @@ The second example measures throughput for dense square matrices.
 ![Dense kernels](docs/bench/dense.svg)
 
 Small matrices as models have them (controllers, filters, state space,
-macromodels): `A x`, `A B` and `A \ b` of n by n inputs through a tape,
-one instance and sixteen of one shape, per instance. The products fuse into
-one kernel from two rows on; native code writes a product of fewer than
-eight rows out as its entries' dots, and a solve of up to sixteen unknowns
-runs with its size a constant. Solves of one shape that do not read each
-other's solutions run as one batch, four systems side by side in a vector,
-each bit-identical to its own solve.
+macromodels): `A x` and `A B` of n by n inputs through a tape, one instance
+and sixteen of one shape, per instance. The products fuse into one kernel
+from two rows on; native code writes a product of fewer than eight rows out
+as its entries' dots.
 
 ![Small matrices](docs/bench/matrices.svg)
 
@@ -495,7 +492,7 @@ tape.eval(&[0.5, 2.0], &mut work, &mut out);
 
 ```python
 import numpy as np
-from rsdag import jit, jacobian, matmul, solve
+from rsdag import jit, jacobian
 
 def lorenz(x, t):
     s, r, b = 10.0, 28.0, 8.0 / 3.0
@@ -505,7 +502,6 @@ f = jit(lorenz, native=True)              # traces on first call, then native
 y = f(np.array([1.0, 2.0, 3.0]), 0.0)
 J = jacobian(lorenz)(np.array([1.0, 2.0, 3.0]), 0.0)   # (3, 3), symbolic
 Js = jacobian(lorenz, sparse=True)       # the nonzeros; Js.pattern(x, t): rows, cols
-g = jit(lambda A, x: solve(A, matmul(A, x)))            # one Gemv, one Solve
 ```
 
 Data-dependent Python control flow is not traceable; `where(cond, a, b)`

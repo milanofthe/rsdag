@@ -25,7 +25,7 @@ pub enum Kind {
     Op,
     /// A comparison or a select: where a program branches.
     Choice,
-    /// A fused kernel: a reduction, a dot, a product or a dense solve.
+    /// A fused kernel: a reduction, a dot or a product.
     Kernel,
     /// A call of a function body.
     Call,
@@ -219,7 +219,6 @@ impl<'g, K: Field> GraphView<'g, K> {
             ),
             Node::Dot(_) if math => (format!("<{MIDDLE_DOT},{MIDDLE_DOT}>"), Kind::Kernel),
             Node::Dot(_) => ("dot".into(), Kind::Kernel),
-            Node::Solve(_, i) => (format!("solve[{i}]"), Kind::Kernel),
             Node::Call(o, _) => {
                 let (f, k) = g.output(o);
                 let func = g.func(f);

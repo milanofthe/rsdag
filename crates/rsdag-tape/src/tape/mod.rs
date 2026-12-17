@@ -8,7 +8,7 @@
 //! symbols nor reallocates a scratch each step.
 //!
 //! An instruction writes one slot, or, for a kernel (a bundle call, a batch
-//! of calls, a matrix-vector product, a dense solve), a block of consecutive
+//! of calls, a matrix-vector product), a block of consecutive
 //! slots starting at its `dst`. Every value is a slot; there is no second
 //! storage.
 //!
@@ -133,18 +133,6 @@ pub enum Op {
         k: u32,
         n: u32,
         acc: Option<Accum>,
-    },
-    /// The dense solves of `count` systems of one shape, each `k`
-    /// right-hand sides against its `n` by `n` matrix: `a` holds the
-    /// matrices back to back, `b` each system's `k` vectors of `n` back to
-    /// back, the solutions go to `dst .. dst + count*n*k` the same way (see
-    /// [`rsdag_graph::semantics::solve_batch_into`]).
-    Solve {
-        a: Src,
-        b: Src,
-        n: u32,
-        k: u32,
-        count: u32,
     },
     /// The entries of a scatter: `n` sums to `dst .. dst+n`, entry `j` its
     /// operands `arg_pool[start + c[j] .. start + c[j+1]]` added from the
@@ -610,7 +598,7 @@ pub trait Program: Send + Sync {
     /// Inputs the program reads.
     fn n_inputs(&self) -> usize;
     /// The length `work` has at least: the slots, then the gather area and
-    /// the scratch lent to called bodies and dense solves.
+    /// the scratch lent to called bodies.
     fn work_len(&self) -> usize;
     /// Number of outputs, the length `out` has.
     fn out_len(&self) -> usize;
@@ -928,31 +916,6 @@ impl Tape {
                         m * n
                     )
                 }
-                Op::Solve {
-                    a,
-                    b,
-                    n,
-                    k: 1,
-                    count: 1,
-                } => {
-                    format!("Solve({n}x{n} {}, {}) -> {n}", src(a, n * n), src(b, n))
-                }
-                Op::Solve { a, b, n, k, count } if count > 1 => {
-                    format!(
-                        "SolveBatch({count} of {n}x{n} {}, {k} rhs {}) -> {}",
-                        src(a, count * n * n),
-                        src(b, count * n * k),
-                        count * n * k
-                    )
-                }
-                Op::Solve { a, b, n, k, .. } => {
-                    format!(
-                        "SolveMany({n}x{n} {}, {k} rhs {}) -> {}",
-                        src(a, n * n),
-                        src(b, n * k),
-                        n * k
-                    )
-                }
                 Op::Sums { start, counts, n } => {
                     let c = self.pool(counts, n + 1);
                     let entries: Vec<String> = (c.windows(2))
@@ -1028,7 +991,6 @@ impl Tape {
         hi: usize,
         sink: &mut S,
     ) {
-        use rsdag_graph::semantics::solve_batch_into;
         debug_assert!(work.len() >= self.work_len());
         let inputs_read_len = self.interp.inputs_read_len;
         let missing_inputs_read_as_nan = inputs.len() < inputs_read_len;
@@ -1185,19 +1147,6 @@ impl Tape {
                             rsdag_graph::semantics::gemm_fold(av, bv, m, k, n, cv, codes, out);
                         }
                     }
-                }
-                Op::Solve { a, b, n, k, count } => {
-                    let (n, k, count) = (n as usize, k as usize, count as usize);
-                    let (la, lb) = (count * n * n, count * n * k);
-                    let (gathered, solve_scratch) = scratch.split_at_mut(self.max_args);
-                    let (ra, rb) =
-                        dense_operands(inputs, work, gathered, &self.arg_pool, a, la, b, lb);
-                    let base = work.as_mut_ptr();
-                    let av: &[f64] = dense_slice(inputs, base, gathered, ra, la);
-                    let bv: &[f64] = dense_slice(inputs, base, gathered, rb, lb);
-                    let reads = [Some((ra, la)), Some((rb, lb)), None];
-                    let out = unsafe { out_block(base, work.len(), d, lb, &reads) };
-                    solve_batch_into(av, bv, n, k, count, out, solve_scratch);
                 }
                 Op::Sums { start, counts, n } => {
                     let counts = self.pool(counts, n + 1);
@@ -1413,7 +1362,7 @@ impl Tape {
 
     /// The instances a batch runs side by side in one pass of its widest
     /// block: one where the tape has a call or a dense kernel (a `Gemv`,
-    /// `Gemm`, `Solve` or `Sums`), whose instances
+    /// `Gemm` or `Sums`), whose instances
     /// [`eval_many_into`](Program::eval_many_into) then runs one after the
     /// other.
     pub fn batch_lanes(&self) -> usize {
@@ -1652,7 +1601,7 @@ impl Tape {
         self.max_args
     }
 
-    /// The scratch lent to a called bundle or a dense solve, after the
+    /// The scratch lent to a called bundle, after the
     /// gather area.
     pub fn lent(&self) -> usize {
         self.lent
@@ -1776,10 +1725,6 @@ impl Tape {
                 dense(b, n * k, f);
                 acc(c, m * n, f);
             }
-            Op::Solve { a, b, n, k, count } => {
-                dense(a, count * n * n, f);
-                dense(b, count * n * k, f);
-            }
             Op::Sums { start, counts, n } => {
                 dense(Src::Pool(start), self.arg_pool[(counts + n) as usize], f)
             }
@@ -1797,7 +1742,6 @@ impl Tape {
             } => calls::state_block(n_groups, self.bundles[bundle as usize].state_len() as u32),
             Op::Gemv { m, .. } => m,
             Op::Gemm { m, n, .. } => m * n,
-            Op::Solve { n, k, count, .. } => count * n * k,
             Op::Sums { n, .. } => n,
             _ => 1,
         }
@@ -1981,23 +1925,6 @@ fn place_operand(
             Dense::Scratch(*at - len)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dense_operands(
-    inputs: &[f64],
-    work: &[f64],
-    scratch: &mut [f64],
-    pool: &[u32],
-    a: Src,
-    len_a: usize,
-    b: Src,
-    len_b: usize,
-) -> (Dense, Dense) {
-    let mut at = 0usize;
-    let ra = place_operand(inputs, work, scratch, pool, a, len_a, &mut at);
-    let rb = place_operand(inputs, work, scratch, pool, b, len_b, &mut at);
-    (ra, rb)
 }
 
 fn state_text(state: u32) -> String {
