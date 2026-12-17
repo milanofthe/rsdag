@@ -50,7 +50,7 @@ from ._rsdag import (
 
 __all__ = [
     "Scope", "Tracer", "Program", "Function", "ParamRole", "OutputRole", "Crossing",
-    "trace", "jit", "jacobian", "grad", "where", "clip",
+    "trace", "jit", "jacobian", "grad", "where", "maximum", "minimum", "clip",
     "gt", "ge", "lt", "le", "eq", "ne",
     "dot", "matmul", "sum", "solve", "root", "set_threads", "threads",
 ]
@@ -153,9 +153,35 @@ def ne(a, b):
     return _compare_as_objects(np.not_equal, a, b)
 
 
+def _extremum(ufunc, method, a, b):
+    if not (_is_traced(a) or _is_traced(b)):
+        return ufunc(a, b)
+    x, y = np.broadcast_arrays(np.asarray(a, dtype=object), np.asarray(b, dtype=object))
+    out = np.empty(x.shape, dtype=object)
+    for idx in np.ndindex(x.shape):
+        xi, yi = x[idx], y[idx]
+        if isinstance(xi, Tracer):
+            out[idx] = getattr(xi, method)(yi)
+        elif isinstance(yi, Tracer):
+            out[idx] = getattr(yi, method)(xi)
+        else:
+            out[idx] = ufunc(xi, yi)
+    return out if out.shape else out[()]
+
+
+def maximum(a, b):
+    """Elementwise maximum over tracers, numbers and arrays of them."""
+    return _extremum(np.maximum, "maximum", a, b)
+
+
+def minimum(a, b):
+    """Elementwise minimum over tracers, numbers and arrays of them."""
+    return _extremum(np.minimum, "minimum", a, b)
+
+
 def clip(x, lo, hi):
     """Elementwise clamp through `maximum` and `minimum`."""
-    return np.minimum(np.maximum(x, lo), hi)
+    return minimum(maximum(x, lo), hi)
 
 
 def _is_traced(v):
