@@ -43,13 +43,13 @@ use pyo3::basic::CompareOp;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyBufferError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 
 use rsdag_graph::{
     BinOp, CmpOp, Crossing, Elementary, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp,
     SymbolId, UnaryOp, F64,
 };
-use rsdag_tape::Tape;
+use rsdag_tape::{Program as _, Tape};
 
 struct Traced {
     graph: RefCell<Graph<F64>>,
@@ -736,18 +736,34 @@ impl Scope {
     pub fn n_inputs(&self) -> usize {
         self.inputs.len()
     }
-    /// Close the scope over `outputs` into a program.
-    pub fn compile(&self, outputs: &Bound<'_, PyAny>) -> PyResult<Program> {
+    /// Close the scope over `outputs` into a program. With `pure`, an
+    /// iterable of pure input indices or a boolean mask of length `n_inputs`,
+    /// operations that depend only on pure inputs are scheduled into a prolog
+    /// prefix evaluated by `Evaluation.prolog()`.
+    #[pyo3(signature = (outputs, pure = None))]
+    pub fn compile(
+        &self,
+        outputs: &Bound<'_, PyAny>,
+        pure: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
-        self.program(&ids)
+        let pure = self.parse_pure_mask(pure)?;
+        self.program(&ids, pure.as_deref())
     }
     /// The Jacobian `d outputs / d inputs[wrt]` as a program with
     /// `len(outputs) * len(wrt)` outputs (row-major); `wrt` are input
-    /// indices (all inputs when empty).
-    #[pyo3(signature = (outputs, wrt = vec![]))]
-    pub fn jacobian(&self, outputs: &Bound<'_, PyAny>, wrt: Vec<usize>) -> PyResult<Program> {
+    /// indices (all inputs when empty). With `pure`, parameter-pure
+    /// operations are scheduled into the prolog prefix.
+    #[pyo3(signature = (outputs, wrt = vec![], pure = None))]
+    pub fn jacobian(
+        &self,
+        outputs: &Bound<'_, PyAny>,
+        wrt: Vec<usize>,
+        pure: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
         let wrt = self.wrt_symbols(&wrt)?;
+        let pure = self.parse_pure_mask(pure)?;
         let mut g = self.g.graph.borrow_mut();
         let zero = g.zero();
         let rows = rsdag_graph::sparse_jacobian(&mut g, &ids, &wrt);
@@ -760,22 +776,26 @@ impl Scope {
             }
         }
         drop(g);
-        self.program(&flat)
+        self.program(&flat, pure.as_deref())
     }
     /// The Jacobian `d outputs / d inputs[wrt]` in its nonzeros: a program
     /// whose outputs are the structurally nonzero entries, row by row in
     /// ascending columns, with that pattern (`Program.pattern`).
     /// With `include_values=True`, the function values precede the Jacobian
     /// entries on the same tape. The pattern describes only the Jacobian.
-    #[pyo3(signature = (outputs, wrt = vec![], *, include_values = false))]
+    /// With `pure`, parameter-pure operations are scheduled into the prolog
+    /// prefix.
+    #[pyo3(signature = (outputs, wrt = vec![], *, include_values = false, pure = None))]
     pub fn sparse_jacobian(
         &self,
         outputs: &Bound<'_, PyAny>,
         wrt: Vec<usize>,
         include_values: bool,
+        pure: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
         let wrt = self.wrt_symbols(&wrt)?;
+        let pure = self.parse_pure_mask(pure)?;
         let jac = rsdag_graph::Coo::jacobian(&mut self.g.graph.borrow_mut(), &ids, &wrt);
         let roots = if include_values {
             let mut roots = ids;
@@ -784,22 +804,29 @@ impl Scope {
         } else {
             jac.vals
         };
-        let mut p = self.program(&roots)?;
+        let mut p = self.program(&roots, pure.as_deref())?;
         p.sparse_jacobian_pattern = Some((jac.rows, jac.cols));
         Ok(p)
     }
     /// The gradient of one scalar output with respect to `inputs[wrt]`
-    /// (reverse mode; all inputs when empty).
-    #[pyo3(signature = (output, wrt = vec![]))]
-    pub fn gradient(&self, output: &Tracer, wrt: Vec<usize>) -> PyResult<Program> {
+    /// (reverse mode; all inputs when empty). With `pure`, parameter-pure
+    /// operations are scheduled into the prolog prefix.
+    #[pyo3(signature = (output, wrt = vec![], pure = None))]
+    pub fn gradient(
+        &self,
+        output: &Tracer,
+        wrt: Vec<usize>,
+        pure: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Program> {
         if !Rc::ptr_eq(&output.g, &self.g) {
             return Err(PyValueError::new_err("tracer from another scope"));
         }
         let wrt = self.wrt_symbols(&wrt)?;
+        let pure = self.parse_pure_mask(pure)?;
         let mut g = self.g.graph.borrow_mut();
         let grad = rsdag_graph::gradient(&mut g, output.id, &wrt);
         drop(g);
-        self.program(&grad)
+        self.program(&grad, pure.as_deref())
     }
     /// Number of nodes in the graph.
     pub fn n_nodes(&self) -> usize {
@@ -840,7 +867,48 @@ impl Scope {
         }))
     }
 
-    fn program(&self, roots: &[ExprId]) -> PyResult<Program> {
+    fn parse_pure_mask(&self, pure: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<bool>>> {
+        let Some(pure) = pure else {
+            return Ok(None);
+        };
+        let items = items(pure)?;
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let n_in = self.inputs.len();
+        let all_bool = items.iter().all(is_bool_item);
+        if all_bool {
+            if items.len() != n_in {
+                return Err(PyValueError::new_err(format!(
+                    "pure mask has length {}, expected {n_in}",
+                    items.len()
+                )));
+            }
+            let mask: Vec<bool> = items
+                .iter()
+                .map(|item| item.is_truthy())
+                .collect::<PyResult<_>>()?;
+            return Ok(mask.iter().any(|&p| p).then_some(mask));
+        }
+        if items.iter().any(is_bool_item) {
+            return Err(PyTypeError::new_err(
+                "pure takes either a boolean mask or integer input indices, not both",
+            ));
+        }
+        let mut mask = vec![false; n_in];
+        for item in &items {
+            let idx: isize = item.extract()?;
+            if idx < 0 || (idx as usize) >= n_in {
+                return Err(PyValueError::new_err(format!(
+                    "pure input index {idx} out of range for {n_in} inputs"
+                )));
+            }
+            mask[idx as usize] = true;
+        }
+        Ok(Some(mask))
+    }
+
+    fn program(&self, roots: &[ExprId], pure: Option<&[bool]>) -> PyResult<Program> {
         if callable::reads_a_second_derivative(&self.g.graph.borrow(), roots) {
             return Err(PyValueError::new_err(
                 "the program reads a second derivative of an extern function, which has first derivatives only",
@@ -852,7 +920,10 @@ impl Scope {
             .define("program", &self.params(), &outputs)
             .expect("a program takes every parameter of its scope");
         let g = self.g.graph.borrow();
-        let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
+        let tape = match pure {
+            Some(mask) => Tape::compile_split(&g, roots, &self.inputs, mask, &self.g.cache),
+            None => Tape::compile(&g, roots, &self.inputs, &self.g.cache),
+        };
         Ok(Program::new(tape, self.inputs.len(), roots.len(), symbolic))
     }
 
@@ -955,6 +1026,8 @@ pub struct Program {
     n_in: usize,
     n_out: usize,
     effective_ops: usize,
+    prolog_ops: usize,
+    main_ops: usize,
     has_extern: bool,
     sparse_jacobian_pattern: Option<(Vec<usize>, Vec<usize>)>,
     symbolic: Arc<Symbolic>,
@@ -1114,24 +1187,84 @@ struct Evaluation {
     out: PyBuffer<f64>,
     count: usize,
     direct: bool,
+    prolog_direct: bool,
+    has_prolog: bool,
+    prolog_ready: bool,
     work: Vec<f64>,
+    prolog_states: Vec<f64>,
     ins: Vec<f64>,
     out_buf: Vec<f64>,
 }
 
+fn grow_work(work: &mut Vec<f64>, backend: &dyn rsdag_tape::Program) {
+    let needed = backend.work_len();
+    if work.len() < needed {
+        work.resize(needed, 0.0);
+    }
+}
+
 #[pymethods]
 impl Evaluation {
+    /// Evaluate the parameter-pure prolog on the bound input buffer and retain
+    /// its state for subsequent calls. No-op when the program has no prolog.
+    fn prolog(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.count == 0 || !self.has_prolog {
+            return Ok(());
+        }
+        self.prolog_ready = false;
+        let program = self.program.get();
+        let backend = program.backend();
+        grow_work(&mut self.work, backend);
+        if self.prolog_direct {
+            if self.count == 1 {
+                // SAFETY: `bind` verified a C-contiguous native-endian aligned
+                // `f64` input buffer, the program has no Python extern callbacks,
+                // and the GIL is held throughout. `eval_prolog_into` reads only
+                // `ins` and writes only `self.work`.
+                let ins = unsafe { buffer_slice(&self.inputs, program.n_in) };
+                backend.eval_prolog_into(ins, &mut self.work);
+            } else {
+                // SAFETY: same guarantees as the single-vector path above.
+                let ins = unsafe { buffer_slice(&self.inputs, self.count * program.n_in) };
+                program.run_prolog_batch(
+                    backend,
+                    self.count,
+                    ins,
+                    &mut self.work,
+                    &mut self.prolog_states,
+                );
+            }
+        } else {
+            if program.n_in > 0 {
+                self.inputs.copy_to_slice(py, &mut self.ins)?;
+            }
+            let total_ops = self.count.saturating_mul(program.prolog_ops);
+            let ins = &self.ins;
+            let work = &mut self.work;
+            let states = &mut self.prolog_states;
+            if self.count == 1 {
+                program.run_phase(py, total_ops, || backend.eval_prolog_into(ins, work))?;
+            } else {
+                program.run_phase(py, total_ops, || {
+                    program.run_prolog_batch(backend, self.count, ins, work, states);
+                })?;
+            }
+        }
+        self.prolog_ready = true;
+        Ok(())
+    }
+
     fn __call__(&mut self, py: Python<'_>) -> PyResult<()> {
         if self.count == 0 {
             return Ok(());
         }
+        if self.has_prolog && !self.prolog_ready {
+            self.prolog(py)?;
+        }
         let program = self.program.get();
         if self.direct {
             let backend = program.backend();
-            let needed = backend.work_len();
-            if self.work.len() < needed {
-                self.work.resize(needed, 0.0);
-            }
+            grow_work(&mut self.work, backend);
             if self.count == 1 {
                 // SAFETY: `bind` verified C-contiguous native-endian aligned `f64`
                 // buffers that do not overlap in memory, `out` is writable, the
@@ -1139,7 +1272,23 @@ impl Evaluation {
                 // throughout so no other Python code accesses these buffers.
                 let ins = unsafe { buffer_slice(&self.inputs, program.n_in) };
                 let out = unsafe { buffer_slice_mut(&mut self.out, program.n_out) };
-                backend.eval_into(ins, &mut self.work, out);
+                if self.has_prolog {
+                    backend.eval_main_into(ins, &mut self.work, out);
+                } else {
+                    backend.eval_into(ins, &mut self.work, out);
+                }
+            } else if self.has_prolog {
+                // SAFETY: same guarantees as the single-vector path above.
+                let ins = unsafe { buffer_slice(&self.inputs, self.count * program.n_in) };
+                let out = unsafe { buffer_slice_mut(&mut self.out, self.count * program.n_out) };
+                program.run_main_batch(
+                    backend,
+                    self.count,
+                    ins,
+                    &mut self.work,
+                    &self.prolog_states,
+                    out,
+                );
             } else {
                 // SAFETY: same guarantees as the single-vector path above.
                 let out = unsafe { buffer_slice_mut(&mut self.out, self.count * program.n_out) };
@@ -1155,7 +1304,24 @@ impl Evaluation {
         if program.n_in > 0 {
             self.inputs.copy_to_slice(py, &mut self.ins)?;
         }
-        if self.count == 1 {
+        if self.has_prolog {
+            let backend = program.backend();
+            grow_work(&mut self.work, backend);
+            let total_ops = self.count.saturating_mul(program.main_ops);
+            let ins = &self.ins;
+            let work = &mut self.work;
+            let out_buf = &mut self.out_buf;
+            if self.count == 1 {
+                program.run_phase(py, total_ops, || {
+                    backend.eval_main_into(ins, work, out_buf);
+                })?;
+            } else {
+                let states = &self.prolog_states;
+                program.run_phase(py, total_ops, || {
+                    program.run_main_batch(backend, self.count, ins, work, states, out_buf);
+                })?;
+            }
+        } else if self.count == 1 {
             program.eval_single(py, &self.ins, &mut self.work, &mut self.out_buf)?;
         } else {
             program.eval_batch(py, self.count, &self.ins, &mut self.work, &mut self.out_buf)?;
@@ -1372,6 +1538,24 @@ fn python_shapes<'py>(py: Python<'py>, key: &[usize]) -> PyResult<Bound<'py, PyT
     PyTuple::new(py, out)
 }
 
+fn is_bool_item(item: &Bound<'_, PyAny>) -> bool {
+    if item.is_instance_of::<PyBool>() {
+        return true;
+    }
+    if item.is_instance_of::<PyInt>() {
+        return false;
+    }
+    item.getattr("dtype")
+        .and_then(|d| d.getattr("kind"))
+        .and_then(|k| k.extract::<String>())
+        .is_ok_and(|k| k == "b")
+}
+
+fn matches_batch_shape(buf: &PyBuffer<f64>, count: usize, width: usize) -> bool {
+    let flat = buf.dimensions() == 1 && count.checked_mul(width) == Some(buf.item_count());
+    flat || buf.shape() == [count, width]
+}
+
 fn validate_out(
     out: &Bound<'_, PyAny>,
     count: Option<usize>,
@@ -1395,8 +1579,7 @@ fn validate_out(
             }
         }
         Some(n) => {
-            let flat = buf.dimensions() == 1 && n.checked_mul(width) == Some(buf.item_count());
-            if !flat && buf.shape() != [n, width] {
+            if !matches_batch_shape(&buf, n, width) {
                 return Err(PyValueError::new_err(format!(
                     "expected {n} vectors of length {width}"
                 )));
@@ -1423,8 +1606,13 @@ fn emit_into<'py>(
     }
 }
 
-fn effective_ops(tape: &Tape) -> usize {
-    effective_ops_range(tape, 0..tape.n_ops()).max(tape.n_outputs())
+fn effective_ops_split(tape: &Tape) -> (usize, usize, usize) {
+    let split = tape.prolog_len();
+    let prolog = effective_ops_range(tape, 0..split);
+    let main_body = effective_ops_range(tape, split..tape.n_ops());
+    let total = prolog.saturating_add(main_body).max(tape.n_outputs());
+    let main = main_body.max(tape.n_outputs());
+    (total, prolog, main)
 }
 
 fn effective_ops_range(tape: &Tape, range: std::ops::Range<usize>) -> usize {
@@ -1497,7 +1685,7 @@ fn tape_has_extern(tape: &Tape) -> bool {
 
 impl Program {
     fn new(tape: Tape, n_in: usize, n_out: usize, symbolic: Arc<Symbolic>) -> Self {
-        let effective_ops = effective_ops(&tape);
+        let (effective_ops, prolog_ops, main_ops) = effective_ops_split(&tape);
         let has_extern = tape_has_extern(&tape);
         Program {
             tape,
@@ -1505,6 +1693,8 @@ impl Program {
             n_in,
             n_out,
             effective_ops,
+            prolog_ops,
+            main_ops,
             has_extern,
             sparse_jacobian_pattern: None,
             symbolic,
@@ -1514,6 +1704,68 @@ impl Program {
         match self.native.get() {
             Some(n) => n,
             None => &self.tape,
+        }
+    }
+    fn run_phase(&self, py: Python<'_>, ops: usize, run: impl FnOnce() + Send) -> PyResult<()> {
+        callable::raising(|| {
+            if ops >= DETACH_OPS {
+                if self.tape.may_use_pool() {
+                    lent(py, run)?;
+                } else {
+                    py.detach(run);
+                }
+            } else {
+                run();
+            }
+            Ok(())
+        })
+    }
+    fn run_prolog_batch(
+        &self,
+        backend: &dyn rsdag_tape::Program,
+        count: usize,
+        ins: &[f64],
+        work: &mut [f64],
+        states: &mut [f64],
+    ) {
+        let state_len = self.tape.state_len();
+        for i in 0..count {
+            let row_in = if self.n_in == 0 {
+                &[]
+            } else {
+                &ins[i * self.n_in..(i + 1) * self.n_in]
+            };
+            backend.eval_prolog_into(row_in, work);
+            if state_len > 0 {
+                states[i * state_len..(i + 1) * state_len].copy_from_slice(&work[..state_len]);
+            }
+        }
+    }
+    fn run_main_batch(
+        &self,
+        backend: &dyn rsdag_tape::Program,
+        count: usize,
+        ins: &[f64],
+        work: &mut [f64],
+        states: &[f64],
+        out: &mut [f64],
+    ) {
+        let state_len = self.tape.state_len();
+        for i in 0..count {
+            if state_len > 0 {
+                work[..state_len].copy_from_slice(&states[i * state_len..(i + 1) * state_len]);
+            }
+            let row_in = if self.n_in == 0 {
+                &[]
+            } else {
+                &ins[i * self.n_in..(i + 1) * self.n_in]
+            };
+            let row_out = if self.n_out == 0 {
+                &mut []
+            } else {
+                &mut out[i * self.n_out..(i + 1) * self.n_out]
+            };
+            backend.eval_main_into(row_in, work, row_out);
         }
     }
     fn batch_size(&self, len: usize) -> PyResult<usize> {
@@ -1597,19 +1849,7 @@ impl Program {
             )));
         }
         let p = self.backend();
-        let mut run = || p.eval(ins, work, out);
-        callable::raising(|| {
-            if self.effective_ops >= DETACH_OPS {
-                if self.tape.may_use_pool() {
-                    lent(py, run)?;
-                } else {
-                    py.detach(run);
-                }
-            } else {
-                run();
-            }
-            Ok(())
-        })
+        self.run_phase(py, self.effective_ops, || p.eval(ins, work, out))
     }
     fn run(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
         self.eval_single(py, &s.ins, &mut s.work, &mut s.out)
@@ -1770,26 +2010,40 @@ impl Program {
         }
         let count = program.bound_count(&inputs, &out)?;
         for (buf, width) in [(&inputs, program.n_in), (&out, program.n_out)] {
-            let flat = buf.dimensions() == 1 && count.checked_mul(width) == Some(buf.item_count());
-            if !flat && buf.shape() != [count, width] {
+            if !matches_batch_shape(buf, count, width) {
                 return Err(PyValueError::new_err(format!(
                     "expected {count} vectors of length {width}"
                 )));
             }
         }
+        let has_prolog = program.tape.prolog_len() > 0;
         let disjoint = buffers_disjoint(&inputs, &out);
-        let aligned = buffer_aligned(&inputs) && buffer_aligned(&out);
-        let detaches = count.saturating_mul(program.effective_ops) >= DETACH_OPS;
+        let inputs_aligned = buffer_aligned(&inputs);
+        let aligned = inputs_aligned && buffer_aligned(&out);
+        let main_ops = if has_prolog {
+            program.main_ops
+        } else {
+            program.effective_ops
+        };
+        let detaches = count.saturating_mul(main_ops) >= DETACH_OPS;
         let direct = disjoint && aligned && !program.has_extern && !detaches;
+        let prolog_detaches = count.saturating_mul(program.prolog_ops) >= DETACH_OPS;
+        let prolog_direct = inputs_aligned && !program.has_extern && !prolog_detaches;
         let work = vec![0.0; program.backend().work_len()];
-        let ins_len = if program.n_in == 0 {
-            if count > 1 {
-                count
-            } else {
-                0
-            }
-        } else if direct {
+        let prolog_states = if has_prolog && count > 1 {
+            vec![0.0; count * program.tape.state_len()]
+        } else {
+            Vec::new()
+        };
+        let need_ins = if program.n_in == 0 {
+            !has_prolog && count > 1
+        } else {
+            !direct || (has_prolog && !prolog_direct)
+        };
+        let ins_len = if !need_ins {
             0
+        } else if program.n_in == 0 {
+            count
         } else {
             count * program.n_in
         };
@@ -1800,7 +2054,11 @@ impl Program {
             out,
             count,
             direct,
+            prolog_direct,
+            has_prolog,
+            prolog_ready: false,
             work,
+            prolog_states,
             ins: vec![0.0; ins_len],
             out_buf: vec![0.0; out_len],
         })
@@ -1885,6 +2143,18 @@ impl Program {
     #[getter]
     fn n_ops(&self) -> usize {
         self.tape.n_ops()
+    }
+    /// Instruction count of the parameter-pure prolog (0 when compiled without
+    /// `pure`).
+    #[getter]
+    fn prolog_len(&self) -> usize {
+        self.tape.prolog_len()
+    }
+    /// Number of work slots the prolog leaves for the main phase (0 when
+    /// compiled without `pure`).
+    #[getter]
+    fn state_len(&self) -> usize {
+        self.tape.state_len()
     }
     #[cfg(feature = "bench")]
     fn _time_scalar(&self, x: Vec<f64>, repeats: usize) -> PyResult<(u128, Vec<f64>)> {

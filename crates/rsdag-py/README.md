@@ -92,6 +92,29 @@ Keep the storage and layout fixed while bound. For concurrent evaluations
 use separate bindings with independent output buffers and leave the
 inputs unchanged during each call.
 
+When some inputs are solve-constant parameters, pass their indices or a
+boolean mask of length `n_inputs` as `pure` to `Scope.compile`,
+`Scope.jacobian`, `Scope.sparse_jacobian` or `Scope.gradient`. Operations
+that depend only on pure inputs are scheduled into a prolog prefix
+(`program.prolog_len` instructions leaving `program.state_len` work slots).
+Call `evaluate.prolog()` once whenever the parameter values change, and
+call `evaluate()` at each step to run only the main phase over that saved
+state. If `evaluate()` runs before `evaluate.prolog()`, the binding runs
+the prolog once automatically.
+
+```python
+s = Scope()
+x, p = s.input(), s.input()
+prog = s.compile([np.sin(p) * np.exp(p) + x * x], pure=[1])
+inputs = np.array([1.0, 2.0])
+out = np.empty(1)
+evaluate = prog.bind(inputs, out)
+evaluate.prolog()
+for v in (1.0, 2.0, 3.0):
+    inputs[0] = v
+    evaluate()
+```
+
 ## Functions with roles
 
 A system states what its parameters and outputs stand for. A scope hands

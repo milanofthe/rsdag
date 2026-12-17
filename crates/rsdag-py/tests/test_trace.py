@@ -617,3 +617,232 @@ def test_set_threads_round_trip_and_batched_call_releases_gil():
     finally:
         rsdag.set_threads(0)
         assert rsdag.threads() >= 1
+
+
+def _build_prolog_program(pure=None):
+    s = rsdag.Scope()
+    x0, x1, p0, p1 = (s.input() for _ in range(4))
+    c0 = np.sin(p0) * np.exp(p1) + p0 * p1
+    c1 = np.cos(p1) / (1.0 + p0 * p0)
+    y0 = c0 * x0 + c1 * x1
+    y1 = c1 * np.sin(x0) - c0 * x1 * x1
+    y2 = c0 + c1
+    return s.compile([y0, y1, y2], pure=pure)
+
+
+def test_prolog_pure_mask_forms_and_validation():
+    unsplit = _build_prolog_program()
+    assert unsplit.prolog_len == 0
+    assert unsplit.state_len == 0
+
+    for empty_pure in ([], (), range(0), [False, False, False, False], np.zeros(4, dtype=bool)):
+        p = _build_prolog_program(pure=empty_pure)
+        assert p.prolog_len == 0
+        assert p.state_len == 0
+
+    forms = [
+        [2, 3],
+        (2, 3),
+        range(2, 4),
+        (i for i in (2, 3)),
+        np.array([2, 3]),
+        [False, False, True, True],
+        np.array([False, False, True, True]),
+    ]
+    ref_vals = unsplit.eval([0.4, -0.7, 1.2, 0.3])
+    for form in forms:
+        p = _build_prolog_program(pure=form)
+        assert p.prolog_len > 0
+        assert p.state_len > 0
+        assert p.eval([0.4, -0.7, 1.2, 0.3]) == ref_vals
+
+    with pytest.raises(ValueError, match="out of range"):
+        _build_prolog_program(pure=[4])
+    with pytest.raises(ValueError, match="out of range"):
+        _build_prolog_program(pure=[-1])
+    with pytest.raises(ValueError, match="length"):
+        _build_prolog_program(pure=[True, False])
+    with pytest.raises(ValueError, match="length"):
+        _build_prolog_program(pure=[True, False, True, False, True])
+    with pytest.raises(TypeError):
+        _build_prolog_program(pure=[True, 2])
+    with pytest.raises(TypeError):
+        _build_prolog_program(pure=2)
+    with pytest.raises(TypeError):
+        _build_prolog_program(pure=[1.5])
+
+
+@pytest.mark.parametrize("mode", ["interp", "native_before_bind", "native_after_bind", "native_after_prolog"])
+def test_prolog_bound_eval_parity_caching_and_refresh(mode):
+    unsplit = _build_prolog_program()
+    prog = _build_prolog_program(pure=[2, 3])
+    assert prog.prolog_len > 0 and prog.state_len > 0
+    if mode == "native_before_bind":
+        unsplit.compile_native()
+        prog.compile_native()
+
+    inp = np.array([0.4, -0.7, 1.2, 0.3])
+    out = np.empty(3)
+    run = prog.bind(inp, out)
+
+    if mode == "native_after_bind":
+        unsplit.compile_native()
+        prog.compile_native()
+
+    run.prolog()
+
+    if mode == "native_after_prolog":
+        unsplit.compile_native()
+        prog.compile_native()
+
+    for x0, x1 in ((0.4, -0.7), (-1.1, 2.3), (0.0, 0.5)):
+        inp[0], inp[1] = x0, x1
+        run()
+        assert out.tolist() == unsplit.eval(inp)
+
+    old_p0, old_p1 = inp[2], inp[3]
+    inp[2], inp[3] = -2.5, 1.9
+    run()
+    assert out.tolist() == unsplit.eval([inp[0], inp[1], old_p0, old_p1])
+    assert out.tolist() != unsplit.eval(inp)
+
+    run.prolog()
+    run()
+    assert out.tolist() == unsplit.eval(inp)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_prolog_auto_init_and_unsplit_noop(native):
+    unsplit = _build_prolog_program()
+    prog = _build_prolog_program(pure=[False, False, True, True])
+    if native:
+        unsplit.compile_native()
+        prog.compile_native()
+
+    inp_u = np.array([0.4, -0.7, 1.2, 0.3])
+    out_u = np.empty(3)
+    run_u = unsplit.bind(inp_u, out_u)
+    run_u.prolog()
+    run_u()
+    assert out_u.tolist() == unsplit.eval(inp_u)
+
+    inp = np.array([0.4, -0.7, 1.2, 0.3])
+    out = np.empty(3)
+    run = prog.bind(inp, out)
+    run()
+    assert out.tolist() == unsplit.eval(inp)
+
+    old_p = inp[2:].copy()
+    inp[2:] = [2.4, -0.9]
+    run()
+    assert out.tolist() == unsplit.eval([inp[0], inp[1], old_p[0], old_p[1]])
+    run.prolog()
+    run()
+    assert out.tolist() == unsplit.eval(inp)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_prolog_overlapping_buffers_and_batched_binding(native):
+    s = rsdag.Scope()
+    x0, x1, p0, p1 = (s.input() for _ in range(4))
+    c0 = np.sin(p0) + np.exp(p1)
+    c1 = np.cos(p1) * p0
+    prog = s.compile([c0 * x0 + c1, c1 * x1 - c0, c0 + c1, x0 - x1], pure=[2, 3])
+    ref = s.compile([c0 * x0 + c1, c1 * x1 - c0, c0 + c1, x0 - x1])
+    if native:
+        prog.compile_native()
+        ref.compile_native()
+
+    buf = np.array([0.5, -1.2, 0.8, 0.3])
+    expected = ref.eval(buf)
+    run = prog.bind(buf, buf)
+    run.prolog()
+    run()
+    assert buf.tolist() == expected
+
+    shared = np.array([0.5, -1.2, 0.8, 0.3, 0.0, 0.0])
+    expected = ref.eval(shared[:4])
+    run_partial = prog.bind(shared[:4], shared[2:])
+    run_partial()
+    assert shared[2:].tolist() == expected
+
+    batch_in = np.array([
+        [0.5, -1.2, 0.8, 0.3],
+        [-0.3, 1.5, -0.4, 1.1],
+        [2.0, 0.1, 1.7, -0.6],
+    ])
+    batch_out = np.empty_like(batch_in)
+    run_batch = prog.bind(batch_in, batch_out)
+    run_batch.prolog()
+    run_batch()
+    want = np.array([ref.eval(row) for row in batch_in])
+    assert np.array_equal(batch_out, want)
+
+    old_params = batch_in[:, 2:].copy()
+    batch_in[:, 0] += 0.25
+    batch_in[:, 2:] = 9.0
+    run_batch()
+    want_cached = np.array([
+        ref.eval([batch_in[i, 0], batch_in[i, 1], old_params[i, 0], old_params[i, 1]])
+        for i in range(len(batch_in))
+    ])
+    assert np.array_equal(batch_out, want_cached)
+
+    run_batch.prolog()
+    run_batch()
+    want_refreshed = np.array([ref.eval(row) for row in batch_in])
+    assert np.array_equal(batch_out, want_refreshed)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_prolog_heavy_prolog_tiny_main_and_derivatives(native):
+    s = rsdag.Scope()
+    x, p = s.input(), s.input()
+    acc = np.sin(p)
+    for k in range(1, 160):
+        acc = acc + np.sin(p * (0.01 * k)) * np.cos(p + 0.02 * k)
+    prog = s.compile([acc * x + 1.0, acc - x], pure=[1])
+    ref = s.compile([acc * x + 1.0, acc - x])
+    assert prog.prolog_len >= 256
+    assert prog.state_len > 0
+    if native:
+        prog.compile_native()
+        ref.compile_native()
+
+    inp = np.array([1.5, 0.7])
+    out = np.empty(2)
+    run = prog.bind(inp, out)
+    run.prolog()
+    run()
+    assert out.tolist() == ref.eval(inp)
+    inp[0] = -2.25
+    run()
+    assert out.tolist() == ref.eval(inp)
+
+    sd = rsdag.Scope()
+    u, v, a, b = (sd.input() for _ in range(4))
+    w = np.sin(a) * np.exp(b) + a * b
+    f0 = w * u * u + np.cos(b) * v
+    f1 = w * v - np.exp(a) * u
+
+    sp = sd.sparse_jacobian([f0, f1], wrt=[0, 1], include_values=True, pure=[2, 3])
+    sp_ref = sd.sparse_jacobian([f0, f1], wrt=[0, 1], include_values=True)
+    jac = sd.jacobian([f0, f1], wrt=[0, 1], pure=[False, False, True, True])
+    jac_ref = sd.jacobian([f0, f1], wrt=[0, 1])
+    gr = sd.gradient(f0 + f1, wrt=[0, 1], pure=[2, 3])
+    gr_ref = sd.gradient(f0 + f1, wrt=[0, 1])
+
+    for p_split, p_base in ((sp, sp_ref), (jac, jac_ref), (gr, gr_ref)):
+        assert p_split.prolog_len > 0 and p_split.state_len > 0
+        if native:
+            p_split.compile_native()
+            p_base.compile_native()
+        iv = np.array([0.6, -0.8, 1.1, 0.4])
+        ov = np.empty(p_split.n_outputs)
+        r = p_split.bind(iv, ov)
+        r.prolog()
+        r()
+        assert ov.tolist() == p_base.eval(iv)
+        iv[0], iv[1] = -0.3, 1.4
+        r()
+        assert ov.tolist() == p_base.eval(iv)
