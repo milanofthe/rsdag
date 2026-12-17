@@ -14,6 +14,10 @@
 //! function that no program may read, so that a second derivative is an
 //! error when the program is built and not a silent zero.
 //!
+//! A result that exports its floats as a buffer of the expected shape, as
+//! a numpy array does, is copied from the buffer. Every other result is
+//! read item by item, which makes a Python object of every float.
+//!
 //! The bundles are ordered ([`ExternBundle::ordered`]): their calls run one
 //! after the other in program order on the evaluating thread and in every
 //! evaluation. An exception of the callable ends the evaluation as a panic
@@ -22,6 +26,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyTuple};
@@ -77,6 +82,11 @@ impl Callable {
             out[0] = x.value();
             return Ok(());
         }
+        if let Some(to) = out.get_mut(..self.n_out) {
+            if buffer_into(&r, &[self.n_out], to)? {
+                return Ok(());
+            }
+        }
         let items = match r.try_iter() {
             Ok(items) => items,
             Err(_) if self.n_out == 1 => {
@@ -111,6 +121,11 @@ impl Callable {
                 type_name(&r)
             ))
         };
+        if let Some(to) = out.get_mut(..n_out * n_cols) {
+            if buffer_into(&r, &[n_out, n_cols], to)? {
+                return Ok(());
+            }
+        }
         let mut rows = 0;
         for row in r.try_iter().map_err(|_| wrong())? {
             let to = out
@@ -134,6 +149,20 @@ fn type_name(v: &Bound<'_, PyAny>) -> String {
         .name()
         .map(|n| n.to_string())
         .unwrap_or_default()
+}
+
+fn buffer_into(r: &Bound<'_, PyAny>, shape: &[usize], out: &mut [f64]) -> PyResult<bool> {
+    // SAFETY: `r` is a live object, and the check only reads its type.
+    if unsafe { pyo3::ffi::PyObject_CheckBuffer(r.as_ptr()) } == 0 {
+        return Ok(false);
+    }
+    match PyBuffer::<f64>::get(r) {
+        Ok(buffer) if buffer.shape() == shape => {
+            buffer.copy_to_slice(r.py(), out)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn floats_into(items: Bound<'_, pyo3::types::PyIterator>, out: &mut [f64]) -> PyResult<usize> {

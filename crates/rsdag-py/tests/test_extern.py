@@ -78,6 +78,19 @@ def test_a_float_a_sequence_or_an_array_is_a_result(result):
     assert s.compile(two(x)).eval(0.5) == [0.5, -0.5]
 
 
+@pytest.mark.parametrize("result", [
+    lambda a: np.array([a, 9.0, -a, 9.0])[::2],
+    lambda a: np.array([[a, 9.0], [-a, 9.0]])[:, 0],
+    lambda a: np.array([a, -a], dtype=np.float32),
+    lambda a: np.array([2, -2]) * int(2.0 * a),
+    lambda a: memoryview(np.array([a, -a])),
+])
+def test_an_array_of_any_layout_and_type_is_a_result(result):
+    s = Scope()
+    x = s.input()
+    assert s.compile(s.extern(result, 1, 2)(x)).eval(0.5) == [float(v) for v in np.asarray(result(0.5))]
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_a_result_of_the_wrong_length_or_type_is_an_error(native):
     returned = {"value": [1.0, 2.0]}
@@ -93,6 +106,10 @@ def test_a_result_of_the_wrong_length_or_type_is_an_error(native):
         ("ab", TypeError, "returned str"),
         (None, TypeError, "returned NoneType"),
         ([1.0, "b"], TypeError, "returned list"),
+        (np.array([1.0, 2.0, 3.0]), ValueError, "returned 3 values, expected 2"),
+        (np.array([1.0]), ValueError, "returned 1 values, expected 2"),
+        (np.array([[1.0, 2.0]]), TypeError, "returned ndarray"),
+        (np.array([[1.0], [2.0]]), TypeError, "returned ndarray"),
     ]:
         returned["value"] = value
         with pytest.raises(error, match=message):
@@ -104,7 +121,10 @@ def test_a_result_of_the_wrong_length_or_type_is_an_error(native):
 def test_a_jacobian_of_the_wrong_shape_is_an_error():
     s = Scope()
     x, y = s.input(), s.input()
-    for wrong in [[[1.0, 2.0]], [[1.0], [2.0]], [1.0, 2.0], [[1.0, 2.0], [3.0, "x"]]]:
+    for wrong in [
+        [[1.0, 2.0]], [[1.0], [2.0]], [1.0, 2.0], [[1.0, 2.0], [3.0, "x"]],
+        np.ones((1, 2)), np.ones((2, 1)), np.ones(4), np.ones((2, 2, 1)), np.ones((4, 1)),
+    ]:
         f = s.extern(pair, 2, 2, jacobian=lambda a, b, j=wrong: j)
         with pytest.raises(ValueError, match="expected 2 rows of 2 floats"):
             s.jacobian(f(x, y)).eval(0.1, 0.2)
@@ -121,11 +141,12 @@ def test_a_call_takes_the_tracers_of_its_own_scope():
     assert s.compile([u, v]).eval(0.0) == pair(0.5, 2.0)
 
 
+@pytest.mark.parametrize("function", [pair, lambda a, b: np.array(pair(a, b))])
 @pytest.mark.parametrize("native", [False, True])
-def test_central_differences_are_within_their_bound(native):
+def test_central_differences_are_within_their_bound(native, function):
     s = Scope()
     x, y = s.input(), s.input()
-    u, v = s.extern(pair, 2, 2)(x, y)
+    u, v = s.extern(function, 2, 2)(x, y)
     J = s.jacobian([u, v])
     S = s.sparse_jacobian([u, v])
     G = s.gradient(u * v)
@@ -177,11 +198,30 @@ def test_a_jacobian_callable_gives_the_derivatives_exactly(native):
         ]
 
 
-def test_the_jacobian_may_be_an_array():
+@pytest.mark.parametrize("array", [
+    lambda jacobian: np.array(jacobian),
+    lambda jacobian: np.array(jacobian).T.copy().T,
+    lambda jacobian: np.repeat(np.array(jacobian), 2, axis=1)[:, ::2],
+    lambda jacobian: np.array(jacobian, dtype=np.longdouble),
+])
+def test_the_jacobian_may_be_an_array(array):
     s = Scope()
     x, y = s.input(), s.input()
-    f = s.extern(pair, 2, 2, jacobian=lambda a, b: np.array(pair_jacobian(a, b)))
+    f = s.extern(pair, 2, 2, jacobian=lambda a, b: array(pair_jacobian(a, b)))
     assert s.jacobian(f(x, y)).eval(0.3, 0.4) == list(np.ravel(pair_jacobian(0.3, 0.4)))
+
+
+def test_the_jacobian_of_some_inputs_may_be_an_array():
+    s = Scope()
+    x, y = s.input(), s.input()
+    first = lambda a, b: np.array(pair_jacobian(a, b))[:, :1]
+    J = s.jacobian(s.extern(pair, 2, 2, jacobian=first, wrt=[0])(x, y))
+    for a, b in POINTS:
+        column = np.array(J.eval(a, b)).reshape(2, 2)[:, 0]
+        assert np.array_equal(column, np.array(pair_jacobian(a, b))[:, 0])
+    row = s.extern(pair, 2, 2, jacobian=lambda a, b: np.ones((1, 2)), wrt=[0])
+    with pytest.raises(ValueError, match="expected 2 rows of 1 floats"):
+        s.jacobian(row(x, y)).eval(0.1, 0.2)
 
 
 @pytest.mark.parametrize("native", [False, True])
