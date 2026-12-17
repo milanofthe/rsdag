@@ -394,8 +394,10 @@ impl LaneSet {
         if opts.lanes == Lanes::Never || !can_run_in_lanes(tape) {
             return LaneSet::empty();
         }
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut scalar = [FORCED_LANES_SCALAR_COST; PHASES];
-        let mut lanes_widest_first = Vec::new();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut lanes_widest_first: Vec<LaneCode> = Vec::new();
         #[cfg(target_arch = "x86_64")]
         {
             use crate::x86_64::X64;
