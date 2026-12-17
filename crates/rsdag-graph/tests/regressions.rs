@@ -1,0 +1,359 @@
+use std::collections::BTreeSet;
+
+use rsdag_graph::semantics::{dot_slice, gemm, gemm_fold, gemv, gemv_fold, reduce_slice, Fold};
+use rsdag_graph::*;
+use rustc_hash::FxHashMap as HashMap;
+
+#[test]
+fn simd_folds_handle_empty_dimensions_and_odd_columns() {
+    gemm_fold(&[], &[], 0, 4, 3, None, &[], &mut []);
+    gemm_fold(&[], &[], 3, 4, 0, None, &[], &mut []);
+    gemm_fold(&[], &[], 0, 0, 0, None, &[], &mut []);
+    gemv_fold(&[], &[1.0, 2.0], 0, 2, None, &[], &mut []);
+
+    for n in 0..70 {
+        let a: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.37 - 12.1) * 10.0_f64.powi((i % 7) - 3))
+            .collect();
+        let b: Vec<f64> = (0..n)
+            .map(|i| ((i as f64) * 0.61 - 9.3) * 10.0_f64.powi((i % 5) - 2))
+            .collect();
+        let products: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
+        assert_eq!(
+            dot_slice(&a, &b).to_bits(),
+            reduce_slice(ReduceOp::Sum, &products).to_bits(),
+            "dot_slice vs reduce_slice n={n}"
+        );
+    }
+
+    for (m, n) in [(1, 1), (4, 5), (7, 13), (9, 17)] {
+        let a: Vec<f64> = (0..m * n).map(|i| ((i % 11) as f64 - 5.0) * 0.25).collect();
+        let x: Vec<f64> = (0..n).map(|i| ((i % 7) as f64 - 3.0) * 0.5).collect();
+        let c: Vec<f64> = (0..m).map(|i| (i as f64) * 1.25 - 2.0).collect();
+        let mut base = vec![0.0; m];
+        gemv(&a, &x, m, n, &mut base);
+
+        for code in [Fold::PLAIN.0, Fold::NEG.0, Fold::SUB.0, Fold::ADD.0] {
+            let codes = vec![code; m];
+            let mut got = vec![0.0; m];
+            gemv_fold(&a, &x, m, n, Some(&c), &codes, &mut got);
+            let want: Vec<f64> = (0..m).map(|i| Fold(code).fold(c[i], base[i])).collect();
+            for i in 0..m {
+                assert_eq!(
+                    got[i].to_bits(),
+                    want[i].to_bits(),
+                    "m={m} n={n} code={code} i={i}"
+                );
+            }
+        }
+
+        let mixed: Vec<u32> = (0..m)
+            .map(|i| match i % 4 {
+                0 => Fold::PLAIN.0,
+                1 => Fold::SUB.0,
+                2 => Fold::ADD.0,
+                _ => Fold::NEG.0,
+            })
+            .collect();
+        let mut got = vec![0.0; m];
+        gemv_fold(&a, &x, m, n, Some(&c), &mixed, &mut got);
+        for i in 0..m {
+            let want = Fold(mixed[i]).fold(c[i], base[i]);
+            assert_eq!(got[i].to_bits(), want.to_bits(), "mixed m={m} n={n} i={i}");
+        }
+
+        if m >= 2 {
+            let mut self_codes = vec![Fold::PLAIN.0; m];
+            self_codes[1] = Fold::ADD.0 | Fold::SELF;
+            let mut got = vec![0.0; m];
+            gemv_fold(&a, &x, m, n, Some(&c), &self_codes, &mut got);
+            assert_eq!(got[0].to_bits(), base[0].to_bits());
+            assert_eq!(got[1].to_bits(), (base[0] + base[1]).to_bits());
+        }
+    }
+
+    for (m, k, n) in [(4, 9, 1), (4, 17, 3), (8, 13, 5), (9, 21, 7)] {
+        let a: Vec<f64> = (0..m * k).map(|i| ((i % 13) as f64 - 6.0) * 0.3).collect();
+        let b: Vec<f64> = (0..n * k).map(|i| ((i % 9) as f64 - 4.0) * 0.7).collect();
+        let mut out = vec![0.0; m * n];
+        gemm(&a, &b, m, k, n, &mut out);
+        for i in 0..m {
+            for j in 0..n {
+                let want = dot_slice(&a[i * k..(i + 1) * k], &b[j * k..(j + 1) * k]);
+                assert_eq!(
+                    out[i * n + j].to_bits(),
+                    want.to_bits(),
+                    "m={m} k={k} n={n} i={i} j={j}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn display_renders_zero_arity_call_without_panicking() {
+    let mut g: Graph<F64> = Graph::new();
+    let f = {
+        let mut sc = Scope::new(&mut g, "nullary");
+        let global = sc.global("g_var");
+        sc.close([(global, OutputRole::Plain)])
+    };
+    let c = g.call(f, 0, &[]);
+
+    let short = to_string(&g, c);
+    assert_eq!(short, "nullary#0()");
+
+    let mut big = c;
+    for i in 0..40 {
+        let s = g.sym(&format!("long_symbol_name_{i}"));
+        let term = g.mul(s, c);
+        big = g.add(big, term);
+    }
+    let listing = to_string(&g, big);
+    assert!(listing.contains("nullary#0()"), "listing was:\n{listing}");
+}
+
+#[test]
+fn nonlinearity_propagates_globals_inside_functions_matching_inlining() {
+    let mut g: Graph<F64> = Graph::new();
+    let xs = g.symbol_id("x");
+
+    let f = {
+        let mut sc = Scope::new(&mut g, "f");
+        let a = sc.param("a", ParamRole::Free);
+        let x = sc.global(xs);
+        let x2 = sc.mul(x, x);
+        let body = sc.add(a, x2);
+        sc.close([(body, OutputRole::Plain)])
+    };
+
+    let one = g.one();
+    let call_f = g.call(f, 0, &[one]);
+    let inlined_f = g.inline_all(&[call_f]);
+
+    let vars: BTreeSet<SymbolId> = [xs].into_iter().collect();
+    let nl_call = nonlinearity_of(&g, &[call_f], &vars);
+    let nl_inlined = nonlinearity_of(&g, &inlined_f, &vars);
+    assert_eq!(nl_call, nl_inlined);
+    assert_eq!(nl_call.degree, Degree::Finite(2));
+
+    let inner = {
+        let mut sc = Scope::new(&mut g, "inner");
+        let x = sc.global(xs);
+        let exp_x = sc.exp(x);
+        sc.close([(exp_x, OutputRole::Plain)])
+    };
+    let inner_call = g.call(inner, 0, &[]);
+    let outer = {
+        let mut sc = Scope::new(&mut g, "outer");
+        let _x = sc.param(xs, ParamRole::Free);
+        sc.close([(inner_call, OutputRole::Plain)])
+    };
+
+    let two = g.konst_int(2);
+    let call_outer = g.call(outer, 0, &[two]);
+    let inlined_outer = g.inline_all(&[call_outer]);
+    assert_eq!(
+        nonlinearity_of(&g, &[call_outer], &vars),
+        nonlinearity_of(&g, &inlined_outer, &vars)
+    );
+    assert_eq!(
+        nonlinearity_of(&g, &[call_outer], &vars).degree,
+        Degree::Finite(0)
+    );
+
+    let direct_nl = nonlinearity_of(&g, &[inner_call], &vars);
+    assert_eq!(direct_nl.degree, Degree::Unbounded);
+    assert!(direct_nl.transcendental.contains(&UnaryOp::Exp));
+
+    let bound_f = g.bind(f, &[]);
+    let entries = g.scatter(
+        1,
+        &[Placement {
+            bound: bound_f,
+            outs: &[0],
+            args: &[one],
+            at: &[0],
+        }],
+    );
+    let expanded = g.expand(&entries);
+    let expanded_inlined = g.inline_all(&expanded);
+    assert_eq!(
+        nonlinearity_of(&g, &entries, &vars),
+        nonlinearity_of(&g, &expanded_inlined, &vars)
+    );
+}
+
+#[test]
+fn module_validate_rejects_u32_overflow_arg_list() {
+    let mut g: Graph<F64> = Graph::new();
+    let x = g.sym("x");
+    let f = Scope::new(&mut g, "f").close([(x, OutputRole::Plain)]);
+    let b = g.bind(f, &[(0, x)]);
+    let _c = g.calls_bound(b, &[0], &[]);
+
+    let mut m = g.to_module();
+    m.call_contexts[0] = Some((
+        vec![0],
+        ArgList {
+            start: u32::MAX,
+            len: 1,
+        },
+    ));
+    assert!(matches!(
+        Graph::from_module(&m),
+        Err(ModuleError::Function { .. })
+    ));
+
+    let mut m2 = g.to_module();
+    m2.nodes.push(Node::Reduce(
+        ReduceOp::Sum,
+        ArgList {
+            start: u32::MAX,
+            len: 1,
+        },
+    ));
+    assert!(matches!(
+        Graph::from_module(&m2),
+        Err(ModuleError::Dangling { .. })
+    ));
+}
+
+#[test]
+fn module_round_trip_preserves_multi_function_bound_calls_and_scatters() {
+    let mut g: Graph<F64> = Graph::new();
+    let x = g.sym("x");
+    let y = g.sym("y");
+    let c2 = g.konst_int(2);
+    let f0 = {
+        let mut sc = Scope::new(&mut g, "f0");
+        let a = sc.param("a", ParamRole::Free);
+        let b = sc.param("b", ParamRole::Free);
+        let s = sc.add(a, b);
+        let p = sc.mul(a, b);
+        sc.close([(s, OutputRole::Plain), (p, OutputRole::Plain)])
+    };
+    let f1 = {
+        let mut sc = Scope::new(&mut g, "f1");
+        let a = sc.param("a", ParamRole::Free);
+        let b = sc.param("b", ParamRole::Free);
+        let d = sc.sub(a, b);
+        sc.close([(d, OutputRole::Plain)])
+    };
+    let b0 = g.bind(f0, &[(1, c2)]);
+    let _c0 = g.calls_bound(b0, &[0, 1], &[x]);
+    let _c1 = g.calls_bound(b0, &[0, 1], &[y]);
+    let _c2 = g.call(f1, 0, &[x, y]);
+    let _entries = g.scatter(
+        2,
+        &[Placement {
+            bound: b0,
+            outs: &[0, 1],
+            args: &[x, y],
+            at: &[0, 1, 1, 0],
+        }],
+    );
+    let m = g.to_module();
+    let (back, _) = Graph::from_module(&m).expect("valid module loads");
+    assert_eq!(back.to_module(), m);
+}
+
+#[test]
+fn reduce_folds_min_and_max_constants() {
+    let mut g: Graph<F64> = Graph::new();
+    let a = g.konst_f64(5.0);
+    let b = g.konst_f64(2.0);
+    let c = g.konst_f64(8.0);
+    let x = g.sym("x");
+
+    assert_eq!(g.reduce(ReduceOp::Min, vec![a, b, c]), b);
+    assert_eq!(g.reduce(ReduceOp::Max, vec![a, b, c]), c);
+
+    let min_x = g.reduce(ReduceOp::Min, vec![x, a, b]);
+    assert_eq!(min_x, g.reduce(ReduceOp::Min, vec![x, b]));
+    let max_x = g.reduce(ReduceOp::Max, vec![x, a, c]);
+    assert_eq!(max_x, g.reduce(ReduceOp::Max, vec![x, c]));
+
+    let nan = g.konst_f64(f64::NAN);
+    assert_eq!(g.reduce(ReduceOp::Min, vec![nan, b]), b);
+    assert_eq!(g.reduce(ReduceOp::Min, vec![b, nan]), b);
+    assert_eq!(g.reduce(ReduceOp::Max, vec![nan, c]), c);
+    assert_eq!(g.reduce(ReduceOp::Max, vec![c, nan]), c);
+}
+
+#[test]
+fn pin_specializes_in_one_pass_and_handles_chained_calls() {
+    let mut g: Graph<F64> = Graph::new();
+    let xs = g.symbol_id("x");
+    let x = g.symbol_expr(xs);
+    let y = g.sym("y");
+    let f = {
+        let mut sc = Scope::new(&mut g, "f");
+        let p = sc.param(xs, ParamRole::Free);
+        let one = sc.one();
+        let xp1 = sc.add(p, one);
+        sc.close([(xp1, OutputRole::Plain)])
+    };
+    let h = {
+        let mut sc = Scope::new(&mut g, "h");
+        let a = sc.param("a", ParamRole::Free);
+        let b = sc.param("b", ParamRole::Free);
+        let prod = sc.mul(a, b);
+        sc.close([(prod, OutputRole::Plain)])
+    };
+
+    let fx = g.call(f, 0, &[x]);
+    let root = g.call(h, 0, &[fx, y]);
+
+    let two = g.konst_int(2);
+    let map: HashMap<SymbolId, ExprId> = [(xs, two)].into_iter().collect();
+    let pinned = pin(&mut g, &[root], &map)[0];
+    let inlined_pinned = g.inline_all(&[pinned])[0];
+    let three = g.konst_int(3);
+    let expected = g.mul(three, y);
+    assert_eq!(inlined_pinned, expected);
+}
+
+#[test]
+fn autodiff_min_max_product_and_direct_scatter_jacobian() {
+    let mut g: Graph<F64> = Graph::new();
+    let syms: Vec<SymbolId> = (0..40).map(|i| g.symbol_id(&format!("v{i}"))).collect();
+    let exprs: Vec<ExprId> = syms.iter().map(|&s| g.symbol_expr(s)).collect();
+
+    let prod = g.reduce(ReduceOp::Product, exprs[..4].to_vec());
+    let mn = g.reduce(ReduceOp::Min, exprs[4..8].to_vec());
+    let sum = g.reduce(ReduceOp::Sum, exprs[8..].to_vec());
+    let p_m = g.add(prod, mn);
+    let total = g.add(p_m, sum);
+    let one = g.one();
+    let grad = gradient(&mut g, total, &syms);
+    for (&s, &dg) in syms.iter().zip(&grad) {
+        let df = differentiate(&mut g, total, s);
+        if df == one {
+            assert_eq!(dg, df);
+        }
+    }
+
+    let dev = {
+        let mut sc = Scope::new(&mut g, "dev");
+        let a = sc.param("pa", ParamRole::Free);
+        let b = sc.param("pb", ParamRole::Free);
+        let out0 = sc.mul(a, b);
+        let out1 = sc.add(a, b);
+        sc.close([(out0, OutputRole::Plain), (out1, OutputRole::Plain)])
+    };
+    let bound = g.bind(dev, &[]);
+    let entries = g.scatter(
+        2,
+        &[Placement {
+            bound,
+            outs: &[0, 1],
+            args: &[exprs[0], exprs[1], exprs[1], exprs[2]],
+            at: &[0, 1, 1, 0],
+        }],
+    );
+    let jac = sparse_jacobian(&mut g, &entries, &syms[..3]);
+    assert_eq!(jac.len(), 2);
+    assert_eq!(jac[0].len(), 3);
+    assert_eq!(jac[1].len(), 3);
+}

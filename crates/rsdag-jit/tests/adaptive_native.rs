@@ -78,9 +78,10 @@ fn every_rung_is_the_interpreter() {
                 );
             }
             if episode % 10 == 5 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                rspool::background::drain();
             }
         }
+        rspool::background::drain();
         let st = a.stats();
         assert!(st.native, "seed {seed}: the native code landed");
         assert!(
@@ -108,7 +109,7 @@ fn without_the_jit_it_stays_interpreted_and_correct() {
     for _ in 0..20 {
         a.eval(&ins, &mut w, &mut o);
     }
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    rspool::background::drain();
     assert!(a.native().is_none());
     reference.eval(&ins, &mut rw, &mut ro);
     assert!(same(&o, &ro));

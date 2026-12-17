@@ -20,21 +20,13 @@ trait Quad: Copy {
     /// # Safety
     /// `p` points at four readable `f64`.
     unsafe fn load(p: *const f64) -> Self;
-    /// # Safety
-    /// `p` points at four writable `f64`.
-    unsafe fn store(self, p: *mut f64);
     fn add(self, o: Self) -> Self;
     fn mul(self, o: Self) -> Self;
+    /// Horizontal reduction in the exact order `(l0 + l1) + (l2 + l3)`.
+    fn sum4(self) -> f64;
     #[inline(always)]
     fn zero() -> Self {
         Self::splat(0.0)
-    }
-    #[inline(always)]
-    fn lanes(self) -> [f64; LANES] {
-        let mut v = [0.0; LANES];
-        // SAFETY: `v` holds four.
-        unsafe { self.store(v.as_mut_ptr()) };
-        v
     }
 }
 
@@ -61,10 +53,6 @@ impl V2 {
         V2(std::arch::aarch64::vld1q_f64(p))
     }
     #[inline(always)]
-    unsafe fn store(self, p: *mut f64) {
-        std::arch::aarch64::vst1q_f64(p, self.0)
-    }
-    #[inline(always)]
     fn add(self, o: V2) -> V2 {
         unsafe { V2(std::arch::aarch64::vaddq_f64(self.0, o.0)) }
     }
@@ -72,10 +60,17 @@ impl V2 {
     fn mul(self, o: V2) -> V2 {
         unsafe { V2(std::arch::aarch64::vmulq_f64(self.0, o.0)) }
     }
+    #[inline(always)]
+    fn sum_pair(self, hi: V2) -> f64 {
+        unsafe {
+            let pairs = std::arch::aarch64::vpaddq_f64(self.0, hi.0);
+            std::arch::aarch64::vpaddd_f64(pairs)
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
-// SAFETY: SSE2 is part of the base architecture, and loads and stores are
+// SAFETY: SSE2 is part of the base architecture, and loads are
 // the caller's contract.
 impl V2 {
     #[inline(always)]
@@ -87,16 +82,22 @@ impl V2 {
         V2(std::arch::x86_64::_mm_loadu_pd(p))
     }
     #[inline(always)]
-    unsafe fn store(self, p: *mut f64) {
-        std::arch::x86_64::_mm_storeu_pd(p, self.0)
-    }
-    #[inline(always)]
     fn add(self, o: V2) -> V2 {
         unsafe { V2(std::arch::x86_64::_mm_add_pd(self.0, o.0)) }
     }
     #[inline(always)]
     fn mul(self, o: V2) -> V2 {
         unsafe { V2(std::arch::x86_64::_mm_mul_pd(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn sum_pair(self, hi: V2) -> f64 {
+        unsafe {
+            let even = std::arch::x86_64::_mm_unpacklo_pd(self.0, hi.0);
+            let odd = std::arch::x86_64::_mm_unpackhi_pd(self.0, hi.0);
+            let pair_sums = std::arch::x86_64::_mm_add_pd(even, odd);
+            let s23 = std::arch::x86_64::_mm_unpackhi_pd(pair_sums, pair_sums);
+            std::arch::x86_64::_mm_cvtsd_f64(std::arch::x86_64::_mm_add_sd(pair_sums, s23))
+        }
     }
 }
 
@@ -111,17 +112,16 @@ impl V2 {
         V2([*p, *p.add(1)])
     }
     #[inline(always)]
-    unsafe fn store(self, p: *mut f64) {
-        *p = self.0[0];
-        *p.add(1) = self.0[1];
-    }
-    #[inline(always)]
     fn add(self, o: V2) -> V2 {
         V2([self.0[0] + o.0[0], self.0[1] + o.0[1]])
     }
     #[inline(always)]
     fn mul(self, o: V2) -> V2 {
         V2([self.0[0] * o.0[0], self.0[1] * o.0[1]])
+    }
+    #[inline(always)]
+    fn sum_pair(self, hi: V2) -> f64 {
+        (self.0[0] + self.0[1]) + (hi.0[0] + hi.0[1])
     }
 }
 
@@ -138,17 +138,16 @@ impl Quad for Pair {
         Pair(V2::load(p), V2::load(p.add(2)))
     }
     #[inline(always)]
-    unsafe fn store(self, p: *mut f64) {
-        self.0.store(p);
-        self.1.store(p.add(2));
-    }
-    #[inline(always)]
     fn add(self, o: Pair) -> Pair {
         Pair(self.0.add(o.0), self.1.add(o.1))
     }
     #[inline(always)]
     fn mul(self, o: Pair) -> Pair {
         Pair(self.0.mul(o.0), self.1.mul(o.1))
+    }
+    #[inline(always)]
+    fn sum4(self) -> f64 {
+        self.0.sum_pair(self.1)
     }
 }
 
@@ -158,7 +157,7 @@ struct Avx(std::arch::x86_64::__m256d);
 
 #[cfg(target_arch = "x86_64")]
 // SAFETY: an `Avx` is only made inside the AVX instances of `entry!`, which
-// run after `avx()` found that the CPU has AVX, and loads and stores are the
+// run after `avx()` found that the CPU has AVX, and loads are the
 // caller's contract.
 impl Quad for Avx {
     #[inline(always)]
@@ -170,16 +169,20 @@ impl Quad for Avx {
         Avx(std::arch::x86_64::_mm256_loadu_pd(p))
     }
     #[inline(always)]
-    unsafe fn store(self, p: *mut f64) {
-        std::arch::x86_64::_mm256_storeu_pd(p, self.0)
-    }
-    #[inline(always)]
     fn add(self, o: Avx) -> Avx {
         unsafe { Avx(std::arch::x86_64::_mm256_add_pd(self.0, o.0)) }
     }
     #[inline(always)]
     fn mul(self, o: Avx) -> Avx {
         unsafe { Avx(std::arch::x86_64::_mm256_mul_pd(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn sum4(self) -> f64 {
+        unsafe {
+            let lo = V2(std::arch::x86_64::_mm256_castpd256_pd128(self.0));
+            let hi = V2(std::arch::x86_64::_mm256_extractf128_pd::<1>(self.0));
+            lo.sum_pair(hi)
+        }
     }
 }
 
@@ -225,9 +228,8 @@ entry!(
     fn dot<>(a: &[f64], b: &[f64]) -> f64 = dot_q
 );
 entry!(
-    /// [`crate::semantics::gemv`]: four rows at a time, the
-    /// vector loaded once per chunk for all four.
-    fn gemv<>(a: &[f64], x: &[f64], m: usize, n: usize, out: &mut [f64]) = gemv_q
+    /// [`gemv`] with every row stored through `st(row, value)`.
+    fn gemv_with<F: FnMut(usize, f64)>(a: &[f64], x: &[f64], m: usize, n: usize, st: F) = gemv_q
 );
 entry!(
     /// [`gemm`] with every entry stored through `st(index, value)`.
@@ -235,8 +237,7 @@ entry!(
 );
 #[inline(always)]
 fn finish<Q: Quad>(acc: Q, a: &[f64], b: &[f64], from: usize) -> f64 {
-    let [l0, l1, l2, l3] = acc.lanes();
-    let mut s = (l0 + l1) + (l2 + l3);
+    let mut s = acc.sum4();
     for l in from..a.len() {
         s += a[l] * b[l];
     }
@@ -258,39 +259,140 @@ fn dot_q<Q: Quad>(a: &[f64], b: &[f64]) -> f64 {
     finish(acc, a, b, ch * LANES)
 }
 
+const _: () = assert!(GEMV_ROW_BLOCK == GEMM_ROW_BLOCK);
+
 #[inline(always)]
-fn gemv_q<Q: Quad>(a: &[f64], x: &[f64], m: usize, n: usize, out: &mut [f64]) {
-    assert!(a.len() >= m * n && x.len() >= n && out.len() >= m);
-    let ch = n / LANES;
+fn dot_rows4<Q: Quad>(
+    a: &[f64],
+    row0: usize,
+    k: usize,
+    x: &[f64],
+    ch: usize,
+    mut store: impl FnMut(usize, f64),
+) {
+    let p: [*const f64; GEMV_ROW_BLOCK] = std::array::from_fn(|r| a[(row0 + r) * k..].as_ptr());
     let px = x.as_ptr();
-    let mut i = 0;
-    while i + GEMV_ROW_BLOCK <= m {
-        let p: [*const f64; GEMV_ROW_BLOCK] = std::array::from_fn(|r| a[(i + r) * n..].as_ptr());
-        let mut acc = [Q::zero(); GEMV_ROW_BLOCK];
-        for c in 0..ch {
-            let o = LANES * c;
-            // SAFETY: row `r` starts at `(i + r) * n` with `n` elements,
-            // `o + 3 < n`; `x` has `n`.
-            unsafe {
-                let xv = Q::load(px.add(o));
-                for (r, ar) in acc.iter_mut().enumerate() {
-                    *ar = ar.add(Q::load(p[r].add(o)).mul(xv));
-                }
+    let mut acc = [Q::zero(); GEMV_ROW_BLOCK];
+    for c in 0..ch {
+        let o = LANES * c;
+        // SAFETY: row `r` starts at `(row0 + r) * k` with `k` elements,
+        // `o + 3 < k`; `x` has `k`.
+        unsafe {
+            let xv = Q::load(px.add(o));
+            for (r, ar) in acc.iter_mut().enumerate() {
+                *ar = ar.add(Q::load(p[r].add(o)).mul(xv));
             }
         }
-        for (r, &ar) in acc.iter().enumerate() {
-            out[i + r] = finish(ar, &a[(i + r) * n..][..n], x, ch * LANES);
-        }
+    }
+    for (r, &ar) in acc.iter().enumerate() {
+        store(r, finish(ar, &a[(row0 + r) * k..][..k], x, ch * LANES));
+    }
+}
+
+#[inline(always)]
+fn gemv_q<Q: Quad, F: FnMut(usize, f64)>(a: &[f64], x: &[f64], m: usize, n: usize, mut st: F) {
+    assert!(a.len() >= m * n && x.len() >= n);
+    let ch = n / LANES;
+    let mut i = 0;
+    while i + GEMV_ROW_BLOCK <= m {
+        dot_rows4::<Q>(a, i, n, x, ch, |r, v| st(i + r, v));
         i += GEMV_ROW_BLOCK;
     }
     for r in i..m {
-        out[r] = dot_q::<Q>(&a[r * n..][..n], x);
+        st(r, dot_q::<Q>(&a[r * n..][..n], x));
     }
+}
+
+pub(crate) fn gemv(a: &[f64], x: &[f64], m: usize, n: usize, out: &mut [f64]) {
+    assert!(a.len() >= m * n && x.len() >= n && out.len() >= m);
+    gemv_with(a, x, m, n, |i, v| out[i] = v);
 }
 
 pub(crate) fn gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, out: &mut [f64]) {
     assert!(a.len() >= m * k && b.len() >= n * k && out.len() >= m * n);
     gemm_with(a, b, m, k, n, |i, v| out[i] = v);
+}
+
+trait StoreKernel {
+    fn run(self, st: impl FnMut(usize, f64));
+}
+
+struct GemvKernel<'a> {
+    a: &'a [f64],
+    x: &'a [f64],
+    m: usize,
+    n: usize,
+}
+
+impl StoreKernel for GemvKernel<'_> {
+    fn run(self, st: impl FnMut(usize, f64)) {
+        gemv_with(self.a, self.x, self.m, self.n, st);
+    }
+}
+
+struct GemmKernel<'a> {
+    a: &'a [f64],
+    b: &'a [f64],
+    m: usize,
+    k: usize,
+    n: usize,
+}
+
+impl StoreKernel for GemmKernel<'_> {
+    fn run(self, st: impl FnMut(usize, f64)) {
+        gemm_with(self.a, self.b, self.m, self.k, self.n, st);
+    }
+}
+
+fn fold_with(
+    len: usize,
+    c: Option<&[f64]>,
+    codes: &[u32],
+    out: &mut [f64],
+    kernel: impl StoreKernel,
+) {
+    use crate::semantics::Fold;
+    if len == 0 {
+        return;
+    }
+    let codes = &codes[..len];
+    let one_code_for_every_entry = codes.windows(2).all(|w| w[0] == w[1]);
+    let f = Fold(codes[0]);
+    match (one_code_for_every_entry, f.0 & Fold::KIND, f.is_self(), c) {
+        (true, 0, _, _) => kernel.run(|i, v| out[i] = v),
+        (true, 3, _, _) => kernel.run(|i, v| out[i] = -v),
+        (true, 1, false, Some(c)) => {
+            let c = &c[..len];
+            kernel.run(|i, v| out[i] = c[i] - v);
+        }
+        (true, 2, false, Some(c)) => {
+            let c = &c[..len];
+            kernel.run(|i, v| out[i] = c[i] + v);
+        }
+        _ if codes.iter().any(|&code| Fold(code).is_self()) => {
+            kernel.run(|i, v| out[i] = v);
+            crate::semantics::fold_in_place(codes, c, &mut out[..len]);
+        }
+        _ => kernel.run(|i, v| {
+            out[i] = Fold(codes[i]).fold(c.map_or(v, |c| c[i]), v);
+        }),
+    }
+}
+
+pub(crate) fn gemv_fold(
+    a: &[f64],
+    x: &[f64],
+    m: usize,
+    n: usize,
+    c: Option<&[f64]>,
+    codes: &[u32],
+    out: &mut [f64],
+) {
+    if m == 0 {
+        return;
+    }
+    assert!(a.len() >= m * n && x.len() >= n && out.len() >= m);
+    fold_with(m, c, codes, out, GemvKernel { a, x, m, n });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,30 +406,11 @@ pub(crate) fn gemm_fold(
     codes: &[u32],
     out: &mut [f64],
 ) {
-    use crate::semantics::Fold;
-    assert!(a.len() >= m * k && b.len() >= n * k && out.len() >= m * n);
-    let codes = &codes[..m * n];
-    let one_code_for_every_entry = codes.windows(2).all(|w| w[0] == w[1]);
-    let f = Fold(codes[0]);
-    match (one_code_for_every_entry, f.0 & Fold::KIND, f.is_self(), c) {
-        (true, 0, _, _) => gemm_with(a, b, m, k, n, |i, v| out[i] = v),
-        (true, 3, _, _) => gemm_with(a, b, m, k, n, |i, v| out[i] = -v),
-        (true, 1, false, Some(c)) => {
-            let c = &c[..m * n];
-            gemm_with(a, b, m, k, n, |i, v| out[i] = c[i] - v)
-        }
-        (true, 2, false, Some(c)) => {
-            let c = &c[..m * n];
-            gemm_with(a, b, m, k, n, |i, v| out[i] = c[i] + v)
-        }
-        _ if codes.iter().any(|&code| Fold(code).is_self()) => {
-            gemm_with(a, b, m, k, n, |i, v| out[i] = v);
-            crate::semantics::fold_in_place(codes, c, out);
-        }
-        _ => gemm_with(a, b, m, k, n, |i, v| {
-            out[i] = Fold(codes[i]).fold(c.map_or(v, |c| c[i]), v)
-        }),
+    if m == 0 || n == 0 {
+        return;
     }
+    assert!(a.len() >= m * k && b.len() >= n * k && out.len() >= m * n);
+    fold_with(m * n, c, codes, out, GemmKernel { a, b, m, k, n });
 }
 
 const _: () = assert!(GEMM_COL_BLOCK == 2);
@@ -375,13 +458,10 @@ fn gemm_q<Q: Quad, F: FnMut(usize, f64)>(
             }
             j += GEMM_COL_BLOCK;
         }
-        for r in 0..GEMM_ROW_BLOCK {
-            for jj in j..n {
-                st(
-                    (i + r) * n + jj,
-                    dot_q::<Q>(&a[(i + r) * k..][..k], &b[jj * k..][..k]),
-                );
-            }
+        for jj in j..n {
+            dot_rows4::<Q>(a, i, k, &b[jj * k..][..k], ch, |r, v| {
+                st((i + r) * n + jj, v);
+            });
         }
         i += GEMM_ROW_BLOCK;
     }

@@ -218,13 +218,14 @@ impl Shared {
         }
     }
 
-    fn pattern(
+    fn pattern_into(
         &self,
         ps: &ParamSelects,
         mask: &[bool],
         pure: &[f64],
         conds: Option<&Arc<dyn ExternBundle>>,
-    ) -> Vec<bool> {
+        dst: &mut Vec<bool>,
+    ) {
         rsdag_graph::scratch::with(|args: &mut Vec<f64>| {
             args.clear();
             args.resize(mask.len(), f64::NAN);
@@ -233,9 +234,12 @@ impl Shared {
                 Some(b) => {
                     o.resize(ps.n_conds(), 0.0);
                     rsdag_graph::scratch::with_len(b.work_len(), 0.0, |w| b.call_into(args, w, o));
-                    o.iter().map(|&c| c != 0.0).collect()
+                    dst.clear();
+                    dst.extend(o.iter().map(|&c| c != 0.0));
                 }
-                None => rsdag_graph::scratch::with(|w: &mut Vec<f64>| ps.pattern(args, w, o)),
+                None => {
+                    rsdag_graph::scratch::with(|w: &mut Vec<f64>| ps.pattern_into(args, w, o, dst))
+                }
             })
         })
     }
@@ -269,19 +273,20 @@ impl Form {
             return Some(FULL_BODY);
         }
         let mask = self.full.pure_args();
-        let pattern = self
-            .shared
-            .pattern(&found.selects, mask, pure, self.conds.get());
-        let v = *self
-            .shared
-            .variant_of_pattern
-            .lock()
-            .unwrap()
-            .get(pattern.as_slice())? as usize;
-        if v >= self.made.len() {
-            return Some(FULL_BODY);
-        }
-        (self.compile.is_none() || self.made[v].get().is_some()).then_some(v as u32)
+        rsdag_graph::scratch::with(|pattern: &mut Vec<bool>| {
+            self.shared
+                .pattern_into(&found.selects, mask, pure, self.conds.get(), pattern);
+            let v = *self
+                .shared
+                .variant_of_pattern
+                .lock()
+                .unwrap()
+                .get(pattern.as_slice())? as usize;
+            if v >= self.made.len() {
+                return Some(FULL_BODY);
+            }
+            (self.compile.is_none() || self.made[v].get().is_some()).then_some(v as u32)
+        })
     }
 
     fn advance(&self, rows: &[Box<[f64]>]) {
@@ -294,14 +299,16 @@ impl Form {
         if found.shrink_pct < self.policy.min_shrink_pct {
             return;
         }
-        for pure in rows {
-            let mask = self.full.pure_args();
-            let pattern = shared.pattern(&found.selects, mask, pure, self.conds.get());
-            let v = shared.variant_of(&found.selects, &pattern, self.policy.max_variants);
-            if (v as usize) < self.made.len() {
-                self.make(v as usize);
+        rsdag_graph::scratch::with(|pattern: &mut Vec<bool>| {
+            for pure in rows {
+                let mask = self.full.pure_args();
+                shared.pattern_into(&found.selects, mask, pure, self.conds.get(), pattern);
+                let v = shared.variant_of(&found.selects, pattern, self.policy.max_variants);
+                if (v as usize) < self.made.len() {
+                    self.make(v as usize);
+                }
             }
-        }
+        });
         self.make_conds();
     }
 
@@ -404,7 +411,6 @@ pub struct VariantBody {
     backend: BodyBackend,
     policy: VariantPolicy,
     backends: BackendCache,
-    rate: rspool::Rate,
 }
 
 impl VariantBody {
@@ -450,7 +456,6 @@ impl VariantBody {
             backend,
             policy,
             backends: BackendCache::default(),
-            rate: rspool::Rate::new(rsdag_graph::constants::INTERPRETED_NS_PER_OP),
         };
         let _ = v.interp[FULL_BODY as usize].set(v.full.clone());
         let built = v.shared.bodies.read().unwrap().len().min(n);
@@ -700,6 +705,21 @@ impl VariantBody {
             })
         });
     }
+    fn for_each_variant(
+        &self,
+        at: &Instances,
+        mut variant_of: impl FnMut(usize) -> u32,
+        run: impl FnMut(usize, &Instances),
+    ) {
+        if at.is_empty() {
+            return;
+        }
+        rsdag_graph::scratch::with(|vs: &mut Vec<u32>| {
+            vs.clear();
+            vs.extend(at.iter().map(&mut variant_of));
+            self.by_variant(at, vs, run);
+        });
+    }
 }
 
 impl ExternBundle for VariantBody {
@@ -707,16 +727,20 @@ impl ExternBundle for VariantBody {
         self.full.n_outputs()
     }
     fn rate(&self) -> &rspool::Rate {
-        &self.rate
+        self.bundle(FULL_BODY as usize).rate()
     }
     fn work_len(&self) -> usize {
-        self.full.work_len()
+        self.bundle(FULL_BODY as usize).work_len()
     }
     fn batch_lanes(&self) -> usize {
-        self.full.batch_lanes()
+        self.bundle(FULL_BODY as usize).batch_lanes()
     }
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
-        self.full.call_into(args, work, out);
+        self.bundle(FULL_BODY as usize).call_into(args, work, out);
+    }
+    fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
+        self.bundle(FULL_BODY as usize)
+            .call_batch(args, n_groups, n_args, out);
     }
     fn state_len(&self) -> usize {
         self.variant_slot() + 1
@@ -740,14 +764,11 @@ impl ExternBundle for VariantBody {
         self.main_batch(args, state, out, &at);
     }
     fn prolog_batch(&self, pure: &[f64], states: &mut [f64], at: &Instances) {
-        if at.is_empty() {
-            return;
-        }
         let (na, st, slot) = (at.n_args, at.stride, self.variant_slot());
-        rsdag_graph::scratch::with(|vs: &mut Vec<u32>| {
-            vs.clear();
-            vs.extend(at.iter().map(|g| self.variant(&pure[g * na..(g + 1) * na])));
-            self.by_variant(at, vs, |v, ins| {
+        self.for_each_variant(
+            at,
+            |g| self.variant(&pure[g * na..(g + 1) * na]),
+            |v, ins| {
                 let b = self.bundle(v);
                 b.prolog_batch(pure, states, ins);
                 let sl = b.state_len();
@@ -756,21 +777,16 @@ impl ExternBundle for VariantBody {
                     states[r * st + sl..r * st + slot].fill(0.0);
                     states[r * st + slot] = v as f64;
                 }
-            });
-        });
+            },
+        );
     }
     fn main_batch(&self, args: &[f64], states: &[f64], out: &mut [f64], at: &Instances) {
-        if at.is_empty() {
-            return;
-        }
         let (st, slot) = (at.stride, self.variant_slot());
-        rsdag_graph::scratch::with(|vs: &mut Vec<u32>| {
-            vs.clear();
-            vs.extend(at.iter().map(|g| states[at.row(g) * st + slot] as u32));
-            self.by_variant(at, vs, |v, ins| {
-                self.main_variant(v, args, states, out, ins);
-            });
-        });
+        self.for_each_variant(
+            at,
+            |g| states[at.row(g) * st + slot] as u32,
+            |v, ins| self.main_variant(v, args, states, out, ins),
+        );
     }
     fn main_reads(&self) -> Option<Vec<u32>> {
         Some(self.reads.to_vec())

@@ -193,3 +193,53 @@ fn the_native_main_phase_of_a_binding_does_not_allocate() {
         |t: Tape| -> Box<dyn Program> { Box::new(NativeTape::compile(&t).expect("native")) };
     assert_eq!(main_phase_allocations(native, rspool::background::drain), 0);
 }
+
+#[test]
+fn variant_body_runs_natively_in_whole_phase_and_steady_state_prolog_allocates_nothing() {
+    let n = 12;
+    let c = circuit(n);
+    let whole_tape = Tape::compile(&c.g, &c.roots, &c.syms, &rsdag_tape::Cache::new());
+    assert!(
+        variants::runs_variants(&whole_tape.bundles()[0]),
+        "the body with selects is a VariantBody"
+    );
+    let whole_native = NativeTape::compile(&whole_tape).expect("native whole");
+    let body = &whole_native.bundles()[0];
+    assert_eq!(
+        body.rate().ns_per_op(),
+        f64::from(rsdag_tape::constants::NATIVE_NS_PER_OP),
+        "VariantBody must report native rate"
+    );
+    assert!(
+        body.batch_lanes() <= 4,
+        "VariantBody must report native batch_lanes (<= 4), got {}",
+        body.batch_lanes()
+    );
+    let ins = inputs(n, 0.5, 0b1010_0101);
+    let (mut iw, mut want) = (Vec::new(), Vec::new());
+    let (mut nw, mut got) = (Vec::new(), Vec::new());
+    whole_tape.eval(&ins, &mut iw, &mut want);
+    whole_native.eval(&ins, &mut nw, &mut got);
+    assert!(identical(&got, &want), "Phase::Whole native vs interpreter");
+
+    let split_tape =
+        Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    let opts = Options {
+        background: false,
+        ..Options::default()
+    };
+    let split_native = NativeTape::compile_opts(&split_tape, &opts, &[]).expect("native split");
+    let mut sw = vec![0.0; split_native.work_len()];
+    let mut so = vec![0.0; split_native.out_len()];
+    let prolog_allocs = variants::common::allocs::after_a_warm_up(20, || {
+        split_native.eval_prolog_into(&ins, &mut sw)
+    });
+    assert_eq!(
+        prolog_allocs, 0,
+        "steady-state VariantBody prolog allocated"
+    );
+    let main_allocs = variants::common::allocs::after_a_warm_up(20, || {
+        split_native.eval_main_into(&ins, &mut sw, &mut so)
+    });
+    assert_eq!(main_allocs, 0, "steady-state VariantBody main allocated");
+}

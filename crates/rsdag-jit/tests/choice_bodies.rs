@@ -6,61 +6,18 @@
 
 #[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
-use common::{circuit, same, sym};
+use common::{choice_device, choice_tape, circuit, same};
 
-use rsdag_graph::{CmpOp, FuncId, Graph, OutputRole, ParamRole, Scope, F64};
 use rsdag_jit::{Lanes, NativeTape, Options};
-use rsdag_tape::variant::VariantPolicy;
 use rsdag_tape::Program;
-use rsdag_tape::{BodyBackend, ChoicePolicy, Tape};
-
-fn device(g: &mut Graph<F64>) -> FuncId {
-    let (v, vs) = sym(g, "dev.v");
-    let (p, ps) = sym(g, "dev.p");
-    let mut y = g.zero();
-    for k in 0..24 {
-        let th = match k {
-            0..20 => 1.0 + 0.1 * k as f64,
-            _ => 0.78 + 0.02 * (k - 20) as f64,
-        };
-        let th = g.konst_f64(th);
-        let c = g.cmp(CmpOp::Gt, v, th);
-        let mut heavy = g.mul(v, p);
-        for i in 0..4 {
-            let t = g.tanh(heavy);
-            let w = g.konst_f64(0.9 + 0.01 * (k + i) as f64);
-            heavy = g.mul(w, t);
-        }
-        let kk = g.konst_f64(0.5 + 0.1 * k as f64);
-        let light = g.mul(kk, v);
-        let s = g.select(c, heavy, light);
-        y = g.add(y, s);
-    }
-    let e = g.exp(v);
-    let o1 = g.mul(e, p);
-    let mut s = Scope::new(g, "dev");
-    s.param(vs, ParamRole::State { id: 0 });
-    s.param(ps, ParamRole::Param);
-    s.close([(y, OutputRole::Plain), (o1, OutputRole::Plain)])
-}
+use rsdag_tape::Tape;
 
 fn tape(n: usize, choices: bool) -> (Tape, Vec<f64>) {
-    let c = circuit(n, device, &["p"]);
+    let c = circuit(n, |g| choice_device(g, true), &["p"]);
     let ins = (0..n)
         .flat_map(|i| [0.7 + 0.2 * i as f64 / n as f64, 0.6 + 0.001 * i as f64])
         .collect();
-    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
-    t.with_backend(&BodyBackend {
-        variants: Some(VariantPolicy {
-            choices: ChoicePolicy {
-                enabled: choices,
-                ..ChoicePolicy::default()
-            },
-            ..VariantPolicy::default()
-        }),
-        ..BodyBackend::default()
-    });
-    (t, ins)
+    (choice_tape(&c, choices), ins)
 }
 
 fn run(n: usize, background: bool, lanes: Lanes) {
@@ -87,7 +44,7 @@ fn run(n: usize, background: bool, lanes: Lanes) {
             "{n} instances, step {k}, {lanes:?}, background {background}"
         );
         if background && k % 20 == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            rspool::background::drain();
         }
     }
 }

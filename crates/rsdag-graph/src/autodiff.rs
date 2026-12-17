@@ -241,12 +241,16 @@ fn binary_partials<K: Field>(
 fn extremum_masks<K: Field>(ctx: &mut Graph<K>, result: ExprId, args: &[ExprId]) -> Vec<ExprId> {
     let one = ctx.one();
     let mut available = one;
+    let last = args.len().saturating_sub(1);
     args.iter()
-        .map(|&x| {
+        .enumerate()
+        .map(|(i, &x)| {
             let equal = ctx.cmp(CmpOp::Eq, x, result);
             let mask = ctx.mul(available, equal);
-            let different = ctx.sub(one, equal);
-            available = ctx.mul(available, different);
+            if i < last {
+                let different = ctx.sub(one, equal);
+                available = ctx.mul(available, different);
+            }
             mask
         })
         .collect()
@@ -259,9 +263,12 @@ fn cofactors<K: Field>(
 ) -> Vec<Option<ExprId>> {
     let mut prefix = Vec::with_capacity(args.len());
     let mut acc = ctx.one();
-    for &x in args {
+    let last = args.len().saturating_sub(1);
+    for (i, &x) in args.iter().enumerate() {
         prefix.push(acc);
-        acc = ctx.mul(acc, x);
+        if i < last {
+            acc = ctx.mul(acc, x);
+        }
     }
     let mut out = vec![None; args.len()];
     let mut suffix = ctx.one();
@@ -269,7 +276,9 @@ fn cofactors<K: Field>(
         if want(i) {
             out[i] = Some(ctx.mul(prefix[i], suffix));
         }
-        suffix = ctx.mul(suffix, args[i]);
+        if i > 0 {
+            suffix = ctx.mul(suffix, args[i]);
+        }
     }
     out
 }
@@ -488,12 +497,12 @@ fn tangent<K: Field>(
             ctx.reduce(ReduceOp::Sum, terms)
         }
         Node::Call(o, l) => {
-            let (f, out) = ctx.output(o);
+            let (_, out) = ctx.output(o);
             let moving: Vec<(u32, ExprId)> = (calls.live_operands(ctx, e, o, l).iter())
                 .map(|&(i, c)| (i, d(c)))
                 .filter(|&(_, da)| da != zero)
                 .collect();
-            chain(ctx, (f, ctx.context_of(o), l), out, &moving, zero)
+            chain(ctx, CallSite::of(ctx, o, l), out, &moving, zero)
         }
         Node::Scatter(s, t) => {
             let moving: Vec<(u32, (u32, ExprId))> = (calls.live_terms(ctx, e, s, t).iter())
@@ -505,27 +514,39 @@ fn tangent<K: Field>(
             for of_term in moving.chunk_by(|a, b| a.0 == b.0) {
                 let r = reads[of_term[0].0 as usize];
                 let moving: Vec<(u32, ExprId)> = of_term.iter().map(|m| m.1).collect();
-                acc = chain(ctx, (r.func, r.ctx, r.list), r.out, &moving, acc);
+                acc = chain(ctx, CallSite::read(&r), r.out, &moving, acc);
             }
             acc
         }
     }
 }
 
+fn for_each_partial<K: Field>(
+    ctx: &mut Graph<K>,
+    site: CallSite,
+    out: u32,
+    moving: &[(u32, ExprId)],
+    mut visit: impl FnMut(&mut Graph<K>, ExprId, ExprId),
+) {
+    let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
+    let partial_outputs = ctx.derivative_outputs(site.func, out, &params);
+    for (&(_, operand), k) in moving.iter().zip(partial_outputs) {
+        let partial = ctx.call_list_in(site.func, k, site.context, site.args);
+        visit(ctx, operand, partial);
+    }
+}
+
 fn chain<K: Field>(
     ctx: &mut Graph<K>,
-    (f, context, l): (FuncId, u32, ArgList),
+    site: CallSite,
     out: u32,
     moving: &[(u32, ExprId)],
     mut acc: ExprId,
 ) -> ExprId {
-    let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
-    let partial_outputs = ctx.derivative_outputs(f, out, &params);
-    for (&(_, dai), k) in moving.iter().zip(partial_outputs) {
-        let partial = ctx.call_list_in(f, k, context, l);
+    for_each_partial(ctx, site, out, moving, |ctx, dai, partial| {
         let term = ctx.mul(partial, dai);
         acc = ctx.add(acc, term);
-    }
+    });
     acc
 }
 
@@ -576,6 +597,9 @@ pub fn sparse_jacobian<K: Field>(
         let _s = rsprobe::scope!("scatter");
         jacobian_of_entries(ctx, residuals.len(), &entries, wrt)
     };
+    if entries.len() == residuals.len() && terms_as_calls.is_empty() {
+        return rows;
+    }
     let zero = ctx.zero();
     let mut expressions = residuals.to_vec();
     for &(i, _, _) in &entries {
@@ -619,6 +643,22 @@ fn sum_of_rows<K: Field>(
     sum
 }
 
+fn site_operands<'a, K: Field>(
+    ctx: &'a Graph<K>,
+    r: &crate::graph::Read,
+) -> impl Iterator<Item = ExprId> + 'a {
+    let bound = if r.ctx == crate::graph::NO_CONTEXT {
+        &[][..]
+    } else {
+        ctx.args(ctx.context_list(r.ctx))
+    };
+    ctx.args(r.list)
+        .iter()
+        .chain(bound.iter())
+        .chain(ctx.globals_of(r.func).iter())
+        .copied()
+}
+
 fn jacobian_of_entries<K: Field>(
     ctx: &mut Graph<K>,
     n_rows: usize,
@@ -637,57 +677,54 @@ fn jacobian_of_entries<K: Field>(
     for s in scatters {
         let scatter = ctx.scatter_of(s).clone();
         let of_scatter = || entries.iter().filter(move |e| e.1 == s);
-        const UNREAD: u8 = 0;
-        const DIRECT: u8 = 1;
-        const THROUGH_AN_EXPRESSION: u8 = 2;
-        let mut site_class: Vec<Vec<u8>> = (scatter.parts.iter())
-            .map(|p| vec![UNREAD; p.sites.len()])
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SiteClass {
+            Unread,
+            Seen,
+            Direct,
+            ThroughExpression,
+        }
+        let mut site_class: Vec<Vec<SiteClass>> = (scatter.parts.iter())
+            .map(|p| vec![SiteClass::Unread; p.sites.len()])
             .collect();
-        let operands_of = |ctx: &Graph<K>, r: &Read| -> Vec<ExprId> {
-            let mut ops = ctx.site_args(r.ctx, r.list).into_owned();
-            ops.extend_from_slice(&ctx.globals(r.func));
-            ops
-        };
         let mut operands: Vec<ExprId> = Vec::new();
         let mut listed = rustc_hash::FxHashSet::default();
         for &(_, _, t) in of_scatter() {
             for r in scatter.reads(t) {
                 let class = &mut site_class[r.part as usize][r.site as usize];
-                if *class == UNREAD {
-                    *class = DIRECT;
-                    operands.extend(
-                        operands_of(ctx, &r)
-                            .into_iter()
-                            .filter(|&a| listed.insert(a)),
-                    );
+                if *class == SiteClass::Unread {
+                    *class = SiteClass::Seen;
+                    operands.extend(site_operands(ctx, &r).filter(|&a| listed.insert(a)));
                 }
             }
         }
         drop(listed);
         let moved = ctx.flow(&operands, Through::Carries, |n| match *n {
-            Node::Symbol(s) => column
-                .get(&s)
-                .map_or(Set::bottom(), |&j| Set::one(j, wrt.len())),
+            Node::Symbol(s) => column.get(&s).map_or(Set::bottom(), |&j| Set::one(j)),
             _ => Set::bottom(),
         });
         let column_of = |ctx: &Graph<K>, a: ExprId| ctx.as_symbol(a).and_then(|s| column.get(&s));
-        let mut classified = rustc_hash::FxHashSet::default();
         for &(_, _, t) in of_scatter() {
             for r in scatter.reads(t) {
-                if !classified.insert((r.part, r.site)) {
+                let class = &mut site_class[r.part as usize][r.site as usize];
+                if *class != SiteClass::Seen {
                     continue;
                 }
-                let direct = (operands_of(ctx, &r).iter())
-                    .all(|&a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
-                if !direct {
-                    site_class[r.part as usize][r.site as usize] = THROUGH_AN_EXPRESSION;
-                }
+                let direct = site_operands(ctx, &r)
+                    .all(|a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
+                *class = if direct {
+                    SiteClass::Direct
+                } else {
+                    SiteClass::ThroughExpression
+                };
             }
         }
-        drop((classified, moved));
-        let is_direct = |r: &Read| site_class[r.part as usize][r.site as usize] == DIRECT;
+        drop(moved);
+        let is_direct =
+            |r: &Read| site_class[r.part as usize][r.site as usize] == SiteClass::Direct;
         let mut support: HashMap<(FuncId, u32), std::sync::Arc<[u32]>> = HashMap::default();
-        let mut moving_params: HashMap<(FuncId, u32), Vec<u32>> = HashMap::default();
+        let mut moving_params: HashMap<(FuncId, u32), rustc_hash::FxHashSet<u32>> =
+            HashMap::default();
         for &(_, _, t) in of_scatter() {
             for r in scatter.reads(t).filter(is_direct) {
                 let reads = (support.entry((r.func, r.out)))
@@ -695,14 +732,17 @@ fn jacobian_of_entries<K: Field>(
                 let params = moving_params.entry((r.func, r.out)).or_default();
                 for &p in reads.iter() {
                     let operand = ctx.site_operand(r.func, r.ctx, r.list, p);
-                    if column_of(ctx, operand).is_some() && !params.contains(&p) {
-                        params.push(p);
+                    if column_of(ctx, operand).is_some() {
+                        params.insert(p);
                     }
                 }
             }
         }
-        let mut wanted: Vec<((FuncId, u32), Vec<u32>)> = moving_params.into_iter().collect();
-        wanted.sort_unstable();
+        let mut wanted: Vec<((FuncId, u32), Vec<u32>)> = moving_params
+            .into_iter()
+            .map(|(k, ps)| (k, ps.into_iter().collect()))
+            .collect();
+        wanted.sort_unstable_by_key(|&(k, _)| k);
         let mut partial: HashMap<(FuncId, u32, u32), u32> = HashMap::default();
         for ((f, out), mut params) in wanted {
             params.sort_unstable();
@@ -785,9 +825,7 @@ fn jacobian_of_expressions<K: Field>(
         .map(|(j, &s)| (s, j as u32))
         .collect();
     let flow = ctx.flow(residuals, Through::Carries, |n| match *n {
-        Node::Symbol(s) => col
-            .get(&s)
-            .map_or(Set::bottom(), |&j| Set::one(j, wrt.len())),
+        Node::Symbol(s) => col.get(&s).map_or(Set::bottom(), |&j| Set::one(j)),
         _ => Set::bottom(),
     });
     let touched: Vec<Vec<(usize, SymbolId)>> = residuals
@@ -899,19 +937,38 @@ pub fn vjp<K: Field>(
 /// be differentiated again.
 pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Vec<ExprId> {
     let _s = rsprobe::scope!("gradient");
-    let cone = (ctx.cone_by(&[f], |e, ops| carrying(ctx, e, ops), |_| true)).in_arena_order();
+    let mut call_ops_buf: Vec<ExprId> = Vec::new();
+    let mut call_ops_range: HashMap<ExprId, (u32, u32)> = HashMap::default();
+    let cone = ctx
+        .cone_by(
+            &[f],
+            |e, ops| {
+                carrying(ctx, e, ops);
+                if matches!(ctx.node(e), Node::Call(..) | Node::Scatter(..)) {
+                    let start = call_ops_buf.len() as u32;
+                    call_ops_buf.extend_from_slice(ops);
+                    call_ops_range.insert(e, (start, ops.len() as u32));
+                }
+            },
+            |_| true,
+        )
+        .in_arena_order();
     let nodes = &cone.nodes;
     let at = |e: ExprId| cone.pos(e);
     let wanted: rustc_hash::FxHashSet<SymbolId> = wrt.iter().copied().collect();
     let mut active = vec![false; nodes.len()];
-    let mut ops = Vec::new();
     for (k, &e) in nodes.iter().enumerate() {
         active[k] = match *ctx.node(e) {
             Node::Symbol(s) => wanted.contains(&s),
-            _ => {
-                carrying(ctx, e, &mut ops);
-                ops.iter().any(|&c| active[at(c)])
+            Node::Call(..) | Node::Scatter(..) => {
+                let (start, len) = call_ops_range[&e];
+                call_ops_buf[start as usize..(start + len) as usize]
+                    .iter()
+                    .any(|&c| active[at(c)])
             }
+            ref node => ctx.operands(e)[non_diff_prefix(node)..]
+                .iter()
+                .any(|&c| active[at(c)]),
         };
     }
     let act = |e: ExprId| active[at(e)];
@@ -924,9 +981,12 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
     let zero = ctx.zero();
     let mut sym_adj: HashMap<SymbolId, ExprId> = HashMap::default();
     let mut carry_at_first_node: HashMap<usize, Vec<CallSite>> = HashMap::default();
-    {
+    if !call_ops_range.is_empty() {
         let mut first: HashMap<CallSite, usize> = HashMap::default();
         for (k, &e) in nodes.iter().enumerate() {
+            if !active[k] {
+                continue;
+            }
             match *ctx.node(e) {
                 Node::Call(o, l) => {
                     first.entry(CallSite::of(ctx, o, l)).or_insert(k);
@@ -946,23 +1006,27 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
     let mut pending: HashMap<CallSite, Vec<CarriedAdjoint>> = HashMap::default();
     for k in (0..nodes.len()).rev() {
         'node: {
-            if adj.terms[k].is_empty() {
-                break 'node;
-            }
-            let e = nodes[k];
-            let terms = std::mem::take(&mut adj.terms[k]);
-            let gated = adj.gated[k];
-            let a_bar = ctx.reduce(ReduceOp::Sum, terms);
+            let a_bar = match std::mem::take(&mut adj.terms[k]) {
+                Terms::Empty => break 'node,
+                Terms::One(e) => e,
+                Terms::Many(terms) => ctx.reduce(ReduceOp::Sum, terms),
+            };
             if a_bar == zero {
                 break 'node;
             }
+            let e = nodes[k];
+            let gated = adj.gated[k];
             let sweep = Sweep { act: &act, at: &at };
             let a = (a_bar, gated);
             sweep_node(ctx, e, a, &sweep, &mut adj, &mut sym_adj, &mut pending);
         }
-        for site in carry_at_first_node.remove(&k).unwrap_or_default() {
-            if let Some(calls) = pending.remove(&site) {
-                carry(ctx, site, calls, &act, &mut adj, &at);
+        if !carry_at_first_node.is_empty() {
+            if let Some(sites) = carry_at_first_node.remove(&k) {
+                for site in sites {
+                    if let Some(calls) = pending.remove(&site) {
+                        carry(ctx, site, calls, &act, &mut adj, &at);
+                    }
+                }
             }
         }
     }
@@ -1063,32 +1127,44 @@ fn carry<K: Field>(
             .map(|&i| (i, ctx.site_operand(func, context, l, i)))
             .filter(|&(_, a)| act(a))
             .collect();
-        let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
-        let partial_outputs = ctx.derivative_outputs(func, out, &params);
-        for (&(_, arg), k) in moving.iter().zip(partial_outputs) {
-            let partial = ctx.call_list_in(func, k, context, l);
+        for_each_partial(ctx, site, out, &moving, |ctx, arg, partial| {
             let t = scaled(ctx, (a_bar, gated), partial);
             adj.push(at(arg), t, gated);
-        }
+        });
     }
 }
 
+#[derive(Default)]
+enum Terms {
+    #[default]
+    Empty,
+    One(ExprId),
+    Many(Vec<ExprId>),
+}
+
 struct Adjoints {
-    terms: Vec<Vec<ExprId>>,
+    terms: Vec<Terms>,
     gated: Vec<bool>,
 }
 
 impl Adjoints {
     fn new(n: usize) -> Self {
         Adjoints {
-            terms: vec![Vec::new(); n],
+            terms: (0..n).map(|_| Terms::Empty).collect(),
             gated: vec![false; n],
         }
     }
 
     fn push(&mut self, k: usize, term: ExprId, gated: bool) {
-        self.terms[k].push(term);
         self.gated[k] |= gated;
+        match &mut self.terms[k] {
+            slot @ Terms::Empty => *slot = Terms::One(term),
+            Terms::One(first) => {
+                let first = *first;
+                self.terms[k] = Terms::Many(vec![first, term]);
+            }
+            Terms::Many(v) => v.push(term),
+        }
     }
 }
 

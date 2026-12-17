@@ -195,7 +195,7 @@ fn classify_cone<K: Field>(
                     .map(|&a| memo[cone.pos(a)])
                     .collect();
                 let (f, out) = g.output(o);
-                classify_call(g, f, out, args, calls)
+                classify_call(g, f, out, args, leaf, calls)
             }
             Node::Scatter(s, t) => {
                 let mut sum = Nonlinearity::constant();
@@ -203,7 +203,7 @@ fn classify_cone<K: Field>(
                     let args = (g.site_args(r.ctx, r.list).iter())
                         .map(|&a| memo[cone.pos(a)])
                         .collect();
-                    sum = sum.plus(&classify_call(g, r.func, r.out, args, calls));
+                    sum = sum.plus(&classify_call(g, r.func, r.out, args, leaf, calls));
                 }
                 sum
             }
@@ -218,23 +218,28 @@ fn classify_call<K: Field>(
     g: &Graph<K>,
     f: crate::func::FuncId,
     out: u32,
-    args: Vec<Nonlinearity>,
+    mut args: Vec<Nonlinearity>,
+    leaf: &dyn Fn(SymbolId) -> Nonlinearity,
     calls: &mut CallMemo,
 ) -> Nonlinearity {
+    let func = g.func(f);
+    let n_params = func.params().len();
+    for &s in func.globals_in(g).symbols.iter() {
+        args.push(leaf(s));
+    }
     let key = (f, out, args);
     if let Some(&c) = calls.get(&key) {
         return c;
     }
-    let func = g.func(f);
-    let args = &key.2;
+    let param_args = &key.2[..n_params];
     let c = match func.outputs()[out as usize] {
         crate::func::Output::Zero => Nonlinearity::constant(),
         crate::func::Output::Slot(_) => {
-            if args.iter().all(Nonlinearity::is_constant) {
+            if param_args.iter().all(Nonlinearity::is_constant) {
                 Nonlinearity::constant()
             } else {
                 let mut out = Nonlinearity::unbounded(|o| o.opaque = true);
-                for a in args {
+                for a in param_args {
                     out.absorb(a);
                 }
                 out
@@ -245,10 +250,10 @@ fn classify_call<K: Field>(
                 .params()
                 .iter()
                 .copied()
-                .zip(args.iter().copied())
+                .zip(param_args.iter().copied())
                 .collect();
-            let param_class_or_constant = |s: SymbolId| params.get(&s).copied().unwrap_or_default();
-            classify_cone(g, &[e], &param_class_or_constant, calls)[0]
+            let param_or_outer = |s: SymbolId| params.get(&s).copied().unwrap_or_else(|| leaf(s));
+            classify_cone(g, &[e], &param_or_outer, calls)[0]
         }
     };
     calls.insert(key, c);

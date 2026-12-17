@@ -8,8 +8,7 @@ mod common;
 use common::sym;
 
 use rsdag_graph::{
-    sparse_jacobian, ExprId, FuncId, Graph, Node, OutputRole, ParamRole, ReduceOp, Scope, SymbolId,
-    F64,
+    sparse_jacobian, ExprId, FuncId, Graph, Node, OutputRole, ParamRole, Scope, SymbolId, F64,
 };
 use rsdag_tape::Program;
 use rsdag_tape::{tape::Op, Lowered, Tape};
@@ -67,24 +66,10 @@ fn ring(n: usize, params_pure_with_a_prolog: bool) -> System {
     let cell = s.close([(i, OutputRole::Plain), (q, OutputRole::Plain)]);
     let v: Vec<(ExprId, SymbolId)> = (0..n).map(|j| sym(&mut g, &format!("v{j}"))).collect();
     let ws: Vec<(ExprId, SymbolId)> = (0..n).map(|j| sym(&mut g, &format!("w{j}"))).collect();
-    let mut terms: Vec<Vec<ExprId>> = vec![Vec::new(); n];
-    let mut stores: Vec<Vec<ExprId>> = vec![Vec::new(); n];
-    for j in 0..n {
+    let (currents, charges) = common::ring_kcl(&mut g, n, false, |g, j| {
         let next = v[(j + 1) % n].0;
-        let outs = g.calls(cell, &[0, 1], &[v[j].0, next, ws[j].0]);
-        terms[j].push(outs[0]);
-        stores[j].push(outs[1]);
-        let back = g.neg(outs[0]);
-        terms[(j + 1) % n].push(back);
-    }
-    let currents: Vec<ExprId> = terms
-        .into_iter()
-        .map(|t| g.reduce(ReduceOp::Sum, t))
-        .collect();
-    let charges: Vec<ExprId> = stores
-        .into_iter()
-        .map(|t| g.reduce(ReduceOp::Sum, t))
-        .collect();
+        g.calls(cell, &[0, 1], &[v[j].0, next, ws[j].0])
+    });
     let states: Vec<SymbolId> = v.iter().map(|&(_, s)| s).collect();
     let flat = |rows: Vec<Vec<(usize, ExprId)>>| -> Vec<ExprId> {
         rows.into_iter().flatten().map(|(_, e)| e).collect()

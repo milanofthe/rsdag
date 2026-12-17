@@ -479,8 +479,7 @@ pub fn pin<K: Field>(
     roots: &[ExprId],
     map: &HashMap<SymbolId, ExprId>,
 ) -> Vec<ExprId> {
-    let roots = substitute(ctx, roots, map);
-    ctx.specialize_calls(&roots)
+    substitute_in(ctx, roots, map, true)
 }
 
 /// Replace every symbol in `map` with its expression, in every root, in

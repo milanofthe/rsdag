@@ -394,11 +394,26 @@ impl ParamSelects {
         self.distinct_conds.outputs.len()
     }
 
+    /// Write the pattern of the conditions at `args` into `dst` (clearing it
+    /// first): one truth per condition.
+    pub fn pattern_into(
+        &self,
+        args: &[f64],
+        work: &mut Vec<f64>,
+        out: &mut Vec<f64>,
+        dst: &mut Vec<bool>,
+    ) {
+        self.distinct_conds.eval(args, work, out);
+        dst.clear();
+        dst.extend(out.iter().map(|&c| c != 0.0));
+    }
+
     /// The pattern of the conditions at the inputs `args` (the tape's
     /// inputs; only the pure ones are read): one truth per condition.
     pub fn pattern(&self, args: &[f64], work: &mut Vec<f64>, out: &mut Vec<f64>) -> Vec<bool> {
-        self.distinct_conds.eval(args, work, out);
-        out.iter().map(|&c| c != 0.0).collect()
+        let mut dst = Vec::with_capacity(self.n_conds());
+        self.pattern_into(args, work, out, &mut dst);
+        dst
     }
 
     /// The tape of the conditions, an output each, over the tape's inputs:
@@ -439,6 +454,7 @@ impl Tape {
             Ref::Value(j, _) => p.insts[j as usize].pure,
         };
         let mut conds: Vec<Ref> = Vec::new();
+        let mut cond_index: rustc_hash::FxHashMap<Ref, u32> = Default::default();
         let mut of = Vec::new();
         for i in 0..p.insts.len() {
             let inst = &p.insts[i];
@@ -449,14 +465,12 @@ impl Tape {
             if !pure(c, &p) {
                 continue;
             }
-            let k = match conds.iter().position(|&d| d == c) {
-                Some(k) => k,
-                None => {
-                    conds.push(c);
-                    conds.len() - 1
-                }
-            };
-            of.push((i as u32, k as u32));
+            let k = *cond_index.entry(c).or_insert_with(|| {
+                let k = conds.len() as u32;
+                conds.push(c);
+                k
+            });
+            of.push((i as u32, k));
         }
         if of.is_empty() {
             return None;

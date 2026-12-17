@@ -68,17 +68,7 @@ impl Liveness {
     ) -> (Liveness, Vec<std::ops::Range<usize>>) {
         let n_work = tape.n_slots();
         let csr = |len: usize, each: &dyn Fn(&mut dyn FnMut(u32, u32))| -> (Vec<u32>, Vec<u32>) {
-            let mut start = vec![0u32; len + 1];
-            each(&mut |s, _| start[s as usize + 1] += 1);
-            for s in 0..len {
-                start[s + 1] += start[s];
-            }
-            let mut fill = start.clone();
-            let mut at = vec![0u32; start[len] as usize];
-            each(&mut |s, pos| {
-                at[fill[s as usize] as usize] = pos;
-                fill[s as usize] += 1;
-            });
+            let (at, start) = rsdag_tape::tape::csr(len, each);
             debug_assert!(
                 (0..len).all(|s| at[start[s] as usize..start[s + 1] as usize].is_sorted()),
                 "positions per slot in tape order"

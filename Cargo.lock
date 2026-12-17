@@ -186,6 +186,7 @@ name = "rsdag-jit"
 version = "6.0.0"
 dependencies = [
  "libc",
+ "libm",
  "rsdag-graph",
  "rsdag-synth",
  "rsdag-tape",
@@ -218,8 +219,6 @@ dependencies = [
 name = "rsdag-tape"
 version = "6.0.0"
 dependencies = [
- "num-rational",
- "num-traits",
  "rsdag-graph",
  "rsdag-synth",
  "rspool",

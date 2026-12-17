@@ -55,17 +55,7 @@ impl Topo {
                 }
             }
         };
-        let mut count = vec![0u32; m + 1];
-        for_each_distinct_read_edge(&mut |j, _| count[j as usize + 1] += 1);
-        for i in 0..m {
-            count[i + 1] += count[i];
-        }
-        let mut fill = count.clone();
-        let mut readers = vec![0u32; count[m] as usize];
-        for_each_distinct_read_edge(&mut |j, i| {
-            readers[fill[j as usize] as usize] = i;
-            fill[j as usize] += 1;
-        });
+        let (readers, count) = super::csr(m, for_each_distinct_read_edge);
         let kernel = |i: usize| is_kernel[i];
         let mut pending = vec![0u32; m];
         for &r in &readers {

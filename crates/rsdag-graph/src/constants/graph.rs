@@ -6,6 +6,12 @@
 /// affects time and memory only.
 pub(crate) const BITS_MAX: usize = 4096;
 
+/// Minimum cardinality at which a data-flow set promotes from a sorted list
+/// to a bitset when all elements lie below [`BITS_MAX`]. Sparse sets stay
+/// compact; denser sets switch to word-wise bit operations. The value
+/// affects time and memory only.
+pub(crate) const BITS_MIN_LEN: usize = 32;
+
 /// Rows of this many touched unknowns and more are differentiated in
 /// reverse mode, one adjoint sweep for the whole row; below it, forward
 /// sweeps per unknown, shared by every row that touches it, are cheaper.

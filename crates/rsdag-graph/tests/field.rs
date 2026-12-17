@@ -25,3 +25,20 @@ fn f64_field_canonicalizes_zero_and_nan() {
         Some(f64::INFINITY)
     );
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn f64_deserialize_canonicalizes_zero_and_nan() {
+    use serde::de::value::{Error, U64Deserializer};
+    use serde::Deserialize;
+
+    let neg_zero = F64::deserialize(U64Deserializer::<Error>::new((-0.0_f64).to_bits())).unwrap();
+    assert_eq!(neg_zero, F64::new(0.0));
+    assert_eq!(neg_zero.get().to_bits(), 0.0_f64.to_bits());
+
+    for raw_nan in [0x7ff8_0000_0000_1234_u64, 0xfff8_0000_0000_5678_u64] {
+        let nan = F64::deserialize(U64Deserializer::<Error>::new(raw_nan)).unwrap();
+        assert_eq!(nan, F64::new(f64::NAN));
+        assert_eq!(nan.get().to_bits(), F64::new(f64::NAN).get().to_bits());
+    }
+}

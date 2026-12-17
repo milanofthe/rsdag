@@ -109,11 +109,30 @@ const LDP_X21_X22_POST: u32 = 0xA8C1_5BF5;
 const LDP_X19_X20_POST: u32 = 0xA8C1_53F3;
 const LDP_X29_X30_POST: u32 = 0xA8C1_7BFD;
 const RET: u32 = 0xD65F_03C0;
+const LDR_X_IMM: u32 = 0xF940_0000;
+const STR_X_IMM: u32 = 0xF900_0000;
+const SUB_SP_IMM12: u32 = 0xD100_03FF;
+const ADD_SP_IMM12: u32 = 0x9100_03FF;
+const SUBS_X_IMM1: u32 = 0xF100_0400;
+const B_NE: u32 = 0x5400_0001;
+const SP_REG: u32 = 31;
+const BATCH_STACK_BYTES: u32 = 32;
+
+const BATCH_WORK_OFF: usize = 0;
+const BATCH_INPUTS_OFF: usize = 8;
+const BATCH_LAYOUT_OFF: usize = 16;
+const BATCH_OUTPUT_OFF: usize = 24;
+const BATCH_COUNT_OFF: usize = 32;
+const BATCH_IN_STRIDE_OFF: usize = 40;
+const BATCH_OUT_STRIDE_OFF: usize = 48;
 
 pub(crate) struct A64 {
     code: Vec<u32>,
     window_base_in_caller_saved_x9: Option<usize>,
     hot: Vec<*const ()>,
+    used_gpr: u32,
+    used_d: u32,
+    has_calls: bool,
 }
 
 impl A64 {
@@ -166,19 +185,24 @@ impl A64 {
             self.w(opc_reg | (SCRATCH_X10 << 16) | (xn << 5) | dt);
         }
     }
+    fn touch_gpr(&mut self, r: u32) {
+        self.used_gpr |= 1u32 << r;
+    }
+    fn touch_d(&mut self, r: u8) {
+        self.used_d |= 1u32 << r;
+    }
     fn load_or_store(&mut self, store: bool, r: u8, base: Base, off: usize) {
+        if !store {
+            self.touch_d(r);
+        }
+        let xn = base.register(WORK, INPUTS, OUTPUT);
+        self.touch_gpr(xn);
         let (opc_imm, opc_reg) = if store {
             (0xFD00_0000, 0xFC20_6800)
         } else {
             (LDR_D_IMM, 0xFC60_6800)
         };
-        self.mem(
-            opc_imm,
-            opc_reg,
-            r as u32,
-            base.register(WORK, INPUTS, OUTPUT),
-            off,
-        );
+        self.mem(opc_imm, opc_reg, r as u32, xn, off);
     }
     fn fbin(&mut self, opc: u32, dd: u32, dn: u32, dm: u32) {
         self.w(opc | (dm << 16) | (dn << 5) | dd);
@@ -198,8 +222,8 @@ impl A64 {
     fn ldp(&mut self, t1: u32, t2: u32, xn: u32, off: usize) {
         self.w(LDP_D | (((off / F64_BYTES) as u32) << 15) | (t2 << 10) | (xn << 5) | t1);
     }
-    fn ldr(&mut self, t: u32, xn: u32, off: usize) {
-        self.w(LDR_D_IMM | (((off / F64_BYTES) as u32) << 10) | (xn << 5) | t);
+    fn ldst_imm(&mut self, opc: u32, rt: u32, rn: u32, off: usize) {
+        self.w(opc | (((off / F64_BYTES) as u32) << 10) | (rn << 5) | rt);
     }
     fn bits_of(&mut self, xd: u32, dn: u32) {
         self.w(0x9E66_0000 | (dn << 5) | xd);
@@ -230,12 +254,20 @@ impl A64 {
         );
     }
 
+    fn load_consts_pair(&mut self, table: &[f64], index: usize, t1: u32, t2: u32) {
+        self.mov_imm(CONSTS, table.as_ptr() as u64);
+        self.ldp(t1, t2, CONSTS, index * F64_BYTES);
+    }
+    fn square_and_madd(&mut self, sq: u32, x: u32, acc: u32, hi: u32, lo: u32) {
+        self.fop(Arith::Mul, sq, x, x);
+        self.fmadd(acc, sq, hi, lo);
+    }
+
     fn exp_inline(&mut self, d: u32, x: u32, [a, b, c, e, f]: [u32; 5]) {
         use Arith::*;
         let k = |i: usize| i * F64_BYTES;
-        self.mov_imm(CONSTS, EXP_K.as_ptr() as u64);
         let (inv_ln2_n, magic) = (D0, D1);
-        self.ldp(inv_ln2_n, magic, CONSTS, k(EXP_K_INV));
+        self.load_consts_pair(&EXP_K, EXP_K_INV, inv_ln2_n, magic);
         let t = a;
         self.fmadd(t, x, inv_ln2_n, magic);
         let kd = b;
@@ -260,21 +292,19 @@ impl A64 {
         let (c2, c3, c4, c5) = (D0, D1, D2, D3);
         self.ldp(c2, c3, CONSTS, k(EXP_K_POLY));
         self.ldp(c4, c5, CONSTS, k(EXP_K_POLY + 2));
-        let r2 = a;
-        self.fop(Mul, r2, r, r);
         let p23 = b;
         self.fmadd(p23, r, c3, c2);
         let p45 = D2;
         self.fmadd(p45, r, c5, c4);
         let p = e;
         self.fop(Add, p, tail, r);
-        self.fmadd(p, r2, p23, p);
+        let r2 = a;
+        self.square_and_madd(r2, r, p, p23, p);
         let r4 = a;
-        self.fop(Mul, r4, r2, r2);
-        self.fmadd(p, r4, p45, p);
+        self.square_and_madd(r4, r2, p, p45, p);
         self.fmadd(d, scale, p, scale);
         let unbias = D0;
-        self.ldr(unbias, CONSTS, k(EXP_K_UNBIAS));
+        self.ldst_imm(LDR_D_IMM, unbias, CONSTS, k(EXP_K_UNBIAS));
         self.fop(Mul, d, d, unbias);
         let (underflow, limit, at_limit, one) = (D0, D1, D2, D3);
         self.ldp(underflow, limit, CONSTS, k(EXP_K_GUARDS));
@@ -319,9 +349,8 @@ impl A64 {
         let r = e;
         self.fop(Sub, r, z, c_row);
         self.fop(Mul, r, r, invc);
-        self.mov_imm(CONSTS, LN_K.as_ptr() as u64);
         let (ln2_hi, ln2_lo) = (D0, D1);
-        self.ldp(ln2_hi, ln2_lo, CONSTS, k(LN_K_LN2));
+        self.load_consts_pair(&LN_K, LN_K_LN2, ln2_hi, ln2_lo);
         let w = a;
         self.fmadd(w, kd, ln2_hi, logc_hi);
         let hi = c;
@@ -337,22 +366,20 @@ impl A64 {
             self.ldp(r, r + 1, CONSTS, k(LN_K_POLY + 2 * i));
         }
         let [a0, a1, a2, a3, a4, a5, a6, minus_half] = [D0, D1, D2, D3, D4, D5, D6, D7];
-        let r2 = f;
-        self.fop(Mul, r2, r, r);
         let q01 = b;
         self.fmadd(q01, r, a1, a0);
         let q23 = d;
         self.fmadd(q23, r, a3, a2);
+        let r2 = f;
         let q03 = b;
-        self.fmadd(q03, r2, q23, q01);
+        self.square_and_madd(r2, r, q03, q23, q01);
         let q45 = d;
         self.fmadd(q45, r, a5, a4);
         let q46 = d;
         self.fmadd(q46, r2, a6, q45);
         let r4 = D0;
-        self.fop(Mul, r4, r2, r2);
         let poly = b;
-        self.fmadd(poly, r4, q46, q03);
+        self.square_and_madd(r4, r2, poly, q46, q03);
         let t = a;
         self.fmadd(t, r2, minus_half, lo);
         let r3 = f;
@@ -361,12 +388,149 @@ impl A64 {
         self.fop(Add, d, t, hi);
         let (floor, at_floor, infinity) = (D0, D1, D2);
         self.ldp(floor, at_floor, CONSTS, k(LN_K_GUARDS));
-        self.ldr(infinity, CONSTS, k(LN_K_GUARDS + 2));
+        self.ldst_imm(LDR_D_IMM, infinity, CONSTS, k(LN_K_GUARDS + 2));
         self.fcmp(x, infinity);
         self.fcsel(d, x, d, COND_PL_NOT_LT);
 
         self.fcmp(x, floor);
         self.fcsel(d, at_floor, d, COND_LS_LE);
+    }
+
+    fn add_base_off(&mut self, xd: u32, base: u32, off: usize) {
+        self.touch_gpr(base);
+        if off < IMM12_REACH {
+            self.w(ADD_X_IMM12 | ((off as u32) << 10) | (base << 5) | xd);
+        } else {
+            self.mov_imm(SCRATCH_X10, off as u64);
+            self.add_lsl(xd, base, SCRATCH_X10, 0);
+        }
+    }
+
+    fn wrap(&self, batch: bool) -> Vec<u32> {
+        let used = |r: u32| (self.used_gpr & (1u32 << r)) != 0;
+        let gpr_pairs = [
+            (used(19) || used(20), STP_X19_X20_PRE, LDP_X19_X20_POST),
+            (used(21) || used(22), STP_X21_X22_PRE, LDP_X21_X22_POST),
+            (used(23) || used(24), STP_X23_X24_PRE, LDP_X23_X24_POST),
+            (used(25) || used(26), STP_X25_X26_PRE, LDP_X25_X26_POST),
+            (used(27) || used(28), STP_X27_X28_PRE, LDP_X27_X28_POST),
+        ];
+        let d_pairs = [
+            (
+                (self.used_d & (3u32 << 8)) != 0,
+                STP_D8_D9_PRE,
+                LDP_D8_D9_POST,
+            ),
+            (
+                (self.used_d & (3u32 << 10)) != 0,
+                STP_D10_D11_PRE,
+                LDP_D10_D11_POST,
+            ),
+            (
+                (self.used_d & (3u32 << 12)) != 0,
+                STP_D12_D13_PRE,
+                LDP_D12_D13_POST,
+            ),
+            (
+                (self.used_d & (3u32 << 14)) != 0,
+                STP_D14_D15_PRE,
+                LDP_D14_D15_POST,
+            ),
+        ];
+        let mut pro = A64::new(&[]);
+        if self.has_calls {
+            pro.w(STP_X29_X30_PRE);
+            pro.w(MOV_X29_SP);
+        }
+        for &(save, stp, _) in &gpr_pairs {
+            if save {
+                pro.w(stp);
+            }
+        }
+        for &(save, stp, _) in &d_pairs {
+            if save {
+                pro.w(stp);
+            }
+        }
+        if batch {
+            pro.w(SUB_SP_IMM12 | (BATCH_STACK_BYTES << 10));
+            pro.ldst_imm(LDR_X_IMM, SCRATCH_X10, 0, BATCH_COUNT_OFF);
+            pro.ldst_imm(STR_X_IMM, SCRATCH_X10, SP_REG, 0);
+            if used(INPUTS) {
+                pro.ldst_imm(LDR_X_IMM, SCRATCH_X10, 0, BATCH_IN_STRIDE_OFF);
+                pro.ldst_imm(STR_X_IMM, SCRATCH_X10, SP_REG, 8);
+            }
+            if used(OUTPUT) {
+                pro.ldst_imm(LDR_X_IMM, SCRATCH_X10, 0, BATCH_OUT_STRIDE_OFF);
+                pro.ldst_imm(STR_X_IMM, SCRATCH_X10, SP_REG, 16);
+            }
+            if used(WORK) {
+                pro.ldst_imm(LDR_X_IMM, WORK, 0, BATCH_WORK_OFF);
+            }
+            if used(INPUTS) {
+                pro.ldst_imm(LDR_X_IMM, INPUTS, 0, BATCH_INPUTS_OFF);
+            }
+            if used(LAYOUT) {
+                pro.ldst_imm(LDR_X_IMM, LAYOUT, 0, BATCH_LAYOUT_OFF);
+            }
+            if used(OUTPUT) {
+                pro.ldst_imm(LDR_X_IMM, OUTPUT, 0, BATCH_OUTPUT_OFF);
+            }
+        } else {
+            if used(WORK) {
+                pro.w(MOV_X19_X0);
+            }
+            if used(INPUTS) {
+                pro.w(MOV_X20_X1);
+            }
+            if used(LAYOUT) {
+                pro.w(MOV_X21_X2);
+            }
+            if used(OUTPUT) {
+                pro.w(MOV_X28_X3);
+            }
+        }
+        for k in 0..self.hot.len() {
+            let a = self.hot[k] as usize as u64;
+            pro.mov_imm(FIRST_HOT_REG + k as u32, a);
+        }
+        let mut out = pro.code;
+        let loop_top = out.len();
+        out.extend_from_slice(&self.code);
+        let mut epi = A64::new(&[]);
+        if batch {
+            if used(INPUTS) {
+                epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 8);
+                epi.add_lsl(INPUTS, INPUTS, SCRATCH_X10, 0);
+            }
+            if used(OUTPUT) {
+                epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 16);
+                epi.add_lsl(OUTPUT, OUTPUT, SCRATCH_X10, 0);
+            }
+            epi.ldst_imm(LDR_X_IMM, SCRATCH_X10, SP_REG, 0);
+            epi.w(SUBS_X_IMM1 | (SCRATCH_X10 << 5) | SCRATCH_X10);
+            epi.ldst_imm(STR_X_IMM, SCRATCH_X10, SP_REG, 0);
+            let branch_at = out.len() + epi.code.len();
+            let rel = loop_top as isize - branch_at as isize;
+            epi.w(B_NE | (((rel as i32 as u32) & 0x7_FFFF) << 5));
+            epi.w(ADD_SP_IMM12 | (BATCH_STACK_BYTES << 10));
+        }
+        for &(save, _, ldp) in d_pairs.iter().rev() {
+            if save {
+                epi.w(ldp);
+            }
+        }
+        for &(save, _, ldp) in gpr_pairs.iter().rev() {
+            if save {
+                epi.w(ldp);
+            }
+        }
+        if self.has_calls {
+            epi.w(LDP_X29_X30_POST);
+        }
+        epi.w(RET);
+        out.extend_from_slice(&epi.code);
+        out
     }
 }
 
@@ -433,57 +597,31 @@ impl Isa for A64 {
     const RESULT: u8 = D0 as u8;
 
     fn new(hot: &[*const ()]) -> A64 {
+        let hot: Vec<*const ()> = hot.iter().copied().take(HOT_REGS).collect();
+        let mut used_gpr = 0u32;
+        for k in 0..hot.len() {
+            used_gpr |= 1u32 << (FIRST_HOT_REG + k as u32);
+        }
         A64 {
             code: Vec::with_capacity(4096),
             window_base_in_caller_saved_x9: None,
-            hot: hot.iter().copied().take(HOT_REGS).collect(),
+            hot,
+            used_gpr,
+            used_d: 0,
+            has_calls: false,
         }
     }
-    fn finish(self) -> Result<Vec<u8>, crate::JitError> {
-        Ok(self.code.iter().flat_map(|w| w.to_le_bytes()).collect())
-    }
-
-    fn prologue(&mut self) {
-        for word in [
-            STP_X29_X30_PRE,
-            MOV_X29_SP,
-            STP_X19_X20_PRE,
-            STP_X21_X22_PRE,
-            STP_X23_X24_PRE,
-            STP_X25_X26_PRE,
-            STP_X27_X28_PRE,
-            STP_D8_D9_PRE,
-            STP_D10_D11_PRE,
-            STP_D12_D13_PRE,
-            STP_D14_D15_PRE,
-            MOV_X19_X0,
-            MOV_X20_X1,
-            MOV_X21_X2,
-            MOV_X28_X3,
-        ] {
-            self.w(word);
+    fn finish(self, with_batch: bool) -> Result<(Vec<u8>, Option<usize>), crate::JitError> {
+        let mut words = self.wrap(false);
+        if !with_batch {
+            return Ok((words.iter().flat_map(|w| w.to_le_bytes()).collect(), None));
         }
-        for k in 0..self.hot.len() {
-            let a = self.hot[k] as usize as u64;
-            self.mov_imm(FIRST_HOT_REG + k as u32, a);
-        }
-    }
-    fn epilogue(&mut self) {
-        for word in [
-            LDP_D14_D15_POST,
-            LDP_D12_D13_POST,
-            LDP_D10_D11_POST,
-            LDP_D8_D9_POST,
-            LDP_X27_X28_POST,
-            LDP_X25_X26_POST,
-            LDP_X23_X24_POST,
-            LDP_X21_X22_POST,
-            LDP_X19_X20_POST,
-            LDP_X29_X30_POST,
-            RET,
-        ] {
-            self.w(word);
-        }
+        let batch_off = words.len() * INSN_BYTES;
+        words.extend_from_slice(&self.wrap(true));
+        Ok((
+            words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            Some(batch_off),
+        ))
     }
 
     fn load(&mut self, r: u8, base: Base, off: usize) {
@@ -499,6 +637,7 @@ impl Isa for A64 {
         self.store(r, base, off);
     }
     fn fconst(&mut self, r: u8, v: f64) {
+        self.touch_d(r);
         if v.to_bits() == 0 {
             self.float_of(r as u32, XZR);
         } else {
@@ -508,11 +647,13 @@ impl Isa for A64 {
     }
     fn mov(&mut self, d: u8, a: u8) {
         if d != a {
+            self.touch_d(d);
             self.w(FMOV_D | ((a as u32) << 5) | d as u32);
         }
     }
 
     fn arith(&mut self, op: Arith, d: u8, a: u8, b: u8) {
+        self.touch_d(d);
         let opc = match op {
             Arith::Add => FADD_D,
             Arith::Sub => FSUB_D,
@@ -522,11 +663,13 @@ impl Isa for A64 {
         self.fbin(opc, d as u32, a as u32, b as u32);
     }
     fn neg(&mut self, d: u8, a: u8) {
+        self.touch_d(d);
         self.w(0x1E61_4000 | ((a as u32) << 5) | d as u32);
     }
     const MINMAX: bool = true;
     // https://github.com/milanofthe/rsdag/issues/240
     fn minmax(&mut self, op: ReduceOp, d: u8, a: u8, b: u8) {
+        self.touch_d(d);
         let opc = match op {
             ReduceOp::Min => FMINNM_D,
             _ => FMAXNM_D,
@@ -534,15 +677,18 @@ impl Isa for A64 {
         self.fbin(opc, d as u32, a as u32, b as u32);
     }
     fn abs(&mut self, d: u8, a: u8) {
+        self.touch_d(d);
         self.w(0x1E60_C000 | ((a as u32) << 5) | d as u32);
     }
     fn sqrt(&mut self, d: u8, a: u8) {
+        self.touch_d(d);
         self.w(0x1E61_C000 | ((a as u32) << 5) | d as u32);
     }
     fn round_inline() -> bool {
         true
     }
     fn round(&mut self, mode: Round, d: u8, a: u8) {
+        self.touch_d(d);
         let opc = match mode {
             Round::Floor => FRINTM_D,
             Round::Ceil => FRINTP_D,
@@ -552,6 +698,7 @@ impl Isa for A64 {
     }
 
     fn cmp_select(&mut self, op: CmpOp, a: u8, b: u8, t: u8, e: u8, d: u8) {
+        self.touch_d(d);
         self.fcmp(a as u32, b as u32);
         let cond = match op {
             CmpOp::Gt => COND_GT,
@@ -564,10 +711,15 @@ impl Isa for A64 {
         self.fcsel(d as u32, t as u32, e as u32, cond);
     }
     fn select_nz(&mut self, c: u8, t: u8, e: u8, d: u8) {
+        self.touch_d(d);
         self.w(FCMP_D_ZERO | ((c as u32) << 5));
         self.fcsel(d as u32, t as u32, e as u32, COND_NE_TRUE_ON_NAN);
     }
     fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]) {
+        self.touch_d(d);
+        for r in t {
+            self.touch_d(r);
+        }
         let t = t.map(u32::from);
         if ln {
             self.ln_inline(d as u32, x as u32, t);
@@ -577,6 +729,7 @@ impl Isa for A64 {
     }
 
     fn call(&mut self, addr: *const (), args: &[Arg]) {
+        self.has_calls = true;
         let (mut next_float_reg, mut next_int_reg) = (0u8, 0u32);
         for arg in args {
             match *arg {
@@ -589,21 +742,12 @@ impl Isa for A64 {
                     next_int_reg += 1;
                     match iarg {
                         IArg::Imm(v) => self.mov_imm(xk, v),
-                        IArg::WorkAddr(off) if off < IMM12_REACH => {
-                            self.w(ADD_X_IMM12 | ((off as u32) << 10) | (WORK << 5) | xk);
+                        IArg::WorkAddr(off) => self.add_base_off(xk, WORK, off),
+                        IArg::InputAddr(off) => self.add_base_off(xk, INPUTS, off),
+                        IArg::Layout => {
+                            self.touch_gpr(LAYOUT);
+                            self.w(MOV_X_REG | (LAYOUT << 16) | xk);
                         }
-                        IArg::WorkAddr(off) => {
-                            self.mov_imm(SCRATCH_X10, off as u64);
-                            self.add_lsl(xk, WORK, SCRATCH_X10, 0);
-                        }
-                        IArg::InputAddr(off) if off < IMM12_REACH => {
-                            self.w(ADD_X_IMM12 | ((off as u32) << 10) | (INPUTS << 5) | xk);
-                        }
-                        IArg::InputAddr(off) => {
-                            self.mov_imm(SCRATCH_X10, off as u64);
-                            self.add_lsl(xk, INPUTS, SCRATCH_X10, 0);
-                        }
-                        IArg::Layout => self.w(MOV_X_REG | (LAYOUT << 16) | xk),
                     }
                 }
             }

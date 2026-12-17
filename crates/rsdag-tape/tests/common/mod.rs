@@ -43,19 +43,24 @@ pub fn identical(a: &[f64], b: &[f64]) -> bool {
     bits(a) == bits(b)
 }
 
-/// `f(v, p)`, `v` a state and `p` a parameter, whose parameter passes
-/// through `links` rounds of `ln(c * exp(k))` that a split caller runs in
-/// its prolog.
-pub fn exp_ln_device(g: &mut Graph<F64>, links: usize) -> FuncId {
-    let (v, vs) = sym(g, "dev.v");
-    let (p, ps) = sym(g, "dev.p");
-    let mut k = p;
+/// `links` rounds of `ln((1 + 0.01 * i) * exp(k))`.
+pub fn exp_ln_chain(g: &mut Graph<F64>, mut k: ExprId, links: usize) -> ExprId {
     for i in 0..links {
         let c = g.konst_f64(1.0 + 0.01 * i as f64);
         let e = g.exp(k);
         let t = g.mul(c, e);
         k = g.ln(t);
     }
+    k
+}
+
+/// `f(v, p)`, `v` a state and `p` a parameter, whose parameter passes
+/// through `links` rounds of `ln(c * exp(k))` that a split caller runs in
+/// its prolog.
+pub fn exp_ln_device(g: &mut Graph<F64>, links: usize) -> FuncId {
+    let (v, vs) = sym(g, "dev.v");
+    let (p, ps) = sym(g, "dev.p");
+    let k = exp_ln_chain(g, p, links);
     let tv = g.tanh(v);
     let o0 = g.mul(tv, k);
     let v2 = g.mul(v, v);
@@ -207,4 +212,125 @@ pub fn cells(n: usize, entries: usize) -> Circuit {
         syms,
         pure,
     }
+}
+
+/// Assemble an `n`-node ring of two-output branches `[i, q]`, adding `i` at
+/// node `k` and `-i` at node `(k + 1) % n`. When `include_q` is true, `q` is
+/// summed into node `k`; otherwise `q` is returned as a separate reduced list.
+pub fn ring_kcl(
+    g: &mut Graph<F64>,
+    n: usize,
+    include_q: bool,
+    mut branch: impl FnMut(&mut Graph<F64>, usize) -> Vec<ExprId>,
+) -> (Vec<ExprId>, Vec<ExprId>) {
+    let mut terms: Vec<Vec<ExprId>> = vec![Vec::new(); n];
+    let mut stores: Vec<Vec<ExprId>> = if include_q {
+        Vec::new()
+    } else {
+        vec![Vec::new(); n]
+    };
+    for k in 0..n {
+        let out = branch(g, k);
+        terms[k].push(out[0]);
+        if include_q {
+            terms[k].push(out[1]);
+        } else {
+            stores[k].push(out[1]);
+        }
+        let back = g.neg(out[0]);
+        terms[(k + 1) % n].push(back);
+    }
+    let sum = |g: &mut Graph<F64>, rows: Vec<Vec<ExprId>>| -> Vec<ExprId> {
+        rows.into_iter()
+            .map(|t| g.reduce(rsdag_graph::ReduceOp::Sum, t))
+            .collect()
+    };
+    let currents = sum(g, terms);
+    let charges = sum(g, stores);
+    (currents, charges)
+}
+
+/// Create a two-port device scope with two states (`a`, `b`) and two
+/// parameters (`p0`, `p1`).
+pub fn two_port_scope<'a>(
+    g: &'a mut Graph<F64>,
+    name: &str,
+) -> (Scope<'a, F64>, ExprId, ExprId, ExprId, ExprId) {
+    let mut s = Scope::new(g, name);
+    let a = s.param("a", ParamRole::State { id: 0 });
+    let b = s.param("b", ParamRole::State { id: 1 });
+    let p0 = s.param("p0", ParamRole::Param);
+    let p1 = s.param("p1", ParamRole::Param);
+    (s, a, b, p0, p1)
+}
+
+/// Build an `n`-node ring circuit over `devices`, each node having one state
+/// `v{k}` and two parameters `p{2k}, p{2k+1}`.
+pub fn ring_network(
+    n: usize,
+    devices: impl FnOnce(&mut Graph<F64>) -> Vec<FuncId>,
+) -> (Graph<F64>, Vec<ExprId>, Vec<SymbolId>, Vec<bool>) {
+    let mut g: Graph<F64> = Graph::new();
+    let fs = devices(&mut g);
+    let v: Vec<(ExprId, SymbolId)> = (0..n).map(|k| sym(&mut g, &format!("v{k}"))).collect();
+    let p: Vec<(ExprId, SymbolId)> = (0..2 * n).map(|k| sym(&mut g, &format!("p{k}"))).collect();
+    let (roots, _) = ring_kcl(&mut g, n, true, |g, k| {
+        let (a, b) = (v[k].0, v[(k + 1) % n].0);
+        g.calls(
+            fs[k % fs.len()],
+            &[0, 1],
+            &[a, b, p[2 * k].0, p[2 * k + 1].0],
+        )
+    });
+    let syms: Vec<SymbolId> = v.iter().chain(&p).map(|&(_, s)| s).collect();
+    let pure = (0..3 * n).map(|k| k >= n).collect();
+    (g, roots, syms, pure)
+}
+
+/// Two-port device with 24 state-dependent `Select` regions for choice
+/// specialization tests.
+pub fn choice_device(g: &mut Graph<F64>, exp_second: bool) -> FuncId {
+    let (v, vs) = sym(g, "dev.v");
+    let (p, ps) = sym(g, "dev.p");
+    let mut y = g.zero();
+    for k in 0..24 {
+        let th = match k {
+            0..20 => 1.0 + 0.1 * k as f64,
+            _ => 0.78 + 0.02 * (k - 20) as f64,
+        };
+        let th = g.konst_f64(th);
+        let c = g.cmp(rsdag_graph::CmpOp::Gt, v, th);
+        let mut heavy = g.mul(v, p);
+        for i in 0..4 {
+            let t = g.tanh(heavy);
+            let w = g.konst_f64(0.9 + 0.01 * (k + i) as f64);
+            heavy = g.mul(w, t);
+        }
+        let kk = g.konst_f64(0.5 + 0.1 * k as f64);
+        let light = g.mul(kk, v);
+        let s = g.select(c, heavy, light);
+        y = g.add(y, s);
+    }
+    let base = if exp_second { g.exp(v) } else { g.mul(v, v) };
+    let o1 = g.mul(base, p);
+    let mut s = Scope::new(g, "dev");
+    s.param(vs, ParamRole::State { id: 0 });
+    s.param(ps, ParamRole::Param);
+    s.close([(y, OutputRole::Plain), (o1, OutputRole::Plain)])
+}
+
+/// Compile `c` as a split tape configured with choice specialization `enabled`.
+pub fn choice_tape(c: &Circuit, enabled: bool) -> Tape {
+    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
+    t.with_backend(&rsdag_tape::BodyBackend {
+        variants: Some(rsdag_tape::variant::VariantPolicy {
+            choices: rsdag_tape::ChoicePolicy {
+                enabled,
+                ..rsdag_tape::ChoicePolicy::default()
+            },
+            ..rsdag_tape::variant::VariantPolicy::default()
+        }),
+        ..rsdag_tape::BodyBackend::default()
+    });
+    t
 }

@@ -8,49 +8,12 @@
 mod common;
 use common::{same_bits, sym};
 
-use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
+use rsdag_graph::node::{CmpOp, ReduceOp, BINARY_OPS, UNARY_OPS};
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
 use rsdag_jit::{Lanes, NativeTape, Options};
 use rsdag_tape::Program;
 use rsdag_tape::Tape;
 
-const UNARY: [UnaryOp; 26] = [
-    UnaryOp::Exp,
-    UnaryOp::Ln,
-    UnaryOp::Sqrt,
-    UnaryOp::Sin,
-    UnaryOp::Cos,
-    UnaryOp::Sinh,
-    UnaryOp::Cosh,
-    UnaryOp::Tanh,
-    UnaryOp::Atan,
-    UnaryOp::Floor,
-    UnaryOp::Tan,
-    UnaryOp::Log10,
-    UnaryOp::Log2,
-    UnaryOp::Log1p,
-    UnaryOp::Expm1,
-    UnaryOp::Cbrt,
-    UnaryOp::Abs,
-    UnaryOp::Sign,
-    UnaryOp::Ceil,
-    UnaryOp::Round,
-    UnaryOp::Trunc,
-    UnaryOp::Asin,
-    UnaryOp::Acos,
-    UnaryOp::Asinh,
-    UnaryOp::Atanh,
-    UnaryOp::Erf,
-];
-const BINARY: [BinOp; 7] = [
-    BinOp::Powf,
-    BinOp::Mod,
-    BinOp::FloorDiv,
-    BinOp::FloorMod,
-    BinOp::Atan2,
-    BinOp::Hypot,
-    BinOp::RandStream,
-];
 const CMP: [CmpOp; 6] = [
     CmpOp::Lt,
     CmpOp::Le,
@@ -78,11 +41,11 @@ fn body(g: &mut Graph<F64>) -> FuncId {
     for n in [-3i64, -1, 2, 3, 5, 70] {
         outs.push(s.pow_i(a, n));
     }
-    for op in UNARY {
-        outs.push(s.unary(op, d));
+    for spec in UNARY_OPS {
+        outs.push(s.unary(spec.op, d));
     }
-    for op in BINARY {
-        outs.push(s.binary(op, a, b));
+    for spec in BINARY_OPS {
+        outs.push(s.binary(spec.op, a, b));
     }
     for op in CMP {
         outs.push(s.cmp(op, a, b));

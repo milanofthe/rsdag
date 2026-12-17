@@ -38,6 +38,7 @@ const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RBX: u8 = 3;
 const RSP: u8 = 4;
+const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R8: u8 = 8;
@@ -70,26 +71,19 @@ const CALL_ADDRESS_SCRATCH: u8 = RAX;
 
 const STACK_ALIGN: i32 = 16;
 const GPR_BYTES: i32 = 8;
-const RETURN_ADDRESS_AND_SIX_PUSHES: i32 = 7 * GPR_BYTES;
 const CALL_ALIGN_PAD_BYTES: i32 = 8;
 const FIRST_WIN_SAVED_XMM: u8 = 6;
 const WIN_SAVED_XMMS: u8 = 10;
 const XMM_SAVE_BYTES: i32 = 16;
-// https://github.com/milanofthe/rsdag/issues/240
-const WIN_FRAME: i32 = WIN_SAVED_XMMS as i32 * XMM_SAVE_BYTES + CALL_ALIGN_PAD_BYTES;
-const _: () = assert!((RETURN_ADDRESS_AND_SIX_PUSHES + WIN_FRAME) % STACK_ALIGN == 0);
-const _: () = assert!((RETURN_ADDRESS_AND_SIX_PUSHES + CALL_ALIGN_PAD_BYTES) % STACK_ALIGN == 0);
 const WIN_SHADOW_SPACE_BYTES: i32 = 32;
 
-const PUSH_RBP_MOV_RBP_RSP: [u8; 4] = [0x55, 0x48, 0x89, 0xE5];
-const PUSH_RBX_R12_R13_R14_R15: [u8; 9] = [0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
-const POP_R15_R14_R13_R12_RBX_RBP_RET: [u8; 11] = [
-    0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3,
-];
+const PUSH_REG: u8 = 0x50;
+const POP_REG: u8 = 0x58;
+const RET: u8 = 0xC3;
+const SUB_RSP_IMM8: [u8; 3] = [0x48, 0x83, 0xEC];
+const ADD_RSP_IMM8: [u8; 3] = [0x48, 0x83, 0xC4];
 const SUB_RSP_IMM32: [u8; 3] = [0x48, 0x81, 0xEC];
 const ADD_RSP_IMM32: [u8; 3] = [0x48, 0x81, 0xC4];
-const SUB_RSP_ALIGN_PAD: [u8; 4] = [0x48, 0x83, 0xEC, CALL_ALIGN_PAD_BYTES as u8];
-const ADD_RSP_ALIGN_PAD: [u8; 4] = [0x48, 0x83, 0xC4, CALL_ALIGN_PAD_BYTES as u8];
 const MOV_RBX_RCX: [u8; 3] = [0x48, 0x89, 0xCB];
 const MOV_R13_RDX: [u8; 3] = [0x49, 0x89, 0xD5];
 const MOV_R14_R8: [u8; 3] = [0x4D, 0x89, 0xC6];
@@ -98,8 +92,20 @@ const MOV_RBX_RDI: [u8; 3] = [0x48, 0x89, 0xFB];
 const MOV_R13_RSI: [u8; 3] = [0x49, 0x89, 0xF5];
 const MOV_R14_RDX: [u8; 3] = [0x49, 0x89, 0xD6];
 const MOV_R15_RCX: [u8; 3] = [0x49, 0x89, 0xCF];
+const GPR_MOV_LOAD: u8 = 0x8B;
+const GPR_ADD_MEM: u8 = 0x03;
+const DEC_RBP: [u8; 3] = [0x48, 0xFF, 0xCD];
+const JNZ_REL32: [u8; 2] = [ESCAPE_0F, 0x85];
 const VZEROUPPER: [u8; 3] = [0xC5, 0xF8, 0x77];
 const INT3: u8 = 0xCC;
+
+const BATCH_WORK_OFF: usize = 0;
+const BATCH_INPUTS_OFF: usize = 8;
+const BATCH_LAYOUT_OFF: usize = 16;
+const BATCH_OUTPUT_OFF: usize = 24;
+const BATCH_COUNT_OFF: usize = 32;
+const BATCH_IN_STRIDE_OFF: usize = 40;
+const BATCH_OUT_STRIDE_OFF: usize = 48;
 
 const REX: u8 = 0x40;
 const REX_W: u8 = 0x48;
@@ -191,6 +197,9 @@ pub(crate) struct X64<const L: usize> {
     hot: Vec<*const ()>,
     pool: Vec<u64>,
     fixups: Vec<RipFixup>,
+    used_gpr: u16,
+    used_xmm: u16,
+    has_calls: bool,
 }
 
 const HOT_REGS: [u8; 1] = [R12];
@@ -264,8 +273,19 @@ impl<const L: usize> X64<L> {
         self.bytes(&[ESCAPE_0F, op]);
         self.modrm_mem(reg, base, disp);
     }
+    fn touch_gpr(&mut self, r: u8) {
+        self.used_gpr |= 1u16 << r;
+    }
+    fn touch_xmm(&mut self, r: u8) {
+        self.used_xmm |= 1u16 << r;
+    }
+    fn base_reg(&mut self, base: Base) -> u8 {
+        let r = base.register(WORK, INPUTS, OUTPUT);
+        self.touch_gpr(r);
+        r
+    }
     fn mov_mem(&mut self, prefix: u8, pp: u8, l: u8, op: u8, reg: u8, base: u8, disp: usize) {
-        if L == 4 {
+        if self.avx {
             self.vex_l(pp, VEX_MAP_0F, l, reg, NO_VEX_SOURCE, base);
             self.b(op);
             self.modrm_mem(reg, base, disp);
@@ -274,23 +294,27 @@ impl<const L: usize> X64<L> {
         }
     }
     fn first_lane_mov(&mut self, store: bool, r: u8, base: Base, off: usize) {
+        if !store {
+            self.touch_xmm(r);
+        }
         let op = if store {
             MOV_UNALIGNED_STORE
         } else {
             MOV_UNALIGNED_LOAD
         };
-        let b = base.register(WORK, INPUTS, OUTPUT);
+        let b = self.base_reg(base);
         self.mov_mem(PFX_F2, VEX_PP_F2, VEX_128, op, r, b, off);
     }
     fn unary_rr(&mut self, prefix: u8, pp: u8, op: u8, d: u8, a: u8) {
-        if L == 4 {
+        if self.avx {
             self.vex_rr(pp, op, d, NO_VEX_SOURCE, a);
         } else {
             self.sse(prefix, op, d, a);
         }
     }
     fn zero(&mut self, r: u8) {
-        if L == 4 {
+        self.touch_xmm(r);
+        if self.avx {
             self.vex_rr(VEX_PP_66, XORPD, r, r, r);
         } else {
             self.sse(PFX_66, XORPD, r, r);
@@ -326,33 +350,53 @@ impl<const L: usize> X64<L> {
         self.modrm_rsp(xmm, disp);
     }
     fn move_rsp(&mut self, n: i32) {
-        debug_assert_eq!(n % STACK_ALIGN, 0, "rsp moves in 16-byte steps");
-        self.bytes(if n >= 0 {
-            &ADD_RSP_IMM32
+        debug_assert_eq!(n % GPR_BYTES, 0, "rsp moves in 8-byte steps");
+        let abs = n.abs();
+        if let Ok(imm8) = i8::try_from(abs) {
+            self.bytes(if n >= 0 { &ADD_RSP_IMM8 } else { &SUB_RSP_IMM8 });
+            self.b(imm8 as u8);
         } else {
-            &SUB_RSP_IMM32
-        });
-        self.bytes(&n.abs().to_le_bytes());
+            self.bytes(if n >= 0 {
+                &ADD_RSP_IMM32
+            } else {
+                &SUB_RSP_IMM32
+            });
+            self.bytes(&abs.to_le_bytes());
+        }
     }
-    fn store_rsp(&mut self, r: u8, disp: i32) {
+    fn stack_gpr(&mut self, op: u8, r: u8) {
+        if r >= 8 {
+            self.b(REX_B);
+        }
+        self.b(op | (r & 7));
+    }
+    fn load_gpr_mem(&mut self, dst: u8, base: u8, disp: usize) {
+        self.rex(true, dst, base);
+        self.b(GPR_MOV_LOAD);
+        self.modrm_mem(dst, base, disp);
+    }
+    fn gpr_rsp(&mut self, op: u8, r: u8, disp: i32) {
         self.rex(true, r, 0);
-        self.b(GPR_MOV);
+        self.b(op);
         self.modrm_rsp(r, disp);
     }
     fn int_arg(&mut self, rk: u8, arg: IArg) {
         match arg {
             IArg::Imm(v) => self.mov_imm(rk, v),
             IArg::WorkAddr(off) => {
+                self.touch_gpr(WORK);
                 self.rex(true, rk, WORK);
                 self.b(LEA);
                 self.modrm_mem(rk, WORK, off);
             }
             IArg::InputAddr(off) => {
+                self.touch_gpr(INPUTS);
                 self.rex(true, rk, INPUTS);
                 self.b(LEA);
                 self.modrm_mem(rk, INPUTS, off);
             }
             IArg::Layout => {
+                self.touch_gpr(LAYOUT);
                 self.rex(true, LAYOUT, rk);
                 self.b(GPR_MOV);
                 self.modrm_reg(LAYOUT, rk);
@@ -412,6 +456,7 @@ impl<const L: usize> X64<L> {
         self.modrm_const(d, bits);
     }
     fn blend_by_xmm0_mask(&mut self, t: u8, e: u8, d: u8) {
+        self.touch_xmm(d);
         if self.avx {
             self.vex(VEX_PP_66, VEX_MAP_0F3A, d, e, t);
             self.b(VBLENDVPD);
@@ -419,10 +464,17 @@ impl<const L: usize> X64<L> {
             self.b(IS4_XMM0);
             return;
         }
-        self.mov(d, t);
-        self.sse(PFX_66, ANDPD, d, XMM0);
-        self.sse(PFX_66, ANDNPD, XMM0, e);
-        self.sse(PFX_66, ORPD, d, XMM0);
+        if d == e {
+            self.sse(PFX_66, ANDPD, t, XMM0);
+            self.sse(PFX_66, ANDNPD, XMM0, d);
+            self.sse(PFX_66, ORPD, XMM0, t);
+            self.mov(d, XMM0);
+        } else {
+            self.mov(d, t);
+            self.sse(PFX_66, ANDPD, d, XMM0);
+            self.sse(PFX_66, ANDNPD, XMM0, e);
+            self.sse(PFX_66, ORPD, d, XMM0);
+        }
     }
     fn cmp_mask_into_xmm0(&mut self, x: u8, y: u8, pred: u8) {
         if self.avx {
@@ -591,17 +643,7 @@ impl<const L: usize> X64<L> {
         });
     }
     fn keep_clobbering_t(&mut self, d: u8, t: u8) {
-        if self.avx {
-            self.vex(VEX_PP_66, VEX_MAP_0F3A, d, d, t);
-            self.b(VBLENDVPD);
-            self.modrm_reg(d, t);
-            self.b(IS4_XMM0);
-        } else {
-            self.sse(PFX_66, ANDPD, t, XMM0);
-            self.sse(PFX_66, ANDNPD, XMM0, d);
-            self.sse(PFX_66, ORPD, XMM0, t);
-            self.mov(d, XMM0);
-        }
+        self.blend_by_xmm0_mask(t, d, d);
     }
     fn keep_preserving_x(&mut self, d: u8, x: u8) {
         if self.avx {
@@ -1001,6 +1043,178 @@ const CMP_LT_OS: u8 = 1;
 const CMP_LE_OS: u8 = 2;
 const CMP_NEQ_UQ: u8 = 4;
 
+impl<const L: usize> X64<L> {
+    fn saved_gprs_and_xmms(&self, batch: bool) -> (Vec<u8>, Vec<u8>) {
+        let mut gpr_mask = self.used_gpr;
+        if batch {
+            gpr_mask |= 1u16 << RBP;
+        }
+        let gprs: Vec<u8> = [RBP, RBX, R12, R13, R14, R15]
+            .into_iter()
+            .filter(|&r| (gpr_mask & (1u16 << r)) != 0)
+            .collect();
+        let xmms: Vec<u8> = if WIN {
+            (FIRST_WIN_SAVED_XMM..FIRST_WIN_SAVED_XMM + WIN_SAVED_XMMS)
+                .filter(|&x| (self.used_xmm & (1u16 << x)) != 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (gprs, xmms)
+    }
+
+    fn frame_size(&self, n_pushes: usize, n_xmms: usize, stride_bytes: i32) -> i32 {
+        let xmm_bytes = n_xmms as i32 * XMM_SAVE_BYTES;
+        if !self.has_calls && xmm_bytes == 0 && stride_bytes == 0 {
+            return 0;
+        }
+        let pad = if n_pushes.is_multiple_of(2) {
+            CALL_ALIGN_PAD_BYTES
+        } else {
+            0
+        };
+        xmm_bytes + stride_bytes + pad
+    }
+
+    fn emit_wrapped(&self, batch: bool) -> Result<Vec<u8>, crate::JitError> {
+        const { assert!(Self::POOL_ENTRY_BYTES.is_multiple_of(LEGACY_MEM_OPERAND_ALIGN)) };
+        let (gprs, xmms) = self.saved_gprs_and_xmms(batch);
+        let used = |r: u8| (self.used_gpr & (1u16 << r)) != 0;
+        let needs_strides = batch && (used(INPUTS) || used(OUTPUT));
+        let stride_bytes = if needs_strides { 2 * GPR_BYTES } else { 0 };
+        let xmm_bytes = xmms.len() as i32 * XMM_SAVE_BYTES;
+        let frame = self.frame_size(gprs.len(), xmms.len(), stride_bytes);
+
+        let mut pro = X64::<L>::new(&[]);
+        for &r in &gprs {
+            pro.stack_gpr(PUSH_REG, r);
+        }
+        if frame > 0 {
+            pro.move_rsp(-frame);
+        }
+        for (k, &x) in xmms.iter().enumerate() {
+            pro.xmm_rsp(true, x, XMM_SAVE_BYTES * k as i32);
+        }
+        if batch {
+            let ctx = if WIN { RCX } else { RDI };
+            pro.load_gpr_mem(RBP, ctx, BATCH_COUNT_OFF);
+            if used(INPUTS) {
+                pro.load_gpr_mem(RAX, ctx, BATCH_IN_STRIDE_OFF);
+                pro.gpr_rsp(GPR_MOV, RAX, xmm_bytes);
+            }
+            if used(OUTPUT) {
+                pro.load_gpr_mem(RAX, ctx, BATCH_OUT_STRIDE_OFF);
+                pro.gpr_rsp(GPR_MOV, RAX, xmm_bytes + GPR_BYTES);
+            }
+            if used(WORK) {
+                pro.load_gpr_mem(WORK, ctx, BATCH_WORK_OFF);
+            }
+            if used(INPUTS) {
+                pro.load_gpr_mem(INPUTS, ctx, BATCH_INPUTS_OFF);
+            }
+            if used(LAYOUT) {
+                pro.load_gpr_mem(LAYOUT, ctx, BATCH_LAYOUT_OFF);
+            }
+            if used(OUTPUT) {
+                pro.load_gpr_mem(OUTPUT, ctx, BATCH_OUTPUT_OFF);
+            }
+        } else if WIN {
+            if used(WORK) {
+                pro.bytes(&MOV_RBX_RCX);
+            }
+            if used(INPUTS) {
+                pro.bytes(&MOV_R13_RDX);
+            }
+            if used(LAYOUT) {
+                pro.bytes(&MOV_R14_R8);
+            }
+            if used(OUTPUT) {
+                pro.bytes(&MOV_R15_R9);
+            }
+        } else {
+            if used(WORK) {
+                pro.bytes(&MOV_RBX_RDI);
+            }
+            if used(INPUTS) {
+                pro.bytes(&MOV_R13_RSI);
+            }
+            if used(LAYOUT) {
+                pro.bytes(&MOV_R14_RDX);
+            }
+            if used(OUTPUT) {
+                pro.bytes(&MOV_R15_RCX);
+            }
+        }
+        for k in 0..self.hot.len() {
+            let a = self.hot[k] as usize as u64;
+            pro.mov_imm(HOT_REGS[k], a);
+        }
+
+        let mut epi = X64::<L>::new(&[]);
+        if batch {
+            if used(INPUTS) {
+                epi.gpr_rsp(GPR_ADD_MEM, INPUTS, xmm_bytes);
+            }
+            if used(OUTPUT) {
+                epi.gpr_rsp(GPR_ADD_MEM, OUTPUT, xmm_bytes + GPR_BYTES);
+            }
+            epi.bytes(&DEC_RBP);
+            epi.bytes(&JNZ_REL32);
+            let after_jnz = self.code.len() + epi.code.len() + DISP32_BYTES;
+            let rel = i32::try_from(-(after_jnz as i64)).map_err(|_| {
+                crate::JitError::Codegen("batch loop exceeds a 32-bit branch".into())
+            })?;
+            epi.bytes(&rel.to_le_bytes());
+        }
+        if L == 4 {
+            epi.bytes(&VZEROUPPER);
+        }
+        for (k, &x) in xmms.iter().enumerate() {
+            epi.xmm_rsp(false, x, XMM_SAVE_BYTES * k as i32);
+        }
+        if frame > 0 {
+            epi.move_rsp(frame);
+        }
+        for &r in gprs.iter().rev() {
+            epi.stack_gpr(POP_REG, r);
+        }
+        epi.b(RET);
+
+        let body_start = pro.code.len();
+        let mut out = Vec::with_capacity(
+            body_start
+                + self.code.len()
+                + epi.code.len()
+                + LEGACY_MEM_OPERAND_ALIGN
+                + self.pool.len() * Self::POOL_ENTRY_BYTES,
+        );
+        out.extend_from_slice(&pro.code);
+        out.extend_from_slice(&self.code);
+        out.extend_from_slice(&epi.code);
+        if !self.pool.is_empty() {
+            out.resize(out.len().next_multiple_of(LEGACY_MEM_OPERAND_ALIGN), INT3);
+            let base = out.len();
+            for c in &self.pool {
+                for _ in 0..Self::POOL_ENTRY_BYTES / F64_BYTES {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            for fix in &self.fixups {
+                let disp = (base + Self::POOL_ENTRY_BYTES * fix.constant) as i64
+                    - (body_start + fix.insn_end) as i64;
+                let disp = i32::try_from(disp).map_err(|_| {
+                    crate::JitError::Codegen(
+                        "a constant of a chunk lies beyond a 32-bit displacement".into(),
+                    )
+                })?;
+                let at = body_start + fix.disp_at;
+                out[at..at + DISP32_BYTES].copy_from_slice(&disp.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl<const L: usize> Isa for X64<L> {
     const LANES: usize = L;
     const CACHE: &'static [u8] = if WIN {
@@ -1019,92 +1233,41 @@ impl<const L: usize> Isa for X64<L> {
         assert!(matches!(L, 1 | 2 | 4), "one, two or four lanes");
         let Features { avx, avx2, .. } = features();
         assert!(L < 4 || avx2, "four lanes need AVX2");
+        let hot: Vec<*const ()> = hot.iter().copied().take(HOT_REGS.len()).collect();
+        let mut used_gpr = 0u16;
+        for k in 0..hot.len() {
+            used_gpr |= 1u16 << HOT_REGS[k];
+        }
         X64 {
             code: Vec::with_capacity(8192),
             avx,
             fma: avx && rsdag_graph::semantics::fused(),
-            hot: hot.iter().copied().take(HOT_REGS.len()).collect(),
+            hot,
             pool: Vec::new(),
             fixups: Vec::new(),
+            used_gpr,
+            used_xmm: 0,
+            has_calls: false,
         }
     }
-    fn finish(mut self) -> Result<Vec<u8>, crate::JitError> {
-        const { assert!(Self::POOL_ENTRY_BYTES.is_multiple_of(LEGACY_MEM_OPERAND_ALIGN)) };
-        if !self.pool.is_empty() {
-            self.code.resize(
-                self.code.len().next_multiple_of(LEGACY_MEM_OPERAND_ALIGN),
-                INT3,
-            );
-            let base = self.code.len();
-            for c in &self.pool {
-                for _ in 0..Self::POOL_ENTRY_BYTES / F64_BYTES {
-                    self.code.extend_from_slice(&c.to_le_bytes());
-                }
-            }
-            for fix in &self.fixups {
-                let disp =
-                    (base + Self::POOL_ENTRY_BYTES * fix.constant) as i64 - fix.insn_end as i64;
-                let disp = i32::try_from(disp).map_err(|_| {
-                    crate::JitError::Codegen(
-                        "a constant of a chunk lies beyond a 32-bit displacement".into(),
-                    )
-                })?;
-                self.code[fix.disp_at..fix.disp_at + DISP32_BYTES]
-                    .copy_from_slice(&disp.to_le_bytes());
-            }
+    fn finish(self, with_batch: bool) -> Result<(Vec<u8>, Option<usize>), crate::JitError> {
+        let mut out = self.emit_wrapped(false)?;
+        if !with_batch {
+            return Ok((out, None));
         }
-        Ok(self.code)
-    }
-
-    fn prologue(&mut self) {
-        self.bytes(&PUSH_RBP_MOV_RBP_RSP);
-        self.bytes(&PUSH_RBX_R12_R13_R14_R15);
-        if WIN {
-            self.bytes(&SUB_RSP_IMM32);
-            self.bytes(&WIN_FRAME.to_le_bytes());
-            for k in 0..WIN_SAVED_XMMS {
-                let x = FIRST_WIN_SAVED_XMM + k;
-                self.xmm_rsp(true, x, XMM_SAVE_BYTES * k as i32);
-            }
-            self.bytes(&MOV_RBX_RCX);
-            self.bytes(&MOV_R13_RDX);
-            self.bytes(&MOV_R14_R8);
-            self.bytes(&MOV_R15_R9);
-        } else {
-            self.bytes(&SUB_RSP_ALIGN_PAD);
-            self.bytes(&MOV_RBX_RDI);
-            self.bytes(&MOV_R13_RSI);
-            self.bytes(&MOV_R14_RDX);
-            self.bytes(&MOV_R15_RCX);
-        }
-        for k in 0..self.hot.len() {
-            let a = self.hot[k] as usize as u64;
-            self.mov_imm(HOT_REGS[k], a);
-        }
-    }
-    fn epilogue(&mut self) {
-        if L == 4 {
-            self.bytes(&VZEROUPPER);
-        }
-        if WIN {
-            for k in 0..WIN_SAVED_XMMS {
-                let x = FIRST_WIN_SAVED_XMM + k;
-                self.xmm_rsp(false, x, XMM_SAVE_BYTES * k as i32);
-            }
-            self.bytes(&ADD_RSP_IMM32);
-            self.bytes(&WIN_FRAME.to_le_bytes());
-        } else {
-            self.bytes(&ADD_RSP_ALIGN_PAD);
-        }
-        self.bytes(&POP_R15_R14_R13_R12_RBX_RBP_RET);
+        out.resize(out.len().next_multiple_of(CODE_ALIGN_BYTES), INT3);
+        let batch_off = out.len();
+        out.extend_from_slice(&self.emit_wrapped(true)?);
+        Ok((out, Some(batch_off)))
     }
 
     fn load(&mut self, r: u8, base: Base, off: usize) {
-        let b = base.register(WORK, INPUTS, OUTPUT);
+        self.touch_xmm(r);
+        let b = self.base_reg(base);
         self.mov_mem(Self::PFX, Self::PP, Self::VL, MOV_UNALIGNED_LOAD, r, b, off);
     }
     fn store(&mut self, r: u8, base: Base, off: usize) {
-        let b = base.register(WORK, INPUTS, OUTPUT);
+        let b = self.base_reg(base);
         self.mov_mem(
             Self::PFX,
             Self::PP,
@@ -1122,11 +1285,17 @@ impl<const L: usize> Isa for X64<L> {
         self.first_lane_mov(true, r, base, off);
     }
     fn fconst(&mut self, r: u8, v: f64) {
+        self.touch_xmm(r);
         if v.to_bits() == 0 {
             self.zero(r);
-        } else if L == 4 {
-            self.vex(VEX_PP_66, VEX_MAP_0F, r, NO_VEX_SOURCE, 0);
-            self.b(MOV_UNALIGNED_LOAD);
+        } else if self.avx {
+            let (pp, op) = match L {
+                1 => (VEX_PP_F2, MOV_UNALIGNED_LOAD),
+                2 => (VEX_PP_66, MOVAPD),
+                _ => (VEX_PP_66, MOV_UNALIGNED_LOAD),
+            };
+            self.vex(pp, VEX_MAP_0F, r, NO_VEX_SOURCE, 0);
+            self.b(op);
             self.modrm_const(r, v.to_bits());
         } else {
             self.b(if L == 1 { PFX_F2 } else { PFX_66 });
@@ -1137,11 +1306,13 @@ impl<const L: usize> Isa for X64<L> {
     }
     fn mov(&mut self, d: u8, a: u8) {
         if d != a {
+            self.touch_xmm(d);
             self.unary_rr(PFX_66, VEX_PP_66, MOVAPD, d, a);
         }
     }
 
     fn arith(&mut self, op: Arith, d: u8, a: u8, b: u8) {
+        self.touch_xmm(d);
         let opc = Self::arith_op(op);
         if self.avx {
             self.vex_rr(Self::PP, opc, d, a, b);
@@ -1160,7 +1331,8 @@ impl<const L: usize> Isa for X64<L> {
     }
     const MEM_OPERANDS: bool = !Self::LEGACY_PACKED || WORK_ARRAY_ALIGN >= LEGACY_MEM_OPERAND_ALIGN;
     fn arith_mem(&mut self, op: Arith, d: u8, a: u8, base: Base, off: usize) {
-        let base = base.register(WORK, INPUTS, OUTPUT);
+        self.touch_xmm(d);
+        let base = self.base_reg(base);
         if self.avx {
             self.vex(Self::PP, VEX_MAP_0F, d, a, base);
         } else {
@@ -1175,6 +1347,7 @@ impl<const L: usize> Isa for X64<L> {
     const MINMAX: bool = true;
     // https://github.com/milanofthe/rsdag/issues/240
     fn minmax(&mut self, op: ReduceOp, d: u8, a: u8, b: u8) {
+        self.touch_xmm(d);
         let opc = match op {
             ReduceOp::Min => MIN,
             _ => MAX,
@@ -1190,26 +1363,36 @@ impl<const L: usize> Isa for X64<L> {
         self.blend_by_xmm0_mask(XMM1, a, d);
     }
     fn neg(&mut self, d: u8, a: u8) {
+        self.touch_xmm(d);
         self.op_const(PFX_66, VEX_PP_66, XORPD, d, a, SIGN_BIT);
     }
     fn abs(&mut self, d: u8, a: u8) {
+        self.touch_xmm(d);
         self.op_const(PFX_66, VEX_PP_66, ANDPD, d, a, !SIGN_BIT);
     }
     fn sqrt(&mut self, d: u8, a: u8) {
-        self.unary_rr(Self::PFX, Self::PP, SQRT, d, a);
+        self.touch_xmm(d);
+        if self.avx {
+            let v = if L == 1 { a } else { NO_VEX_SOURCE };
+            self.vex_rr(Self::PP, SQRT, d, v, a);
+        } else {
+            self.sse(Self::PFX, SQRT, d, a);
+        }
     }
     fn round_inline() -> bool {
         features().sse41
     }
     fn round(&mut self, mode: Round, d: u8, a: u8) {
+        self.touch_xmm(d);
         let imm = match mode {
             Round::Floor => 0x9,
             Round::Ceil => 0xA,
             Round::Trunc => 0xB,
         };
         let op = if L == 1 { ROUNDSD } else { ROUNDPD };
-        if L == 4 {
-            self.vex(VEX_PP_66, VEX_MAP_0F3A, d, NO_VEX_SOURCE, a);
+        if self.avx {
+            let v = if L == 1 { a } else { NO_VEX_SOURCE };
+            self.vex(VEX_PP_66, VEX_MAP_0F3A, d, v, a);
             self.b(op);
         } else {
             self.b(PFX_66);
@@ -1238,6 +1421,10 @@ impl<const L: usize> Isa for X64<L> {
         self.blend_by_xmm0_mask(t, e, d);
     }
     fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]) {
+        self.touch_xmm(d);
+        for r in t {
+            self.touch_xmm(r);
+        }
         if ln {
             self.ln_inline(d, x, t);
         } else {
@@ -1246,6 +1433,7 @@ impl<const L: usize> Isa for X64<L> {
     }
 
     fn call(&mut self, addr: *const (), args: &[Arg]) {
+        self.has_calls = true;
         let counts_floats_and_ints_together = WIN;
         let stacked = if counts_floats_and_ints_together {
             args.len()
@@ -1258,6 +1446,8 @@ impl<const L: usize> Isa for X64<L> {
         if frame > 0 {
             self.move_rsp(-frame);
         }
+        let mut float_moves = [(0u8, 0u8); FLOAT_ARG_REGS];
+        let mut n_moves = 0usize;
         let (mut nf, mut ni) = (0usize, 0usize);
         for (pos, arg) in args.iter().enumerate() {
             match *arg {
@@ -1269,7 +1459,10 @@ impl<const L: usize> Isa for X64<L> {
                     };
                     nf += 1;
                     assert!(k < FLOAT_ARG_REGS, "float arguments fit the registers");
-                    self.mov(k as u8, r);
+                    if k as u8 != r {
+                        float_moves[n_moves] = (k as u8, r);
+                        n_moves += 1;
+                    }
                 }
                 Arg::I(iarg) => {
                     let k = if counts_floats_and_ints_together {
@@ -1281,11 +1474,36 @@ impl<const L: usize> Isa for X64<L> {
                     match k.checked_sub(INT_ARGS.len()) {
                         Some(slot) => {
                             self.int_arg(CALL_ADDRESS_SCRATCH, iarg);
-                            self.store_rsp(CALL_ADDRESS_SCRATCH, shadow + GPR_BYTES * slot as i32);
+                            self.gpr_rsp(
+                                GPR_MOV,
+                                CALL_ADDRESS_SCRATCH,
+                                shadow + GPR_BYTES * slot as i32,
+                            );
                         }
                         None => self.int_arg(INT_ARGS[k], iarg),
                     }
                 }
+            }
+        }
+        while n_moves > 0 {
+            if let Some(idx) = (0..n_moves).find(|&i| {
+                let dst = float_moves[i].0;
+                !(0..n_moves).any(|j| j != i && float_moves[j].1 == dst)
+            }) {
+                let (dst, src) = float_moves[idx];
+                self.mov(dst, src);
+                n_moves -= 1;
+                float_moves[idx] = float_moves[n_moves];
+            } else {
+                let tmp = [XMM0, XMM1, 2, 3, 4, 5]
+                    .into_iter()
+                    .find(|&r| {
+                        !(0..n_moves).any(|i| float_moves[i].0 == r || float_moves[i].1 == r)
+                    })
+                    .expect("volatile scratch xmm for float arg cycle");
+                let src = float_moves[0].1;
+                self.mov(tmp, src);
+                float_moves[0].1 = tmp;
             }
         }
         if L == 4 {

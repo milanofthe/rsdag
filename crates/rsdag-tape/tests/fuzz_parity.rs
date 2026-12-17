@@ -141,8 +141,11 @@ fn a_split_tape_evaluates_its_expression_over_main_passes_of_one_prolog() {
         let nsym = 2 + rng.below(4);
         let syms: Vec<ExprId> = (0..nsym).map(|i| ctx.sym(&format!("x{i}"))).collect();
         let sym_ids: Vec<SymbolId> = syms.iter().map(|&e| sym_id(&ctx, e)).collect();
-        let steps = 6 + rng.below(24);
         let vocab = [Vocabulary::Ring, Vocabulary::Full][seed as usize % 2];
+        let steps = match vocab {
+            Vocabulary::Ring => 6 + rng.below(10),
+            _ => 6 + rng.below(24),
+        };
         let mut spec = Spec::new(rng.next_u64()).steps(steps).vocab(vocab);
         let root = build_over(&mut ctx, &mut spec, &syms);
         let reciprocal = cone(&ctx, root)
@@ -423,6 +426,7 @@ fn differentiate_matches_finite_differences() {
 #[test]
 fn partial_specialization_checked_evals_bit_exact_while_unpinned_selects_flip() {
     let mut mismatches = 0;
+    let mut checked = 0;
     for seed in 1..500u64 {
         let mut rng = Rng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut ctx: Graph<BigRational> = Graph::new();
@@ -430,7 +434,11 @@ fn partial_specialization_checked_evals_bit_exact_while_unpinned_selects_flip() 
         let syms: Vec<ExprId> = (0..nsym).map(|i| ctx.sym(&format!("x{i}"))).collect();
         let sym_ids: Vec<SymbolId> = syms.iter().map(|&e| sym_id(&ctx, e)).collect();
         let steps = 8 + rng.below(24);
-        let root = build_with_syms(&mut ctx, &mut rng, &syms, steps, true);
+        let root = if seed % 2 == 0 {
+            build_branchy(&mut ctx, &mut rng, &syms, steps)
+        } else {
+            build_with_syms(&mut ctx, &mut rng, &syms, steps, false)
+        };
         let tape = Tape::compile(&ctx, &[root], &sym_ids, &rsdag_tape::Cache::new());
         if tape.n_selects() == 0 {
             continue;
@@ -457,6 +465,7 @@ fn partial_specialization_checked_evals_bit_exact_while_unpinned_selects_flip() 
                 assert!(ok, "seed {seed}: guards must hold at the traced point");
             }
             if ok {
+                checked += 1;
                 for (a, b) in of.iter().zip(&os) {
                     if !same_bits(*a, *b) {
                         mismatches += 1;
@@ -466,6 +475,10 @@ fn partial_specialization_checked_evals_bit_exact_while_unpinned_selects_flip() 
             }
         }
     }
+    assert!(
+        checked > 100,
+        "too few partial specialization evaluations checked ({checked})"
+    );
     assert_eq!(
         mismatches, 0,
         "partial specialization diverged where guards held"

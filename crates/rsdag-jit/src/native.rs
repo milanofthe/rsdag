@@ -33,7 +33,7 @@
 
 use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
 use rsdag_graph::{ExternBundle, Instances};
-use rsdag_tape::tape::calls::{Call, Operands, Phase};
+use rsdag_tape::tape::calls::{Call, Contiguous, Operands, Phase};
 use rsdag_tape::tape::{input_index, read, Accum, Fold, Op, Operand, Src, INPUT};
 use rsdag_tape::{Bundle, Program, Tape};
 use rustc_hash::FxHashMap;
@@ -62,12 +62,43 @@ type Arch = crate::x86_64::X64<1>;
 
 type ChunkFn = unsafe extern "C" fn(*mut f64, *const f64, *const Layout, *mut f64);
 
+#[repr(C)]
+struct BatchCtx {
+    work: *mut f64,
+    inputs: *const f64,
+    layout: *const Layout,
+    output: *mut f64,
+    count: usize,
+    in_stride_bytes: usize,
+    out_stride_bytes: usize,
+}
+
+const _: () = {
+    let w = std::mem::size_of::<usize>();
+    assert!(std::mem::offset_of!(BatchCtx, work) == 0);
+    assert!(std::mem::offset_of!(BatchCtx, inputs) == w);
+    assert!(std::mem::offset_of!(BatchCtx, layout) == std::mem::offset_of!(BatchCtx, inputs) + w);
+    assert!(std::mem::offset_of!(BatchCtx, output) == std::mem::offset_of!(BatchCtx, layout) + w);
+    assert!(std::mem::offset_of!(BatchCtx, count) == std::mem::offset_of!(BatchCtx, output) + w);
+    assert!(
+        std::mem::offset_of!(BatchCtx, in_stride_bytes)
+            == std::mem::offset_of!(BatchCtx, count) + w
+    );
+    assert!(
+        std::mem::offset_of!(BatchCtx, out_stride_bytes)
+            == std::mem::offset_of!(BatchCtx, in_stride_bytes) + w
+    );
+};
+
+type BatchFn = unsafe extern "C" fn(*const BatchCtx);
+
 /// A tape compiled to native code. Evaluation mirrors [`Tape`]: a
 /// caller-owned work buffer, inputs padded with NaN, and the prolog/main
 /// split of a specialized tape.
 pub struct NativeTape {
     _code_the_chunks_point_into: Mapping,
-    chunks: Vec<ChunkFn>,
+    chunks: Vec<(ChunkFn, bool)>,
+    batch_whole: Option<(BatchFn, bool)>,
     prolog_chunks: usize,
     _descs_the_code_points_to: Vec<Descs>,
     bundles: Bundles,
@@ -79,9 +110,10 @@ pub struct NativeTape {
     n_ops: usize,
     state_len: usize,
     lanes: usize,
-    reads: [Vec<u32>; 2],
-    phase_ops_and_host_calls: [(usize, usize); 2],
     regions: Vec<ChunkRegion>,
+    many_widest: usize,
+    many_source: Option<(std::sync::Mutex<Option<Tape>>, Options)>,
+    many_lanes: std::sync::OnceLock<LaneSet>,
 }
 
 struct ChunkRegion {
@@ -102,8 +134,7 @@ fn lane_gather_len<I: Isa>(op: &Op) -> usize {
 
 struct NativeBody {
     tape: NativeTape,
-    lanes_widest_first: Vec<LaneCode>,
-    scalar_cost_per_phase: [usize; 3],
+    lanes: LaneSet,
     pure: Vec<bool>,
     rank_among_pure: Vec<Option<usize>>,
     batch: Batch,
@@ -132,7 +163,24 @@ impl NativeBody {
         out: &mut [f64],
         groups: std::ops::Range<usize>,
     ) {
+        if groups.is_empty() {
+            return;
+        }
         let n_out = self.tape.n_out;
+        if let Some((batch_fn, has_host_call)) = self.tape.batch_whole {
+            if n_args >= self.tape.layout.n_inputs {
+                self.tape.run_batch_whole(
+                    batch_fn,
+                    has_host_call,
+                    &args[groups.start * n_args..groups.end * n_args],
+                    n_args,
+                    work,
+                    &mut out[groups.start * n_out..groups.end * n_out],
+                    groups.len(),
+                );
+                return;
+            }
+        }
         for g in groups {
             let ins = &args[g * n_args..(g + 1) * n_args];
             self.tape.run(
@@ -142,6 +190,29 @@ impl NativeBody {
                 Some(&mut out[g * n_out..(g + 1) * n_out]),
             );
         }
+    }
+
+    fn call_batch_serial(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
+        let at = Instances::first(n_groups, n_args, 0);
+        let g0 = self.lanes.run_lanes_first(Phase::Whole, n_groups, |lc, r| {
+            self.lanes.run_lanes(
+                lc,
+                Phase::Whole,
+                args,
+                &at,
+                r,
+                self.tape.state_len,
+                self.tape.n_out,
+                &self.pure,
+                &self.rank_among_pure,
+                None,
+                None,
+                Some(&mut *out),
+            )
+        });
+        rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
+            self.run_groups(work, args, n_args, out, g0..n_groups)
+        });
     }
 }
 
@@ -179,16 +250,37 @@ fn stage_of(tape: &Tape, i: usize) -> Option<&rsdag_tape::tape::Stage> {
         .filter(|st| st.lo as usize <= i)
 }
 
-fn gather_area(tape: &Tape, i: usize) -> Option<std::ops::Range<usize>> {
-    let gathered_in_code = |j: usize| {
-        let c = tape.call(j);
-        let host_gathers_from_table = c.n_groups * c.operands.n_in() >= HOST_GATHER_MIN_ARGS;
-        (!host_gathers_from_table).then_some(c.n_groups * c.n_args)
-    };
-    let width = gathered_in_code(i)?;
-    let first_of_stage = stage_of(tape, i).map_or(i, |st| st.lo as usize);
-    let at: usize = (first_of_stage..i).filter_map(gathered_in_code).sum();
-    Some(at..at + width)
+fn compute_gather_areas(tape: &Tape) -> (FxHashMap<usize, std::ops::Range<usize>>, usize) {
+    let mut areas = FxHashMap::default();
+    let mut max_end = tape.gather_len();
+    let mut stage_at = 0usize;
+    let mut active_stage: Option<usize> = None;
+    for (i, op) in tape.ops().iter().enumerate() {
+        if !matches!(op, Op::Call { .. } | Op::CallProlog { .. }) {
+            continue;
+        }
+        let stage_lo = stage_of(tape, i).map(|st| st.lo as usize);
+        if stage_lo != active_stage {
+            active_stage = stage_lo;
+            stage_at = 0;
+        }
+        let c = tape.call(i);
+        if c.contiguous.is_some() || c.n_groups * c.operands.n_in() >= HOST_GATHER_MIN_ARGS {
+            continue;
+        }
+        let width = c.n_groups * c.n_args;
+        let start = if stage_lo.is_some() {
+            let s = stage_at;
+            stage_at += width;
+            s
+        } else {
+            0
+        };
+        let end = start + width;
+        max_end = max_end.max(end);
+        areas.insert(i, start..end);
+    }
+    (areas, max_end)
 }
 
 const PHASES: usize = Phase::Whole as usize + 1;
@@ -205,21 +297,171 @@ impl LaneCode {
     }
 }
 
-fn lane_costs(lt: &NativeTape, n_state: usize, n_out: usize) -> ([usize; 3], [usize; 3]) {
-    let [(o0, h0), (o1, h1)] = lt.phase_ops_and_host_calls;
-    let [r0, r1] = [lt.reads[0].len(), lt.reads[1].len()];
+fn can_run_in_lanes(tape: &Tape) -> bool {
+    !tape.ops().iter().any(|op| {
+        matches!(op, Op::Call { .. } | Op::CallProlog { .. })
+            || (matches!(op, Op::Gemv { .. } | Op::Gemm { .. } | Op::Sums { .. })
+                && !inline_product(op))
+    })
+}
+
+fn lane_profile<A: Isa>(tape: &Tape) -> [(usize, usize); 2] {
+    let split = tape.prolog_len();
+    let lanes = A::LANES;
+    let mut phase_ops_and_host_calls = [(0usize, 0usize); 2];
+    for (k, op) in tape.ops().iter().enumerate() {
+        let p = &mut phase_ops_and_host_calls[usize::from(k >= split)];
+        let lane_host_call = lanes > 1 && matches!(op, Op::Unary(UnaryOp::Exp | UnaryOp::Ln, _));
+        p.0 += if lane_host_call {
+            1 + LANE_HOST_CALL_COST_OPS
+        } else {
+            1
+        };
+        p.1 += usize::from(routine::<A>(op).is_some() && !lane_host_call);
+    }
+    phase_ops_and_host_calls
+}
+
+fn lane_costs_from(
+    lanes: usize,
+    phase_ops_and_host_calls: [(usize, usize); 2],
+    read_counts: [usize; 2],
+    n_state: usize,
+    n_out: usize,
+) -> ([usize; PHASES], [usize; PHASES]) {
+    let [(o0, h0), (o1, h1)] = phase_ops_and_host_calls;
+    let [r0, r1] = read_counts;
     let phases = [
         (o0, h0, r0 + n_state),
         (o1, h1, r1 + n_state + n_out),
         (o0 + o1, h0 + h1, r0 + r1 + n_out),
     ];
     let block = phases.map(|(ops, host, moved)| {
-        ops - host + lt.lanes * (host * (1 + LANE_HOST_CALL_COST_OPS) + moved * LANE_MOVE_COST_OPS)
+        ops - host + lanes * (host * (1 + LANE_HOST_CALL_COST_OPS) + moved * LANE_MOVE_COST_OPS)
     });
     (block, phases.map(|(ops, _, _)| ops))
 }
 
-impl NativeBody {
+struct LaneSet {
+    lanes_widest_first: Vec<LaneCode>,
+    scalar_cost_per_phase: [usize; PHASES],
+}
+
+impl LaneSet {
+    fn empty() -> Self {
+        LaneSet {
+            lanes_widest_first: Vec::new(),
+            scalar_cost_per_phase: [0; PHASES],
+        }
+    }
+
+    fn widest_paying(tape: &Tape, opts: &Options, n_out: usize, whole_only: bool) -> usize {
+        if opts.lanes == Lanes::Never || !can_run_in_lanes(tape) {
+            return 1;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::x86_64::X64;
+            let (n, split, sl) = (tape.n_ops(), tape.prolog_len(), tape.state_len());
+            let read_counts = [tape.reads(0..split).len(), tape.reads(split..n).len()];
+            let check = |w: usize, prof: [(usize, usize); 2]| -> bool {
+                let (block, one) = lane_costs_from(w, prof, read_counts, sl, n_out);
+                let scalar = if opts.lanes == Lanes::Auto {
+                    one
+                } else {
+                    [FORCED_LANES_SCALAR_COST; PHASES]
+                };
+                if whole_only {
+                    block[Phase::Whole as usize] < w * scalar[Phase::Whole as usize]
+                } else {
+                    (0..PHASES).any(|k| block[k] < w * scalar[k])
+                }
+            };
+            if crate::x86_64::features().avx2
+                && check(MAX_LANES, lane_profile::<X64<MAX_LANES>>(tape))
+            {
+                return MAX_LANES;
+            }
+            if check(2, lane_profile::<X64<2>>(tape)) {
+                return 2;
+            }
+        }
+        let _ = (tape, opts, n_out, whole_only);
+        1
+    }
+
+    fn compile(tape: &Tape, opts: &Options, n_out: usize, whole_only: bool) -> Self {
+        if opts.lanes == Lanes::Never || !can_run_in_lanes(tape) {
+            return LaneSet::empty();
+        }
+        let mut scalar = [FORCED_LANES_SCALAR_COST; PHASES];
+        let mut lanes_widest_first = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::x86_64::X64;
+            let (n, split, sl) = (tape.n_ops(), tape.prolog_len(), tape.state_len());
+            let reads0 = tape.reads(0..split);
+            let reads1 = tape.reads(split..n);
+            let read_counts = [reads0.len(), reads1.len()];
+            let mut whole = [reads0.as_slice(), reads1.as_slice()].concat();
+            whole.sort_unstable();
+            whole.dedup();
+            let lane_opts = Options {
+                chunk_ops: opts.chunk_ops,
+                ..Options::default()
+            };
+            let mut try_width =
+                |w: usize,
+                 prof: [(usize, usize); 2],
+                 build: fn(&Tape, &Options) -> Result<NativeTape, JitError>| {
+                    let (block, one) = lane_costs_from(w, prof, read_counts, sl, n_out);
+                    if opts.lanes == Lanes::Auto {
+                        scalar = one;
+                    }
+                    let pays = if whole_only {
+                        block[Phase::Whole as usize] < w * scalar[Phase::Whole as usize]
+                    } else {
+                        (0..PHASES).any(|k| block[k] < w * scalar[k])
+                    };
+                    if pays {
+                        if let Ok(lt) = build(tape, &lane_opts) {
+                            lanes_widest_first.push(LaneCode {
+                                tape: lt,
+                                block_cost_per_phase: block,
+                                inputs_moved_per_phase: [
+                                    reads0.clone(),
+                                    reads1.clone(),
+                                    whole.clone(),
+                                ],
+                            });
+                        }
+                    }
+                };
+            if crate::x86_64::features().avx2 {
+                try_width(MAX_LANES, lane_profile::<X64<MAX_LANES>>(tape), |t, o| {
+                    NativeTape::compile_isa::<X64<MAX_LANES>>(t, o, &[], 0, false)
+                });
+            }
+            try_width(2, lane_profile::<X64<2>>(tape), |t, o| {
+                NativeTape::compile_isa::<X64<2>>(t, o, &[], 0, false)
+            });
+        }
+        let _ = (tape, opts, n_out, whole_only);
+        debug_assert!(lanes_widest_first
+            .windows(2)
+            .all(|w| w[0].tape.lanes > w[1].tape.lanes));
+        LaneSet {
+            lanes_widest_first,
+            scalar_cost_per_phase: scalar,
+        }
+    }
+
+    fn widest(&self) -> usize {
+        self.lanes_widest_first
+            .first()
+            .map_or(1, |lc| lc.tape.lanes)
+    }
+
     fn run_lanes_first(
         &self,
         phase: Phase,
@@ -274,14 +516,18 @@ impl NativeBody {
         args: &[f64],
         at: &Instances,
         block: std::ops::Range<usize>,
+        sl: usize,
+        n_out: usize,
+        pure: &[bool],
+        rank_among_pure: &[Option<usize>],
         states: Option<&[f64]>,
         mut states_out: Option<&mut [f64]>,
         mut out: Option<&mut [f64]>,
     ) {
         let lt = &lc.tape;
-        let (l, sl, n_out) = (lt.lanes, self.tape.state_len, self.tape.n_out);
+        let l = lt.lanes;
         let (n_args, stride) = (at.n_args, at.stride);
-        let n_in = lt.layout.n_inputs.max(n_args).max(self.pure.len());
+        let n_in = lt.layout.n_inputs.max(n_args).max(pure.len());
         let moved = &lc.inputs_moved_per_phase[phase as usize];
         let range = match phase {
             Phase::Prolog => 0..lt.prolog_chunks,
@@ -308,7 +554,7 @@ impl NativeBody {
                         for &k in moved {
                             let k = k as usize;
                             ins[k * l + lane] = if phase == Phase::Prolog {
-                                self.rank_among_pure
+                                rank_among_pure
                                     .get(k)
                                     .copied()
                                     .flatten()
@@ -360,9 +606,7 @@ impl ExternBundle for NativeBody {
         self.tape.layout.total + self.pure.len()
     }
     fn batch_lanes(&self) -> usize {
-        self.lanes_widest_first
-            .first()
-            .map_or(1, |lc| lc.tape.lanes)
+        self.lanes.widest()
     }
     fn call_into(&self, args: &[f64], work: &mut [f64], out: &mut [f64]) {
         let w = &mut work[..self.tape.layout.total];
@@ -394,18 +638,24 @@ impl ExternBundle for NativeBody {
         );
     }
     fn prolog_batch(&self, pure: &[f64], states: &mut [f64], at: &Instances) {
-        let k0 = self.run_lanes_first(Phase::Prolog, at.len(), |lc, r| {
-            self.run_lanes(
-                lc,
-                Phase::Prolog,
-                pure,
-                at,
-                r,
-                None,
-                Some(&mut *states),
-                None,
-            )
-        });
+        let k0 = self
+            .lanes
+            .run_lanes_first(Phase::Prolog, at.len(), |lc, r| {
+                self.lanes.run_lanes(
+                    lc,
+                    Phase::Prolog,
+                    pure,
+                    at,
+                    r,
+                    self.tape.state_len,
+                    self.tape.n_out,
+                    &self.pure,
+                    &self.rank_among_pure,
+                    None,
+                    Some(&mut *states),
+                    None,
+                )
+            });
         let (na, sl, st) = (at.n_args, self.tape.state_len, at.stride);
         rsdag_graph::scratch::with_len(self.work_len(), 0.0, |w| {
             for g in (k0..at.len()).map(|k| at.at(k)) {
@@ -415,13 +665,17 @@ impl ExternBundle for NativeBody {
         });
     }
     fn main_batch(&self, args: &[f64], states: &[f64], out: &mut [f64], at: &Instances) {
-        let k0 = self.run_lanes_first(Phase::Main, at.len(), |lc, r| {
-            self.run_lanes(
+        let k0 = self.lanes.run_lanes_first(Phase::Main, at.len(), |lc, r| {
+            self.lanes.run_lanes(
                 lc,
                 Phase::Main,
                 args,
                 at,
                 r,
+                self.tape.state_len,
+                self.tape.n_out,
+                &self.pure,
+                &self.rank_among_pure,
                 Some(states),
                 None,
                 Some(&mut *out),
@@ -438,13 +692,7 @@ impl ExternBundle for NativeBody {
     }
     fn call_batch(&self, args: &[f64], n_groups: usize, n_args: usize, out: &mut [f64]) {
         if self.batch == Batch::Serial {
-            let at = Instances::first(n_groups, n_args, 0);
-            let g0 = self.run_lanes_first(Phase::Whole, n_groups, |lc, r| {
-                self.run_lanes(lc, Phase::Whole, args, &at, r, None, None, Some(&mut *out))
-            });
-            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
-                self.run_groups(work, args, n_args, out, g0..n_groups)
-            });
+            self.call_batch_serial(args, n_groups, n_args, out);
             return;
         }
         let work = match self.batch {
@@ -452,17 +700,13 @@ impl ExternBundle for NativeBody {
             _ => rspool::Work::of((n_groups * self.tape.n_ops) as f64, &self.rate),
         };
         if self.tape.n_out == 0 {
-            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
-                self.run_groups(work, args, n_args, out, 0..n_groups)
-            });
+            self.call_batch_serial(args, n_groups, n_args, out);
             return;
         }
         rspool::chunks_mut(out, self.tape.n_out, work, |g0, dst| {
-            let g1 = g0 + dst.len() / self.tape.n_out;
-            let ins = &args[g0 * n_args..g1 * n_args];
-            rsdag_graph::scratch::with::<Vec<f64>, _>(|work| {
-                self.run_groups(work, ins, n_args, dst, 0..g1 - g0)
-            });
+            let count = dst.len() / self.tape.n_out;
+            let ins = &args[g0 * n_args..(g0 + count) * n_args];
+            self.call_batch_serial(ins, count, n_args, dst);
         });
     }
 }
@@ -474,40 +718,11 @@ fn native_body(
     opts: &Options,
 ) -> Result<Arc<dyn ExternBundle>, JitError> {
     let _s = rsprobe::scope!("body");
-    let sl = body.state_len();
-    let lanes = match opts.lanes {
-        Lanes::Never => Vec::new(),
-        _ => NativeTape::compile_lanes_widest_first(body),
-    };
-    let mut scalar = [FORCED_LANES_SCALAR_COST; PHASES];
-    let lanes: Vec<LaneCode> = lanes
-        .into_iter()
-        .map(|lt| {
-            let (block, one) = lane_costs(&lt, sl, no);
-            if opts.lanes == Lanes::Auto {
-                scalar = one;
-            }
-            let mut whole = [lt.reads[0].as_slice(), lt.reads[1].as_slice()].concat();
-            whole.sort_unstable();
-            whole.dedup();
-            let reads = [lt.reads[0].clone(), lt.reads[1].clone(), whole];
-            LaneCode {
-                tape: lt,
-                block_cost_per_phase: block,
-                inputs_moved_per_phase: reads,
-            }
-        })
-        .collect();
-    let lanes = lanes
-        .into_iter()
-        .filter(|lc| (0..PHASES).any(|k| lc.pays(k, scalar[k])))
-        .collect::<Vec<_>>();
-    debug_assert!(lanes.windows(2).all(|w| w[0].tape.lanes > w[1].tape.lanes));
-    rsprobe::add!("lane forms", lanes.len());
+    let lanes = LaneSet::compile(body, opts, no, false);
+    rsprobe::add!("lane forms", lanes.lanes_widest_first.len());
     Ok(Arc::new(NativeBody {
-        tape: NativeTape::compile_isa::<Arch>(body, opts, &[], no)?,
-        lanes_widest_first: lanes,
-        scalar_cost_per_phase: scalar,
+        tape: NativeTape::compile_isa::<Arch>(body, opts, &[], no, false)?,
+        lanes,
         pure: pure.to_vec(),
         rank_among_pure: pure
             .iter()
@@ -556,6 +771,8 @@ pub(crate) struct Layout {
 
 struct Emitted {
     bytes: Vec<u8>,
+    batch_off: Option<usize>,
+    has_host_call: bool,
     calls: Vec<Call<'static>>,
     kernels: Vec<host::KernelDesc>,
     sums: Vec<host::SumsDesc>,
@@ -586,25 +803,7 @@ impl NativeTape {
     /// The generated code can write other results directly to `out` without
     /// leaving a copy in the work array.
     pub fn compile_opts(tape: &Tape, opts: &Options, live: &[u32]) -> Result<NativeTape, JitError> {
-        Self::compile_isa::<Arch>(tape, opts, live, tape.outputs().len())
-    }
-
-    fn compile_lanes_widest_first(tape: &Tape) -> Vec<NativeTape> {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use crate::x86_64::X64;
-            let opts = Options::default();
-            let wide = crate::x86_64::features()
-                .avx2
-                .then(|| Self::compile_isa::<X64<MAX_LANES>>(tape, &opts, &[], 0));
-            let two = Some(Self::compile_isa::<X64<2>>(tape, &opts, &[], 0));
-            wide.into_iter().chain(two).filter_map(Result::ok).collect()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = tape;
-            Vec::new()
-        }
+        Self::compile_isa::<Arch>(tape, opts, live, tape.outputs().len(), true)
     }
 
     fn compile_isa<A: Isa>(
@@ -612,6 +811,7 @@ impl NativeTape {
         opts: &Options,
         live: &[u32],
         n_out: usize,
+        support_many_lanes: bool,
     ) -> Result<NativeTape, JitError> {
         let _s = rsprobe::scope!("native");
         let chunk_ops = opts.chunk_ops as usize;
@@ -621,14 +821,7 @@ impl NativeTape {
         let (n, split) = (tape.n_ops(), tape.prolog_len());
         let ops = tape.ops();
         let lanes = A::LANES;
-        let kernel = |op: &Op| {
-            matches!(op, Op::Gemv { .. } | Op::Gemm { .. } | Op::Sums { .. }) && !inline_product(op)
-        };
-        if lanes > 1
-            && ops
-                .iter()
-                .any(|op| matches!(op, Op::Call { .. } | Op::CallProlog { .. }) || kernel(op))
-        {
+        if lanes > 1 && !can_run_in_lanes(tape) {
             return Err(JitError::Unsupported);
         }
         let o = *opts;
@@ -669,23 +862,12 @@ impl NativeTape {
             .map(|i| i as usize + 1)
             .max()
             .unwrap_or(0);
-        let mut phase_ops_and_host_calls = [(0usize, 0usize); 2];
-        for (k, op) in ops.iter().enumerate() {
-            let p = &mut phase_ops_and_host_calls[usize::from(k >= split)];
-            let lane_host_call =
-                lanes > 1 && matches!(op, Op::Unary(UnaryOp::Exp | UnaryOp::Ln, _));
-            p.0 += if lane_host_call {
-                1 + LANE_HOST_CALL_COST_OPS
-            } else {
-                1
-            };
-            p.1 += usize::from(routine::<A>(op).is_some() && !lane_host_call);
-        }
-        let calls = (0..n).filter(|&i| matches!(ops[i], Op::Call { .. } | Op::CallProlog { .. }));
-        let gather_len = match lanes {
-            1 => (calls.filter_map(|i| gather_area(tape, i)).map(|a| a.end))
-                .fold(tape.gather_len(), usize::max),
-            _ => ops.iter().map(lane_gather_len::<A>).max().unwrap_or(0),
+        let (gather_areas, gather_len) = match lanes {
+            1 => compute_gather_areas(tape),
+            _ => (
+                FxHashMap::default(),
+                ops.iter().map(lane_gather_len::<A>).max().unwrap_or(0),
+            ),
         };
         let n_work = tape.n_slots();
         assert!(lanes == 1 || n_out == 0);
@@ -720,7 +902,7 @@ impl NativeTape {
             |k: u32| (jobs.binary_search_by_key(&(k as usize), |r| r.start)).unwrap_or(jobs.len());
         // https://github.com/milanofthe/rsdag/issues/240
         let serial = lanes > 1;
-        let regions = (tape.regions().iter())
+        let regions: Vec<ChunkRegion> = (tape.regions().iter())
             .filter(|_| !serial)
             .map(|r| ChunkRegion {
                 starts: r.starts.iter().map(|&k| chunk_at(k)).collect(),
@@ -728,12 +910,25 @@ impl NativeTape {
                 ops: r.ops() as usize,
             })
             .collect();
+        let emit_batch_whole = lanes == 1
+            && jobs.len() == 1
+            && prolog_chunks == 0
+            && regions.is_empty()
+            && deferred.is_empty();
         let emitted: Result<Vec<Emitted>, JitError> = {
             let _s = rsprobe::scope!("emit");
             let node = rsprobe::current();
             rspool::background::map(jobs.len(), |k| {
                 let _node = node.enter();
-                emit_chunk::<A>(tape, jobs[k].clone(), &layout, &liveness, &bundles)
+                emit_chunk::<A>(
+                    tape,
+                    jobs[k].clone(),
+                    &layout,
+                    &liveness,
+                    &bundles,
+                    &gather_areas,
+                    emit_batch_whole,
+                )
             })
             .into_iter()
             .collect()
@@ -748,9 +943,14 @@ impl NativeTape {
         let mut offsets = Vec::with_capacity(emitted.len());
         let mut descs = Vec::with_capacity(emitted.len());
         let mut tables = Vec::new();
+        let mut batch_entry: Option<(usize, bool)> = None;
         for e in emitted {
             bytes.resize(bytes.len().next_multiple_of(CODE_ALIGN_BYTES), 0);
-            offsets.push(bytes.len());
+            let chunk_start = bytes.len();
+            offsets.push((chunk_start, e.has_host_call));
+            if let Some(rel) = e.batch_off {
+                batch_entry = Some((chunk_start + rel, e.has_host_call));
+            }
             bytes.extend_from_slice(&e.bytes);
             descs.push((e.calls, e.kernels, e.sums));
             tables.extend(e.tables);
@@ -764,16 +964,30 @@ impl NativeTape {
         };
         let chunks = offsets
             .iter()
-            .map(|&o| {
+            .map(|&(o, has_host_call)| {
                 // SAFETY: each offset is the entry of a function emitted for
                 // the `ChunkFn` convention, inside the mapping, which the
                 // tape keeps.
-                unsafe { std::mem::transmute::<*mut u8, ChunkFn>(code.ptr.add(o)) }
+                let f = unsafe { std::mem::transmute::<*mut u8, ChunkFn>(code.ptr.add(o)) };
+                (f, has_host_call)
             })
             .collect();
+        let batch_whole = batch_entry.map(|(o, has_host_call)| {
+            // SAFETY: `o` is the entry of the `BatchFn` emitted inside `code`.
+            let f = unsafe { std::mem::transmute::<*mut u8, BatchFn>(code.ptr.add(o)) };
+            (f, has_host_call)
+        });
+        let many_widest = if support_many_lanes && lanes == 1 {
+            LaneSet::widest_paying(tape, opts, n_out, true)
+        } else {
+            1
+        };
+        let many_source =
+            (many_widest > 1).then(|| (std::sync::Mutex::new(Some(tape.clone())), *opts));
         Ok(NativeTape {
             _code_the_chunks_point_into: code,
             chunks,
+            batch_whole,
             _descs_the_code_points_to: descs,
             prolog_chunks,
             bundles,
@@ -785,9 +999,10 @@ impl NativeTape {
             n_ops: n,
             state_len: tape.state_len(),
             lanes,
-            reads,
-            phase_ops_and_host_calls,
             regions,
+            many_widest,
+            many_source,
+            many_lanes: std::sync::OnceLock::new(),
         })
     }
 
@@ -800,6 +1015,42 @@ impl NativeTape {
                 f(buf)
             }),
             false => f(inputs),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch_whole(
+        &self,
+        batch_fn: BatchFn,
+        has_host_call: bool,
+        inputs: &[f64],
+        stride: usize,
+        work: &mut [f64],
+        out: &mut [f64],
+        count: usize,
+    ) {
+        debug_assert!(count > 0);
+        assert!(
+            work.len() >= self.layout.total
+                && stride >= self.layout.n_inputs
+                && inputs.len() >= count * stride
+                && out.len() >= count * self.n_out,
+            "buffers not prepared by this tape"
+        );
+        let ctx = BatchCtx {
+            work: work.as_mut_ptr(),
+            inputs: inputs.as_ptr(),
+            layout: &*self.layout as *const Layout,
+            output: out.as_mut_ptr(),
+            count,
+            in_stride_bytes: stride * F64_BYTES,
+            out_stride_bytes: self.n_out * F64_BYTES,
+        };
+        // SAFETY: all buffer bounds are validated above, `self` owns the code
+        // and descriptor tables, and `count > 0`.
+        unsafe { batch_fn(&ctx) };
+        if has_host_call {
+            host::resume_panic();
         }
     }
 
@@ -837,12 +1088,15 @@ impl NativeTape {
                 inputs_addr_sendable as *const f64,
                 layout_addr_sendable as *const Layout,
             );
+            let (f, has_host_call) = self.chunks[c];
             // SAFETY: the buffers were checked above, the code and the
             // tables it addresses live as long as `self`; a region's pieces
             // write disjoint slots. Each output store belongs to one main
             // op, and only main chunks with a checked buffer emit stores.
-            unsafe { self.chunks[c](w, i, l, output_addr as *mut f64) };
-            host::resume_panic();
+            unsafe { f(w, i, l, output_addr as *mut f64) };
+            if has_host_call {
+                host::resume_panic();
+            }
         };
         let mut next = self.regions.partition_point(|r| r.starts[0] < range.start);
         let mut c = range.start;
@@ -897,6 +1151,7 @@ struct Emitter<'a, I: Isa> {
     isa: I,
     tape: &'a Tape,
     bundles: &'a Bundles,
+    gather_areas: &'a FxHashMap<usize, std::ops::Range<usize>>,
     layout: Layout,
     live: &'a Liveness,
     pos: u32,
@@ -918,6 +1173,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
     fn new(
         tape: &'a Tape,
         bundles: &'a Bundles,
+        gather_areas: &'a FxHashMap<usize, std::ops::Range<usize>>,
         layout: Layout,
         live: &'a Liveness,
         hot: &[*const ()],
@@ -930,6 +1186,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
             isa: I::new(hot),
             tape,
             bundles,
+            gather_areas,
             layout,
             live,
             pos: 0,
@@ -1444,7 +1701,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
         let t = self.tape;
         let c = t.call(i);
         let o = c.operands;
-        let area = gather_area(t, i);
+        let area = self.gather_areas.get(&i).cloned();
         match &area {
             None => {
                 self.publish(o.shared);
@@ -1459,7 +1716,8 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 self.gather_at(&operands, Some(&arg_index_of_operand), area.start);
             }
         }
-        let host_gathers_from_table = area.is_none();
+        let contiguous = area.map(|a| Contiguous::Gather(a.start)).or(c.contiguous);
+        let host_gathers_from_table = contiguous.is_none();
         // SAFETY: the bundles go with the code (`NativeTape::bundles`), and
         // what an `Arc` holds never moves.
         let b: &'static dyn ExternBundle =
@@ -1481,7 +1739,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 shared: table(self, o.shared),
                 rows: table(self, o.rows),
             },
-            gathered: area.map(|a| a.start),
+            contiguous,
             places: c
                 .places
                 .filter(|_| host_gathers_from_table)
@@ -1796,6 +2054,8 @@ fn emit_chunk<A: Isa>(
     layout: &Layout,
     live: &Liveness,
     bundles: &Bundles,
+    gather_areas: &FxHashMap<usize, std::ops::Range<usize>>,
+    with_batch: bool,
 ) -> Result<Emitted, JitError> {
     let ops = &tape.ops()[range.clone()];
     let call = |k: usize| {
@@ -1816,7 +2076,8 @@ fn emit_chunk<A: Isa>(
             None => next_host_call_at_or_after[k + 1],
         };
     }
-    let mut e: Emitter<A> = Emitter::new(tape, bundles, *layout, live, &hot);
+    let has_host_call = next_host_call_at_or_after[0] != u32::MAX;
+    let mut e: Emitter<A> = Emitter::new(tape, bundles, gather_areas, *layout, live, &hot);
     let count = |f: fn(&Op) -> bool| ops.iter().filter(|op| f(op)).count();
     e.calls = Vec::with_capacity(count(|op| {
         matches!(op, Op::Call { .. } | Op::CallProlog { .. })
@@ -1825,7 +2086,6 @@ fn emit_chunk<A: Isa>(
         matches!(op, Op::Gemv { .. } | Op::Gemm { .. }) && !inline_product(op)
     }));
     e.sums = Vec::with_capacity(count(|op| matches!(op, Op::Sums { .. })));
-    e.isa.prologue();
     for (k, i) in range.clone().enumerate() {
         e.pos = i as u32;
         e.next_host_call = next_host_call_at_or_after[k];
@@ -1834,13 +2094,15 @@ fn emit_chunk<A: Isa>(
     // https://github.com/milanofthe/rsdag/issues/240
     e.pos = range.end as u32;
     e.flush();
-    e.isa.epilogue();
+    let (bytes, batch_off) = e.isa.finish(with_batch)?;
     Ok(Emitted {
         calls: std::mem::take(&mut e.calls),
         kernels: std::mem::take(&mut e.kernels),
         sums: std::mem::take(&mut e.sums),
         tables: std::mem::take(&mut e.tables),
-        bytes: e.isa.finish()?,
+        bytes,
+        batch_off,
+        has_host_call,
     })
 }
 
@@ -2003,6 +2265,75 @@ impl rsdag_tape::Program for NativeTape {
     fn cost(&self) -> rspool::Work<'_> {
         rspool::Work::of(self.n_ops as f64, &NATIVE_REGION_OP_RATE)
     }
+    fn widest_block(&self) -> usize {
+        self.many_widest
+    }
+    fn eval_many_into(&self, inputs: &[f64], stride: usize, work: &mut [f64], out: &mut [f64]) {
+        if stride == 0 || self.n_out == 0 {
+            return;
+        }
+        let n = inputs.len() / stride;
+        assert_eq!(
+            out.len() / self.n_out,
+            n,
+            "one output vector per input vector"
+        );
+        if n == 0 {
+            return;
+        }
+        let mut g0 = 0;
+        if n >= 2 && self.many_widest > 1 {
+            let lanes = self.many_lanes.get_or_init(|| match &self.many_source {
+                Some((src, opts)) => match src.lock().unwrap().take() {
+                    Some(tape) => LaneSet::compile(&tape, opts, self.n_out, true),
+                    None => LaneSet::empty(),
+                },
+                None => LaneSet::empty(),
+            });
+            let at = Instances::first(n, stride, 0);
+            g0 = lanes.run_lanes_first(Phase::Whole, n, |lc, r| {
+                lanes.run_lanes(
+                    lc,
+                    Phase::Whole,
+                    inputs,
+                    &at,
+                    r,
+                    self.state_len,
+                    self.n_out,
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    Some(&mut *out),
+                )
+            });
+        }
+        let rem = n - g0;
+        if rem == 0 {
+            return;
+        }
+        if let Some((batch_fn, has_host_call)) = self.batch_whole {
+            if stride >= self.layout.n_inputs {
+                self.run_batch_whole(
+                    batch_fn,
+                    has_host_call,
+                    &inputs[g0 * stride..n * stride],
+                    stride,
+                    work,
+                    &mut out[g0 * self.n_out..n * self.n_out],
+                    rem,
+                );
+                return;
+            }
+        }
+        for g in g0..n {
+            self.eval_into(
+                &inputs[g * stride..(g + 1) * stride],
+                work,
+                &mut out[g * self.n_out..(g + 1) * self.n_out],
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2073,8 +2404,8 @@ mod tests {
 
     fn check<A: Isa>() {
         let t = tape_exp_and_ln_of_each_input();
-        let code =
-            NativeTape::compile_isa::<A>(&t, &Options::default(), &[], 0).expect("native code");
+        let code = NativeTape::compile_isa::<A>(&t, &Options::default(), &[], 0, false)
+            .expect("native code");
         let l = A::LANES;
         let mut work = vec![0.0; code.layout.total];
         let mut ins = vec![0.0; N * l];
@@ -2128,8 +2459,8 @@ mod tests {
         };
         let roots = [g.floor(x)];
         let t = Tape::compile(&g, &roots, &[s], &rsdag_tape::Cache::new());
-        let code =
-            NativeTape::compile_isa::<X64<2>>(&t, &Options::default(), &[], 0).expect("lanes");
+        let code = NativeTape::compile_isa::<X64<2>>(&t, &Options::default(), &[], 0, false)
+            .expect("lanes");
         let total = code.layout.total;
         let mark = f64::from_bits(0x7FF8_0000_DEAD_BEEF);
         let mut work = vec![mark; total + 8];

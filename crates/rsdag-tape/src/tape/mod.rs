@@ -457,6 +457,67 @@ struct CallFootprint {
     ops: u64,
 }
 
+fn has_overlap(intervals: &std::collections::BTreeMap<u32, u32>, a: u32, b: u32) -> bool {
+    a < b
+        && intervals
+            .range(..b)
+            .next_back()
+            .is_some_and(|(_, &hi)| hi > a)
+}
+
+fn insert_interval(intervals: &mut std::collections::BTreeMap<u32, u32>, mut a: u32, mut b: u32) {
+    if a >= b {
+        return;
+    }
+    if let Some((&lo, &hi)) = intervals.range(..=a).next_back() {
+        if hi >= a {
+            a = lo;
+            b = b.max(hi);
+            intervals.remove(&lo);
+        }
+    }
+    while let Some((&lo, &hi)) = intervals.range(a..=b).next() {
+        b = b.max(hi);
+        intervals.remove(&lo);
+    }
+    intervals.insert(a, b);
+}
+
+fn compute_call_contiguous(ops: &[Op], pool: &[u32]) -> Vec<(u32, calls::Contiguous)> {
+    let mut out = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let found = match *op {
+            Op::Call {
+                start,
+                n_groups,
+                n_args,
+                n_in,
+                reads,
+                ..
+            } if reads == ALL_ARGS => operands(pool, start, n_groups, n_in).contiguous(
+                n_groups as usize,
+                n_args as usize,
+                None,
+            ),
+            Op::CallProlog {
+                start,
+                n_groups,
+                n_pure,
+                ..
+            } => operands(pool, start, n_groups, n_pure).contiguous(
+                n_groups as usize,
+                n_pure as usize,
+                None,
+            ),
+            _ => None,
+        };
+        if let Some(c) = found {
+            out.push((i as u32, c));
+        }
+    }
+    out
+}
+
 fn plan_stages(
     ops: &[Op],
     dst: &[u32],
@@ -464,6 +525,7 @@ fn plan_stages(
     bundles: &[Bundle],
     prolog_ops: usize,
 ) -> Vec<Stage> {
+    use std::collections::BTreeMap;
     let call = |i: usize| -> Option<CallFootprint> {
         let d = dst[i];
         let slots = |start: u32, n_groups: u32, n_in: u32| {
@@ -473,7 +535,7 @@ fn plan_stages(
                 .map(|&k| (k, k + 1))
                 .collect::<Vec<_>>()
         };
-        let (bundle, mut reads, width, ng) = match ops[i] {
+        let (bundle, reads, width, ng) = match ops[i] {
             Op::Call {
                 bundle,
                 start,
@@ -510,7 +572,6 @@ fn plan_stages(
         if bundles[bundle as usize].ordered() {
             return None;
         }
-        reads.sort_unstable();
         let per = call_ops(&bundles[bundle as usize], &ops[i]);
         Some(CallFootprint {
             slot_ranges_read: reads,
@@ -519,7 +580,6 @@ fn plan_stages(
             ops: ng as u64 * per,
         })
     };
-    let overlaps = |a: (u32, u32), b: (u32, u32)| a.0 < b.1 && b.0 < a.1;
     let mut stages = Vec::new();
     let mut i = 0;
     while i < ops.len() {
@@ -532,7 +592,16 @@ fn plan_stages(
         } else {
             ops.len()
         };
-        let (mut reads, mut writes) = (first.slot_ranges_read, vec![first.slot_range_written]);
+        let mut reads: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut writes: BTreeMap<u32, u32> = BTreeMap::new();
+        for &(a, b) in &first.slot_ranges_read {
+            insert_interval(&mut reads, a, b);
+        }
+        insert_interval(
+            &mut writes,
+            first.slot_range_written.0,
+            first.slot_range_written.1,
+        );
         let (mut instances, mut work) = (first.instances, first.ops);
         let mut hi = i + 1;
         while hi < phase_end {
@@ -545,14 +614,16 @@ fn plan_stages(
             else {
                 break;
             };
-            let clash = r.iter().any(|&a| writes.iter().any(|&b| overlaps(a, b)))
-                || writes.iter().any(|&b| overlaps(w, b))
-                || reads.iter().any(|&a| overlaps(a, w));
+            let clash = r.iter().any(|&(a, b)| has_overlap(&writes, a, b))
+                || has_overlap(&writes, w.0, w.1)
+                || has_overlap(&reads, w.0, w.1);
             if clash {
                 break;
             }
-            reads.extend(r);
-            writes.push(w);
+            for &(a, b) in &r {
+                insert_interval(&mut reads, a, b);
+            }
+            insert_interval(&mut writes, w.0, w.1);
             instances += ng;
             work += o;
             hi += 1;
@@ -570,7 +641,26 @@ fn plan_stages(
     stages
 }
 
+/// Build a compressed sparse row (CSR) table over `0..len` from two passes
+/// of `each`, which invokes its callback with `(row, value)` pairs.
+/// Returns `(values, row_start)` with `row_start.len() == len + 1`.
+pub fn csr(len: usize, each: impl Fn(&mut dyn FnMut(u32, u32))) -> (Vec<u32>, Vec<u32>) {
+    let mut start = vec![0u32; len + 1];
+    each(&mut |row, _| start[row as usize + 1] += 1);
+    for r in 0..len {
+        start[r + 1] += start[r];
+    }
+    let mut fill = start.clone();
+    let mut values = vec![0u32; start[len] as usize];
+    each(&mut |row, val| {
+        values[fill[row as usize] as usize] = val;
+        fill[row as usize] += 1;
+    });
+    (values, start)
+}
+
 /// A compiled evaluator for a set of expression roots.
+#[derive(Clone)]
 pub struct Tape {
     ops: Vec<Op>,
     interp: Interp,
@@ -587,6 +677,7 @@ pub struct Tape {
     n_inputs: usize,
     stages: Vec<Stage>,
     regions: Vec<Region>,
+    call_contiguous: Vec<(u32, calls::Contiguous)>,
 }
 
 /// A compiled program as a solver drives it, whichever backend runs it:
@@ -1091,65 +1182,10 @@ impl Tape {
                     unsafe { calls::run_call(&c, slots, gather, inputs, 0..c.n_groups, lent) };
                 }
                 Op::Gemv { a, x, m, n, acc } => {
-                    let (m, n) = (m as usize, n as usize);
-                    let mut at = 0usize;
-                    let pool = &self.arg_pool;
-                    let ra = place_operand(inputs, work, scratch, pool, a, m * n, &mut at);
-                    let rx = place_operand(inputs, work, scratch, pool, x, n, &mut at);
-                    let rc = acc.map(|f| {
-                        let c =
-                            f.c.map(|c| place_operand(inputs, work, scratch, pool, c, m, &mut at));
-                        (c, f.codes)
-                    });
-                    let base = work.as_mut_ptr();
-                    let av: &[f64] = dense_slice(inputs, base, scratch, ra, m * n);
-                    let xv: &[f64] = dense_slice(inputs, base, scratch, rx, n);
-                    let reads = [
-                        Some((ra, m * n)),
-                        Some((rx, n)),
-                        rc.and_then(|(c, _)| c.map(|c| (c, m))),
-                    ];
-                    let out = unsafe { out_block(base, work.len(), d, m, &reads) };
-                    match rc {
-                        None => rsdag_graph::semantics::gemv(av, xv, m, n, out),
-                        Some((rc, codes)) => {
-                            let cv: Option<&[f64]> =
-                                rc.map(|rc| dense_slice(inputs, base, scratch, rc, m));
-                            let codes = &self.arg_pool[codes as usize..codes as usize + m];
-                            rsdag_graph::semantics::gemv_fold(av, xv, m, n, cv, codes, out);
-                        }
-                    }
+                    self.run_product(inputs, work, scratch, d, a, x, (m, None, n), acc);
                 }
                 Op::Gemm { a, b, m, k, n, acc } => {
-                    let (m, k, n) = (m as usize, k as usize, n as usize);
-                    let mut at = 0usize;
-                    let pool = &self.arg_pool;
-                    let ra = place_operand(inputs, work, scratch, pool, a, m * k, &mut at);
-                    let rb = place_operand(inputs, work, scratch, pool, b, n * k, &mut at);
-                    let rc = acc.map(|f| {
-                        let c = f
-                            .c
-                            .map(|c| place_operand(inputs, work, scratch, pool, c, m * n, &mut at));
-                        (c, f.codes)
-                    });
-                    let base = work.as_mut_ptr();
-                    let av: &[f64] = dense_slice(inputs, base, scratch, ra, m * k);
-                    let bv: &[f64] = dense_slice(inputs, base, scratch, rb, n * k);
-                    let reads = [
-                        Some((ra, m * k)),
-                        Some((rb, n * k)),
-                        rc.and_then(|(c, _)| c.map(|c| (c, m * n))),
-                    ];
-                    let out = unsafe { out_block(base, work.len(), d, m * n, &reads) };
-                    match rc {
-                        None => rsdag_graph::semantics::gemm(av, bv, m, k, n, out),
-                        Some((rc, codes)) => {
-                            let cv: Option<&[f64]> =
-                                rc.map(|rc| dense_slice(inputs, base, scratch, rc, m * n));
-                            let codes = &self.arg_pool[codes as usize..codes as usize + m * n];
-                            rsdag_graph::semantics::gemm_fold(av, bv, m, k, n, cv, codes, out);
-                        }
-                    }
+                    self.run_product(inputs, work, scratch, d, a, b, (m, Some(k), n), acc);
                 }
                 Op::Sums { start, counts, n } => {
                     let counts = self.pool(counts, n + 1);
@@ -1161,6 +1197,57 @@ impl Tape {
                 _ => unreachable!("not a kernel"),
             }
             i += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_product(
+        &self,
+        inputs: &[f64],
+        work: &mut [f64],
+        scratch: &mut [f64],
+        d: usize,
+        a: Src,
+        b: Src,
+        (m, k, n): (u32, Option<u32>, u32),
+        acc: Option<Accum>,
+    ) {
+        let (m, n) = (m as usize, n as usize);
+        let (a_len, b_len, out_len) = match k {
+            None => (m * n, n, m),
+            Some(k) => (m * k as usize, n * k as usize, m * n),
+        };
+        let mut at = 0usize;
+        let pool = &self.arg_pool;
+        let ra = place_operand(inputs, work, scratch, pool, a, a_len, &mut at);
+        let rb = place_operand(inputs, work, scratch, pool, b, b_len, &mut at);
+        let rc = acc.map(|f| {
+            let c =
+                f.c.map(|c| place_operand(inputs, work, scratch, pool, c, out_len, &mut at));
+            (c, f.codes)
+        });
+        let base = work.as_mut_ptr();
+        let av: &[f64] = dense_slice(inputs, base, scratch, ra, a_len);
+        let bv: &[f64] = dense_slice(inputs, base, scratch, rb, b_len);
+        let reads = [
+            Some((ra, a_len)),
+            Some((rb, b_len)),
+            rc.and_then(|(c, _)| c.map(|c| (c, out_len))),
+        ];
+        let out = unsafe { out_block(base, work.len(), d, out_len, &reads) };
+        match (k, rc) {
+            (None, None) => rsdag_graph::semantics::gemv(av, bv, m, n, out),
+            (None, Some((rc, codes))) => {
+                let cv = rc.map(|rc| dense_slice(inputs, base, scratch, rc, out_len));
+                let codes = &self.arg_pool[codes as usize..codes as usize + out_len];
+                rsdag_graph::semantics::gemv_fold(av, bv, m, n, cv, codes, out);
+            }
+            (Some(k), None) => rsdag_graph::semantics::gemm(av, bv, m, k as usize, n, out),
+            (Some(k), Some((rc, codes))) => {
+                let cv = rc.map(|rc| dense_slice(inputs, base, scratch, rc, out_len));
+                let codes = &self.arg_pool[codes as usize..codes as usize + out_len];
+                rsdag_graph::semantics::gemm_fold(av, bv, m, k as usize, n, cv, codes, out);
+            }
         }
     }
 
@@ -1178,7 +1265,7 @@ impl Tape {
         live: L,
     ) -> usize {
         use rsdag_graph::semantics::{
-            binary_f64, cmp_bool, dot_slice, powi_f64, reduce_slice, unary_f64, unary_is_arithmetic,
+            binary_f64, dot_slice, reduce_slice, unary_f64, unary_is_arithmetic,
         };
         use std::array::from_fn;
         // SAFETY: `Interp::new` checked every operand against the slots and
@@ -1220,10 +1307,49 @@ impl Tape {
                     from_fn(|l| a[l] / b[l])
                 }
                 Code::Neg => get(x.a).map(|a| -a),
-                Code::Powi => get(x.a).map(|a| powi_f64(a, x.b as i32)),
+                Code::Powi => {
+                    let n = x.b as i32;
+                    let mut e = n.unsigned_abs();
+                    let mut base = get(x.a);
+                    let mut acc: Option<[f64; B]> = None;
+                    while e > 0 {
+                        if e & 1 == 1 {
+                            acc = Some(match acc {
+                                None => base,
+                                Some(a) => from_fn(|l| a[l] * base[l]),
+                            });
+                        }
+                        e >>= 1;
+                        if e > 0 {
+                            base = from_fn(|l| base[l] * base[l]);
+                        }
+                    }
+                    let r = acc.unwrap_or([1.0; B]);
+                    if n < 0 {
+                        from_fn(|l| 1.0 / r[l])
+                    } else {
+                        r
+                    }
+                }
                 // https://github.com/milanofthe/rsdag/issues/241
                 Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
                 Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
+                Code::Unary(UnaryOp::Sqrt) => {
+                    get(x.a).map(|a| if a <= 0.0 { 0.0 } else { a.sqrt() })
+                }
+                Code::Unary(UnaryOp::Abs) => get(x.a).map(f64::abs),
+                Code::Unary(UnaryOp::Floor) => get(x.a).map(f64::floor),
+                Code::Unary(UnaryOp::Ceil) => get(x.a).map(f64::ceil),
+                Code::Unary(UnaryOp::Trunc) => get(x.a).map(f64::trunc),
+                Code::Unary(UnaryOp::Sign) => get(x.a).map(|a| {
+                    if a > 0.0 {
+                        1.0
+                    } else if a < 0.0 {
+                        -1.0
+                    } else {
+                        a
+                    }
+                }),
                 Code::Unary(f) if L::ALL || unary_is_arithmetic(f) => {
                     get(x.a).map(|a| unary_f64(f, a))
                 }
@@ -1237,7 +1363,15 @@ impl Tape {
                 }
                 Code::Cmp(f) => {
                     let (a, b) = (get(x.a), get(x.b));
-                    from_fn(|l| if cmp_bool(f, a[l], b[l]) { 1.0 } else { 0.0 })
+                    let flag = |cond: bool| if cond { 1.0 } else { 0.0 };
+                    match f {
+                        CmpOp::Gt => from_fn(|l| flag(a[l] > b[l])),
+                        CmpOp::Ge => from_fn(|l| flag(a[l] >= b[l])),
+                        CmpOp::Lt => from_fn(|l| flag(a[l] < b[l])),
+                        CmpOp::Le => from_fn(|l| flag(a[l] <= b[l])),
+                        CmpOp::Eq => from_fn(|l| flag(a[l] == b[l])),
+                        CmpOp::Ne => from_fn(|l| flag(a[l] != b[l])),
+                    }
                 }
                 Code::Select => {
                     let (c, t, e) = (get(x.a), get(x.b), get(x.c));
@@ -1280,6 +1414,19 @@ impl Tape {
     /// [`eval_into`](Program::eval_into) computes them, bit for bit, in blocks
     /// of instances side by side.
     pub fn eval_batch(&self, args: &[f64], out: &mut [f64], n_out: usize, at: &Instances) {
+        if self.widest_block() <= 1 && n_out == self.out_len() {
+            let na = at.n_args;
+            rsdag_graph::scratch::with_len(self.work_len(), 0.0, |work| {
+                for g in at.iter() {
+                    self.eval_into(
+                        &args[g * na..(g + 1) * na],
+                        work,
+                        &mut out[g * n_out..(g + 1) * n_out],
+                    );
+                }
+            });
+            return;
+        }
         self.outputs_batch::<false>(0..self.ops.len(), args, None, out, n_out, at);
     }
 
@@ -1384,20 +1531,47 @@ impl Tape {
         mut drain: impl FnMut(usize, &Lane),
     ) {
         use crate::constants::{LANES_MID, LANES_NARROW, LANES_PAIR, LANES_WIDE};
-        let mut k = 0;
-        while k < n {
-            let (r, f, d) = (ops.clone(), &fill, &mut drain);
-            k += match n - k {
-                _ if self.interp.has_kernel => self.block::<1, BOUND>(k, 1, r, f, d),
-                left if left > LANES_MID => {
-                    self.block::<LANES_WIDE, BOUND>(k, left.min(LANES_WIDE), r, f, d)
-                }
-                left if left > LANES_NARROW => self.block::<LANES_MID, BOUND>(k, left, r, f, d),
-                left if left > LANES_PAIR => self.block::<LANES_NARROW, BOUND>(k, left, r, f, d),
-                left if left > 1 => self.block::<LANES_PAIR, BOUND>(k, left, r, f, d),
-                _ => self.block::<1, BOUND>(k, 1, r, f, d),
-            };
+        if n == 0 {
+            return;
         }
+        let widest = if self.interp.has_kernel {
+            1
+        } else if n > LANES_MID {
+            LANES_WIDE
+        } else if n > LANES_NARROW {
+            LANES_MID
+        } else if n > LANES_PAIR {
+            LANES_NARROW
+        } else if n > 1 {
+            LANES_PAIR
+        } else {
+            1
+        };
+        let single_len = self.work_len() + self.n_inputs.max(self.interp.inputs_read_len);
+        let buf_len = match widest {
+            1 => single_len,
+            b => ((self.n_work + self.interp.inputs_read_len) * b + self.max_args).max(single_len),
+        };
+        rsdag_graph::scratch::with_len(buf_len, 0.0, |buf| {
+            let mut k = 0;
+            while k < n {
+                let (r, f, d) = (ops.clone(), &fill, &mut drain);
+                k += match n - k {
+                    _ if self.interp.has_kernel => self.block::<1, BOUND>(buf, k, 1, r, f, d),
+                    left if left > LANES_MID => {
+                        self.block::<LANES_WIDE, BOUND>(buf, k, left.min(LANES_WIDE), r, f, d)
+                    }
+                    left if left > LANES_NARROW => {
+                        self.block::<LANES_MID, BOUND>(buf, k, left, r, f, d)
+                    }
+                    left if left > LANES_PAIR => {
+                        self.block::<LANES_NARROW, BOUND>(buf, k, left, r, f, d)
+                    }
+                    left if left > 1 => self.block::<LANES_PAIR, BOUND>(buf, k, left, r, f, d),
+                    _ => self.block::<1, BOUND>(buf, k, 1, r, f, d),
+                };
+            }
+        });
     }
 
     #[inline(never)]
@@ -1410,6 +1584,7 @@ impl Tape {
 
     fn block<const B: usize, const BOUND: bool>(
         &self,
+        buf: &mut [f64],
         k0: usize,
         live: usize,
         ops: std::ops::Range<usize>,
@@ -1427,62 +1602,60 @@ impl Tape {
                 self.interp.inputs_read_len * B,
             ),
         };
-        rsdag_graph::scratch::with_len(n_slots + n_inputs, 0.0, |buf| {
-            let (slots, inputs) = buf.split_at_mut(n_slots);
-            let bounded = BOUND && live < B;
-            for l in 0..if bounded { live } else { B } {
-                let mut lane = Lane {
+        let (slots, inputs) = buf[..n_slots + n_inputs].split_at_mut(n_slots);
+        let bounded = BOUND && live < B;
+        for l in 0..if bounded { live } else { B } {
+            let mut lane = Lane {
+                slots,
+                inputs,
+                l,
+                b: B,
+            };
+            let instance_or_last_for_spare_lane = l.min(live - 1);
+            fill(k0 + instance_or_last_for_spare_lane, &mut lane);
+        }
+        if bounded {
+            Self::spread_last_lane::<B>(live, inputs);
+        }
+        if B == 1 {
+            self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
+        } else {
+            let (slots, scratch) = slots.split_at_mut(self.n_work * B);
+            // SAFETY: the buffers hold `B` lanes of the slots and of
+            // the inputs up to `inputs_read_len`; the tape has no kernel.
+            unsafe {
+                let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
+                match bounded {
+                    false => self.lanes::<NoTrace, B, AllLanes>(
+                        ops,
+                        p,
+                        i,
+                        scratch,
+                        &mut NoTrace,
+                        AllLanes,
+                    ),
+                    true => self.lanes::<NoTrace, B, FirstLanes>(
+                        ops,
+                        p,
+                        i,
+                        scratch,
+                        &mut NoTrace,
+                        FirstLanes(live),
+                    ),
+                }
+            };
+        }
+        for l in 0..live {
+            drain(
+                k0 + l,
+                &Lane {
                     slots,
                     inputs,
                     l,
                     b: B,
-                };
-                let instance_or_last_for_spare_lane = l.min(live - 1);
-                fill(k0 + instance_or_last_for_spare_lane, &mut lane);
-            }
-            if bounded {
-                Self::spread_last_lane::<B>(live, inputs);
-            }
-            if B == 1 {
-                self.run_range(inputs, slots, ops.start, ops.end, &mut NoTrace);
-            } else {
-                let (slots, scratch) = slots.split_at_mut(self.n_work * B);
-                // SAFETY: the buffers hold `B` lanes of the slots and of
-                // the inputs up to `inputs_read_len`; the tape has no kernel.
-                unsafe {
-                    let (p, i) = (slots.as_mut_ptr(), inputs.as_ptr());
-                    match bounded {
-                        false => self.lanes::<NoTrace, B, AllLanes>(
-                            ops,
-                            p,
-                            i,
-                            scratch,
-                            &mut NoTrace,
-                            AllLanes,
-                        ),
-                        true => self.lanes::<NoTrace, B, FirstLanes>(
-                            ops,
-                            p,
-                            i,
-                            scratch,
-                            &mut NoTrace,
-                            FirstLanes(live),
-                        ),
-                    }
-                };
-            }
-            for l in 0..live {
-                drain(
-                    k0 + l,
-                    &Lane {
-                        slots,
-                        inputs,
-                        l,
-                        b: B,
-                    },
-                );
-            }
-        });
+                },
+            );
+        }
         live
     }
 
@@ -1531,6 +1704,11 @@ impl Tape {
             _ => panic!("op {i} is not a call"),
         };
         let b = &self.bundles[bundle as usize];
+        let contiguous = self
+            .call_contiguous
+            .binary_search_by_key(&(i as u32), |&(op, _)| op)
+            .ok()
+            .map(|k| self.call_contiguous[k].1);
         calls::Call {
             bundle: &**b,
             phase,
@@ -1538,7 +1716,7 @@ impl Tape {
             n_args: n_args as usize,
             n_out: n_out as usize,
             operands: self.operands(start, n_groups, n_in),
-            gathered: None,
+            contiguous,
             places,
             out: self.dst[i] as usize,
             state: state as usize,
@@ -1818,6 +1996,7 @@ pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f
 /// or what the terms read while this runs.
 pub unsafe fn sums(terms: &[u32], counts: &[u32], dst: usize, slots: Shared, inputs: &[f64]) {
     let n = counts.len().saturating_sub(1);
+    assert!(dst + n <= slots.len(), "sums destination past the slots");
     let value = |k: u32| match input_index(k) {
         Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
         None => unsafe { slots.get(k as usize) },

@@ -6,64 +6,19 @@
 //! derivatives.
 
 mod common;
-use common::{same, sym, Circuit};
+use common::{choice_device, choice_tape, same, Circuit};
 
 use rsdag_tape::Program;
 
-use rsdag_graph::{CmpOp, ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, F64};
-use rsdag_tape::variant::VariantPolicy;
-use rsdag_tape::{BodyBackend, ChoicePolicy, Tape};
-
-const REGIONS: usize = 24;
-const UPPER_REGIONS: usize = 20;
-
-fn device(g: &mut Graph<F64>) -> FuncId {
-    let (v, vs) = sym(g, "dev.v");
-    let (p, ps) = sym(g, "dev.p");
-    let mut y = g.zero();
-    for k in 0..REGIONS {
-        let th = match k {
-            0..UPPER_REGIONS => 1.0 + 0.1 * k as f64,
-            _ => 0.78 + 0.02 * (k - UPPER_REGIONS) as f64,
-        };
-        let th = g.konst_f64(th);
-        let c = g.cmp(CmpOp::Gt, v, th);
-        let mut heavy = g.mul(v, p);
-        for i in 0..4 {
-            let t = g.tanh(heavy);
-            let w = g.konst_f64(0.9 + 0.01 * (k + i) as f64);
-            heavy = g.mul(w, t);
-        }
-        let kk = g.konst_f64(0.5 + 0.1 * k as f64);
-        let light = g.mul(kk, v);
-        let s = g.select(c, heavy, light);
-        y = g.add(y, s);
-    }
-    let vv = g.mul(v, v);
-    let o1 = g.mul(vv, p);
-    let mut s = Scope::new(g, "dev");
-    s.param(vs, ParamRole::State { id: 0 });
-    s.param(ps, ParamRole::Param);
-    s.close([(y, OutputRole::Plain), (o1, OutputRole::Plain)])
-}
+use rsdag_graph::ExprId;
+use rsdag_tape::Tape;
 
 fn circuit(n: usize) -> Circuit {
-    common::circuit(n, device, &["p"])
+    common::circuit(n, |g| choice_device(g, false), &["p"])
 }
 
 fn tape(c: &Circuit, specialize_over_choices: bool) -> Tape {
-    let mut t = Tape::compile_split(&c.g, &c.roots, &c.syms, &c.pure, &rsdag_tape::Cache::new());
-    t.with_backend(&BodyBackend {
-        variants: Some(VariantPolicy {
-            choices: ChoicePolicy {
-                enabled: specialize_over_choices,
-                ..ChoicePolicy::default()
-            },
-            ..VariantPolicy::default()
-        }),
-        ..BodyBackend::default()
-    });
-    t
+    choice_tape(c, specialize_over_choices)
 }
 
 fn spec_counts(f: impl FnOnce()) -> Option<[u64; 2]> {
