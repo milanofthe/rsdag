@@ -30,7 +30,6 @@ use crate::constants::FINITE_DIFFERENCE_STEP;
 
 struct Raised(PyErr);
 
-/// `f()`, with an exception that a callable raised during it as the error.
 pub(crate) fn raising<R>(f: impl FnOnce() -> PyResult<R>) -> PyResult<R> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => r,
@@ -221,9 +220,6 @@ impl ExternBundle for NoSecondDerivative {
 static NO_SECOND_DERIVATIVE: LazyLock<Arc<dyn ExternBundle>> =
     LazyLock::new(|| Arc::new(NoSecondDerivative));
 
-/// The extern function of `func` in `g`: `n_in` arguments, `n_out` outputs,
-/// and the derivatives of the outputs by the arguments from `jacobian`, or
-/// from central differences of `func` without one.
 pub(crate) fn define(
     g: &mut Graph<F64>,
     func: &Bound<'_, PyAny>,
@@ -280,8 +276,6 @@ pub(crate) fn define(
     Ok(f)
 }
 
-/// Whether `roots`, or a function they call, read the second derivative of
-/// an extern function.
 pub(crate) fn reads_a_second_derivative(g: &Graph<F64>, roots: &[ExprId]) -> bool {
     let unavailable = Arc::as_ptr(&NO_SECOND_DERIVATIVE) as *const ();
     let mut seen = std::collections::HashSet::new();

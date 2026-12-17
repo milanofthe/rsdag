@@ -838,9 +838,6 @@ fn calls_of(g: &Shared, f: FuncId, n_out: usize, args: &[ExprId]) -> Vec<Tracer>
     calls.into_iter().map(tracer).collect()
 }
 
-/// The graph and the expressions of the `n_in` arguments of a call, each a
-/// tracer or a number: the graph of the tracers, which is `scope` where it
-/// is given.
 fn call_arguments(
     args: &Bound<'_, PyTuple>,
     n_in: usize,
