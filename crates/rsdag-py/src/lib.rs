@@ -476,6 +476,13 @@ impl Tracer {
         let id = self.g.graph.borrow_mut().select(c, self.id, o);
         Ok(self.wrap(id))
     }
+    /// The index of the expression in the graph of its scope. The graph holds
+    /// every expression once, so two tracers of one scope have the same index
+    /// exactly if they are the same expression.
+    #[getter]
+    pub fn id(&self) -> u32 {
+        self.id.0
+    }
     /// The expression as text.
     pub fn expr(&self) -> String {
         rsdag_graph::to_string(&self.g.graph.borrow(), self.id)
