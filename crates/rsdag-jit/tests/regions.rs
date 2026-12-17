@@ -87,7 +87,6 @@ fn the_pieces_of_a_region_share_no_slot_one_of_them_writes() {
                             | Op::CallProlog { .. }
                             | Op::Gemv { .. }
                             | Op::Gemm { .. }
-                            | Op::Solve { .. }
                             | Op::Reduce(ReduceOp::Min | ReduceOp::Max, ..)
                     ),
                     "op {i} is no op of a region"

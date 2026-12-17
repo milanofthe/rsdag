@@ -547,12 +547,6 @@ pub enum Node {
     /// [`crate::Graph::args`]). The fused form of a sum of pairwise
     /// products (matrix-vector rows).
     Dot(ArgList),
-    /// Component `i` of `x` solving the dense system `A x = b`, the list
-    /// being `A` row-major (`n * n`) followed by `b` (`n`), with `n` from
-    /// the length. The `n` components share the list and evaluate as one
-    /// pivoting kernel (see [`crate::semantics::solve`]); the graph
-    /// differentiates through it by the identities of the inverse.
-    Solve(ArgList, u32),
     /// A call: output `OutputId` of a function (see [`crate::func`]) applied
     /// to the argument list. One compact model instantiated many times is one
     /// function and many calls; differentiation references the function's
@@ -596,7 +590,7 @@ impl Node {
                     n: buf.len() as u8,
                 }
             }
-            Node::Reduce(_, l) | Node::Dot(l) | Node::Call(_, l) | Node::Solve(l, _) => {
+            Node::Reduce(_, l) | Node::Dot(l) | Node::Call(_, l) => {
                 Operands::Slice(&pool[l.start as usize..(l.start + l.len) as usize])
             }
             Node::Scatter(..) => unreachable!("a scatter's operands are its graph's to resolve"),
@@ -616,7 +610,6 @@ impl Node {
             Node::Select(..) => Node::Select(ops[0], ops[1], ops[2]),
             Node::Reduce(op, _) => Node::Reduce(op, list),
             Node::Dot(_) => Node::Dot(list),
-            Node::Solve(_, i) => Node::Solve(list, i),
             Node::Call(o, _) => Node::Call(o, list),
             Node::Scatter(..) => self,
         }
@@ -624,10 +617,7 @@ impl Node {
 
     #[inline]
     pub(crate) fn is_variadic(&self) -> bool {
-        matches!(
-            self,
-            Node::Reduce(..) | Node::Dot(_) | Node::Solve(..) | Node::Call(..)
-        )
+        matches!(self, Node::Reduce(..) | Node::Dot(_) | Node::Call(..))
     }
 }
 
@@ -673,7 +663,6 @@ pub(crate) mod shape {
         Select,
         Reduce,
         Dot,
-        Solve,
         Call,
         Scatter,
     }

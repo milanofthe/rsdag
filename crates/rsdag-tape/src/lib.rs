@@ -18,7 +18,6 @@ pub mod adaptive;
 pub mod choices;
 pub mod constants;
 pub mod eval;
-pub mod root;
 pub mod tape;
 pub mod variant;
 

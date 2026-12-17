@@ -11,8 +11,7 @@
 use crate::constants::{
     DIGAMMA_COEFFS, EXP_INV_LN2_N, EXP_LN2_HI_N, EXP_LN2_LO_N, EXP_POLY, EXP_SCALE_BIAS, EXP_TABLE,
     EXP_TABLE_BITS, EXP_UNDERFLOW, F64_EXP_BIAS, F64_FRAC_BITS, LN_LN2_HI, LN_LN2_LO, LN_OFF,
-    LN_POLY, LN_TABLE, LN_TABLE_BITS, LU_PANEL_LARGE, LU_PANEL_SMALL, LU_PANEL_SWITCH,
-    LU_TRAILING_ROWS, LU_UNBLOCKED_MAX, MAGIC, POLYGAMMA_SHIFT, TRIGAMMA_COEFFS,
+    LN_POLY, LN_TABLE, LN_TABLE_BITS, MAGIC, POLYGAMMA_SHIFT, TRIGAMMA_COEFFS,
 };
 use crate::node::{BinOp, CmpOp, Elementary, ReduceOp, UnaryOp};
 
@@ -589,100 +588,6 @@ pub(crate) fn fold_in_place(codes: &[u32], c: Option<&[f64]>, out: &mut [f64]) {
         };
         out[i] = f.fold(acc, out[i]);
     }
-}
-
-/// `x` with `A x = b` for the `n` by `n` matrix `a` (row-major): Gaussian
-/// elimination with partial pivoting (the first row of the largest
-/// magnitude), panel-blocked past [`crate::constants::LU_UNBLOCKED_MAX`]
-/// unknowns. The order of its operations is part of the contract.
-pub fn solve(a: &[f64], b: &[f64], n: usize, out: &mut [f64]) {
-    solve_many(a, b, n, 1, out)
-}
-
-/// [`solve`] for `k` right-hand sides at once: `b` holds `k` vectors of
-/// `n` back to back, `out` receives the `k` solutions the same way. One
-/// factorization serves every right-hand side; each solution is bit-identical
-/// to its own [`solve`] (the pivots depend on `a` alone, and every
-/// right-hand side column runs through the same updates in the same order).
-/// Allocates its scratch; [`solve_many_into`] takes it from the caller.
-pub fn solve_many(a: &[f64], b: &[f64], n: usize, k: usize, out: &mut [f64]) {
-    let mut scratch = vec![0.0; solve_scratch_len(n, k)];
-    solve_many_into(a, b, n, k, out, &mut scratch)
-}
-
-/// [`solve_many`] over a `scratch` of at least [`solve_scratch_len`]
-/// values, allocating nothing.
-pub fn solve_many_into(
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-    out: &mut [f64],
-    scratch: &mut [f64],
-) {
-    crate::simd::solve_many(a, b, n, k, out, &mut scratch[..solve_scratch_len(n, k)])
-}
-
-/// `count` independent systems of one shape: `a` holds their `n` by `n`
-/// matrices back to back, `b` their `k` right-hand sides each (as
-/// [`solve_many`] takes them), `out` their solutions the same way. Each
-/// solution is bit-identical to its system's own [`solve_many_into`]; the
-/// systems share the `scratch` of one.
-#[allow(clippy::too_many_arguments)]
-pub fn solve_batch_into(
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-    count: usize,
-    out: &mut [f64],
-    scratch: &mut [f64],
-) {
-    let scratch = &mut scratch[..solve_scratch_len(n, k)];
-    crate::simd::solve_batch(a, b, n, k, count, out, scratch)
-}
-
-pub(crate) fn lu_panel(n: usize) -> usize {
-    if n <= LU_UNBLOCKED_MAX {
-        0
-    } else if n < LU_PANEL_SWITCH {
-        LU_PANEL_SMALL
-    } else {
-        LU_PANEL_LARGE
-    }
-}
-
-/// The scratch a solve of `n` unknowns and `k` right-hand sides works in:
-/// the augmented matrix, and past [`crate::constants::LU_UNBLOCKED_MAX`]
-/// the panel's buffers for the trailing update.
-pub fn solve_scratch_len(n: usize, k: usize) -> usize {
-    let (w, nb) = (n + k, lu_panel(n));
-    n * w
-        + if nb > 0 {
-            nb * w + LU_TRAILING_ROWS * nb + LU_TRAILING_ROWS * w
-        } else {
-            0
-        }
-}
-
-pub(crate) fn solve_parts<'s>(
-    scratch: &'s mut [f64],
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-) -> [&'s mut [f64]; 4] {
-    let (w, nb) = (n + k, lu_panel(n));
-    let (m, rest) = scratch.split_at_mut(n * w);
-    for i in 0..n {
-        m[i * w..i * w + n].copy_from_slice(&a[i * n..(i + 1) * n]);
-        for c in 0..k {
-            m[i * w + n + c] = b[c * n + i];
-        }
-    }
-    let (ut, rest) = rest.split_at_mut(nb * w);
-    let (lrows, prod) = rest.split_at_mut(LU_TRAILING_ROWS * nb);
-    [m, ut, lrows, prod]
 }
 
 /// How a product kernel folds one of its entries `d` after the fold of

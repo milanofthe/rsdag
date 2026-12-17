@@ -622,10 +622,7 @@ impl NativeTape {
         let ops = tape.ops();
         let lanes = A::LANES;
         let kernel = |op: &Op| {
-            matches!(
-                op,
-                Op::Gemv { .. } | Op::Gemm { .. } | Op::Solve { .. } | Op::Sums { .. }
-            ) && !inline_product(op)
+            matches!(op, Op::Gemv { .. } | Op::Gemm { .. } | Op::Sums { .. }) && !inline_product(op)
         };
         if lanes > 1
             && ops
@@ -1354,16 +1351,6 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 &[(a, m * k), (b, n * k)],
                 acc,
             ),
-            Op::Solve { a, b, n, k, count } => {
-                let srcs = [(a, count * n * n), (b, count * n * k)];
-                self.kernel(
-                    i,
-                    host::KernelDesc::SOLVE_M_SYSTEMS_K_RHS,
-                    (count, k, n),
-                    &srcs,
-                    None,
-                )
-            }
             Op::Sums { start, counts, n } => {
                 let counts = t.pool(counts, n + 1);
                 let terms = t.pool(start, counts[n as usize]);
@@ -1567,7 +1554,6 @@ impl<'a, I: Isa> Emitter<'a, I> {
         self.kernels.push(desc);
         let ptr = &self.kernels[d] as *const host::KernelDesc as u64;
         let args = [
-            Arg::I(IArg::Layout),
             Arg::I(IArg::Imm(ptr)),
             Arg::I(IArg::WorkAddr(0)),
             Arg::I(IArg::InputAddr(0)),
@@ -1836,7 +1822,7 @@ fn emit_chunk<A: Isa>(
         matches!(op, Op::Call { .. } | Op::CallProlog { .. })
     }));
     e.kernels = Vec::with_capacity(count(|op| {
-        matches!(op, Op::Gemv { .. } | Op::Gemm { .. } | Op::Solve { .. }) && !inline_product(op)
+        matches!(op, Op::Gemv { .. } | Op::Gemm { .. }) && !inline_product(op)
     }));
     e.sums = Vec::with_capacity(count(|op| matches!(op, Op::Sums { .. })));
     e.isa.prologue();

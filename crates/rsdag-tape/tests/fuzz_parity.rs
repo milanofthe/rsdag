@@ -61,8 +61,8 @@ fn roundings(nodes: &[Node]) -> usize {
                 l.len().saturating_sub(1)
             }
             Node::Reduce(ReduceOp::Min | ReduceOp::Max, _) => 0,
-            Node::Call(..) | Node::Solve(..) | Node::Scatter(..) => {
-                unreachable!("the draw has no calls, solves or scatters")
+            Node::Call(..) | Node::Scatter(..) => {
+                unreachable!("the draw has no calls or scatters")
             }
         })
         .sum()

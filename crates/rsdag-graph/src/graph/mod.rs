@@ -6,7 +6,7 @@ use crate::field::{Field, F64};
 
 use crate::constants::POWF_AS_POWI_MAX;
 use crate::extern_fn::ExternBundle;
-use crate::func::{Body, FuncId, Function, Output, OutputId};
+use crate::func::{FuncId, Function, Output, OutputId};
 use crate::node::{
     ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, ScatterId,
     SymbolId, UnaryOp,
@@ -27,7 +27,7 @@ use crate::semantics::{binary_f64, unary_f64};
 /// operand pool that every variadic node windows into by [`ArgList`]. A node
 /// is interned by hashing 16 bytes; a constant is hashed once when it is first
 /// seen; an operand list is interned by content so equal lists share one
-/// window (which is what makes `Reduce`/`Dot`/`Solve`/`Call` hash-cons structurally).
+/// window (which is what makes `Reduce`/`Dot`/`Call` hash-cons structurally).
 pub struct Graph<K: Field = F64> {
     nodes: Vec<Node>,
     // https://github.com/milanofthe/rsdag/issues/242
@@ -63,24 +63,7 @@ pub(crate) struct FuncKey {
     pub(crate) params: Box<[SymbolId]>,
     pub(crate) roles: Box<[ParamRole]>,
     pub(crate) outputs_at_definition: Box<[(Output, OutputRole)]>,
-    pub(crate) body: BodyKey,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-pub(crate) enum BodyKey {
-    Exprs,
-    Extern(usize),
-    Root(FuncId, u32),
-}
-
-impl BodyKey {
-    pub(crate) fn of(body: &Body) -> BodyKey {
-        match body {
-            Body::Exprs => BodyKey::Exprs,
-            Body::Extern(b) => BodyKey::Extern(Arc::as_ptr(b) as *const () as usize),
-            Body::Root(r) => BodyKey::Root(r.f, r.iterations),
-        }
-    }
+    pub(crate) body_address: Option<usize>,
 }
 
 #[doc(hidden)]
@@ -215,14 +198,12 @@ impl<T: Slot> Drop for NodeTable<T> {
 mod calls;
 mod compose;
 mod flow;
-mod root;
 mod scatter;
 
 pub(crate) use calls::Deps;
 #[doc(hidden)]
 pub use flow::Through;
-pub(crate) use flow::{non_diff_prefix, Cone, Join, Set};
-pub use root::RootError;
+pub(crate) use flow::{non_diff_prefix, Join, Set};
 #[doc(hidden)]
 pub use scatter::{Part, Placed, Read, Scatter};
 pub use scatter::{Placement, NO_ENTRY};
@@ -383,7 +364,6 @@ impl<K: Field> Graph<K> {
             Node::Select(c, t, e) => mix(mix(mix(Tag::Select as u64, f(c)), f(t)), f(e)),
             Node::Reduce(op, l) => list(Tag::Reduce, op as u64, l),
             Node::Dot(l) => list(Tag::Dot, 0, l),
-            Node::Solve(l, k) => list(Tag::Solve, k as u64, l),
             Node::Call(o, l) => {
                 let (func, k) = self.output(o);
                 let callee = of_hash(self.func(func).name());
@@ -887,50 +867,6 @@ impl<K: Field> Graph<K> {
         }
     }
 
-    /// The solution `x` of the dense system `A x = b`, one expression per
-    /// component: `a` is `n * n` row-major, `b` of `n`. One unknown folds
-    /// to a division; otherwise the components are one kernel (see
-    /// [`Node::Solve`]).
-    pub fn solve_dense(&mut self, a: Vec<ExprId>, b: Vec<ExprId>) -> Vec<ExprId> {
-        let n = b.len();
-        assert_eq!(
-            a.len(),
-            n * n,
-            "solve: a square matrix over the right-hand side"
-        );
-        match n {
-            0 => Vec::new(),
-            1 => vec![self.div(b[0], a[0])],
-            _ => {
-                let mut all = a;
-                all.extend(b);
-                let l = self.intern_args(&all);
-                (0..n as u32)
-                    .map(|i| self.intern(Node::Solve(l, i)))
-                    .collect()
-            }
-        }
-    }
-
-    pub(crate) fn solve_args(&self, l: ArgList) -> (usize, &[ExprId], &[ExprId]) {
-        let n = Self::solve_n(l.len());
-        let all = self.args(l);
-        (n, &all[..n * n], &all[n * n..])
-    }
-
-    #[doc(hidden)]
-    pub fn solve_n(len: usize) -> usize {
-        let n = ((len as f64).sqrt()) as usize;
-        debug_assert_eq!(n * n + n, len, "a solve list is n*n + n long");
-        n
-    }
-
-    fn solve_component(&mut self, all: &[ExprId], i: u32) -> ExprId {
-        let n = Self::solve_n(all.len());
-        let (a, b) = all.split_at(n * n);
-        self.solve_dense(a.to_vec(), b.to_vec())[i as usize]
-    }
-
     pub(crate) fn nodes_slice(&self) -> &[Node] {
         &self.nodes
     }
@@ -982,7 +918,6 @@ impl<K: Field> Graph<K> {
                 let (a, b) = ops.split_at(ops.len() / 2);
                 self.dot(a.to_vec(), b.to_vec())
             }
-            Node::Solve(_, i) => self.solve_component(ops, i),
             Node::Call(..) => unreachable!("a call is rebuilt over its instance"),
             Node::Scatter(..) => unreachable!("an entry is rebuilt over its sites"),
         }

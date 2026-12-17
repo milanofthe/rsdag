@@ -126,7 +126,6 @@ fn every_sweep_rule_keeps_the_untaken_branch_out() {
     cases.push(("sum", g.reduce(ReduceOp::Sum, vec![q, y])));
     cases.push(("product", g.reduce(ReduceOp::Product, vec![q, y])));
     cases.push(("dot", g.dot(vec![ix, y], vec![y, y])));
-    cases.push(("solve", g.solve_dense(vec![x], vec![y])[0]));
     cases.push(("call", g.call(div, 0, &[y, x])));
     cases.push(("neg-unary-div", g.unary(UnaryOp::Tanh, nq)));
     for (name, r) in cases {

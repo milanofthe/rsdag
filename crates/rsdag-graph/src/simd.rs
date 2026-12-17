@@ -11,10 +11,7 @@
 //! environment keeps x86-64 to SSE2 (here and in the JIT), so both paths
 //! can be tested on one machine.
 
-use crate::constants::{
-    for_each_fixed_solve_size, FOLD_LANES, GEMM_COL_BLOCK, GEMM_ROW_BLOCK, GEMV_ROW_BLOCK,
-    LU_PANEL_LARGE, LU_PANEL_SMALL, LU_TRAILING_ROWS, SOLVE_BATCH_MAX_K, SOLVE_BATCH_MAX_N,
-};
+use crate::constants::{FOLD_LANES, GEMM_COL_BLOCK, GEMM_ROW_BLOCK, GEMV_ROW_BLOCK};
 
 const LANES: usize = FOLD_LANES;
 
@@ -27,26 +24,10 @@ trait Quad: Copy {
     /// `p` points at four writable `f64`.
     unsafe fn store(self, p: *mut f64);
     fn add(self, o: Self) -> Self;
-    fn sub(self, o: Self) -> Self;
     fn mul(self, o: Self) -> Self;
-    fn div(self, o: Self) -> Self;
-    /// The magnitude, the sign bit cleared (as `f64::abs`).
-    fn abs(self) -> Self;
-    /// All bits set in the lanes where `self > o` (false where either is
-    /// NaN), clear elsewhere.
-    fn gt(self, o: Self) -> Self;
-    /// All bits set in the lanes where `self == o`.
-    fn eq(self, o: Self) -> Self;
-    /// `t` in the lanes where `mask` (a comparison's) is set, `e` elsewhere.
-    fn select(mask: Self, t: Self, e: Self) -> Self;
     #[inline(always)]
     fn zero() -> Self {
         Self::splat(0.0)
-    }
-    #[inline(always)]
-    fn of(v: [f64; LANES]) -> Self {
-        // SAFETY: `v` holds four.
-        unsafe { Self::load(v.as_ptr()) }
     }
     #[inline(always)]
     fn lanes(self) -> [f64; LANES] {
@@ -88,35 +69,8 @@ impl V2 {
         unsafe { V2(std::arch::aarch64::vaddq_f64(self.0, o.0)) }
     }
     #[inline(always)]
-    fn sub(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::aarch64::vsubq_f64(self.0, o.0)) }
-    }
-    #[inline(always)]
     fn mul(self, o: V2) -> V2 {
         unsafe { V2(std::arch::aarch64::vmulq_f64(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn div(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::aarch64::vdivq_f64(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn abs(self) -> V2 {
-        unsafe { V2(std::arch::aarch64::vabsq_f64(self.0)) }
-    }
-    #[inline(always)]
-    fn gt(self, o: V2) -> V2 {
-        use std::arch::aarch64::*;
-        unsafe { V2(vreinterpretq_f64_u64(vcgtq_f64(self.0, o.0))) }
-    }
-    #[inline(always)]
-    fn eq(self, o: V2) -> V2 {
-        use std::arch::aarch64::*;
-        unsafe { V2(vreinterpretq_f64_u64(vceqq_f64(self.0, o.0))) }
-    }
-    #[inline(always)]
-    fn select(mask: V2, t: V2, e: V2) -> V2 {
-        use std::arch::aarch64::*;
-        unsafe { V2(vbslq_f64(vreinterpretq_u64_f64(mask.0), t.0, e.0)) }
     }
 }
 
@@ -141,39 +95,8 @@ impl V2 {
         unsafe { V2(std::arch::x86_64::_mm_add_pd(self.0, o.0)) }
     }
     #[inline(always)]
-    fn sub(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::x86_64::_mm_sub_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
     fn mul(self, o: V2) -> V2 {
         unsafe { V2(std::arch::x86_64::_mm_mul_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn div(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::x86_64::_mm_div_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn abs(self) -> V2 {
-        use std::arch::x86_64::*;
-        unsafe { V2(_mm_andnot_pd(_mm_set1_pd(-0.0), self.0)) }
-    }
-    #[inline(always)]
-    fn gt(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::x86_64::_mm_cmpgt_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn eq(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::x86_64::_mm_cmpeq_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn select(mask: V2, t: V2, e: V2) -> V2 {
-        use std::arch::x86_64::*;
-        unsafe {
-            V2(_mm_or_pd(
-                _mm_and_pd(mask.0, t.0),
-                _mm_andnot_pd(mask.0, e.0),
-            ))
-        }
     }
 }
 
@@ -197,41 +120,8 @@ impl V2 {
         V2([self.0[0] + o.0[0], self.0[1] + o.0[1]])
     }
     #[inline(always)]
-    fn sub(self, o: V2) -> V2 {
-        V2([self.0[0] - o.0[0], self.0[1] - o.0[1]])
-    }
-    #[inline(always)]
     fn mul(self, o: V2) -> V2 {
         V2([self.0[0] * o.0[0], self.0[1] * o.0[1]])
-    }
-    #[inline(always)]
-    fn div(self, o: V2) -> V2 {
-        V2([self.0[0] / o.0[0], self.0[1] / o.0[1]])
-    }
-    #[inline(always)]
-    fn abs(self) -> V2 {
-        V2([self.0[0].abs(), self.0[1].abs()])
-    }
-    #[inline(always)]
-    fn gt(self, o: V2) -> V2 {
-        let m = |c: bool| f64::from_bits(if c { u64::MAX } else { 0 });
-        V2([m(self.0[0] > o.0[0]), m(self.0[1] > o.0[1])])
-    }
-    #[inline(always)]
-    fn eq(self, o: V2) -> V2 {
-        let m = |c: bool| f64::from_bits(if c { u64::MAX } else { 0 });
-        V2([m(self.0[0] == o.0[0]), m(self.0[1] == o.0[1])])
-    }
-    #[inline(always)]
-    fn select(mask: V2, t: V2, e: V2) -> V2 {
-        let pick = |l: usize| {
-            if mask.0[l].to_bits() != 0 {
-                t.0[l]
-            } else {
-                e.0[l]
-            }
-        };
-        V2([pick(0), pick(1)])
     }
 }
 
@@ -257,32 +147,8 @@ impl Quad for Pair {
         Pair(self.0.add(o.0), self.1.add(o.1))
     }
     #[inline(always)]
-    fn sub(self, o: Pair) -> Pair {
-        Pair(self.0.sub(o.0), self.1.sub(o.1))
-    }
-    #[inline(always)]
     fn mul(self, o: Pair) -> Pair {
         Pair(self.0.mul(o.0), self.1.mul(o.1))
-    }
-    #[inline(always)]
-    fn div(self, o: Pair) -> Pair {
-        Pair(self.0.div(o.0), self.1.div(o.1))
-    }
-    #[inline(always)]
-    fn abs(self) -> Pair {
-        Pair(self.0.abs(), self.1.abs())
-    }
-    #[inline(always)]
-    fn gt(self, o: Pair) -> Pair {
-        Pair(self.0.gt(o.0), self.1.gt(o.1))
-    }
-    #[inline(always)]
-    fn eq(self, o: Pair) -> Pair {
-        Pair(self.0.eq(o.0), self.1.eq(o.1))
-    }
-    #[inline(always)]
-    fn select(mask: Pair, t: Pair, e: Pair) -> Pair {
-        Pair(V2::select(mask.0, t.0, e.0), V2::select(mask.1, t.1, e.1))
     }
 }
 
@@ -312,43 +178,8 @@ impl Quad for Avx {
         unsafe { Avx(std::arch::x86_64::_mm256_add_pd(self.0, o.0)) }
     }
     #[inline(always)]
-    fn sub(self, o: Avx) -> Avx {
-        unsafe { Avx(std::arch::x86_64::_mm256_sub_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
     fn mul(self, o: Avx) -> Avx {
         unsafe { Avx(std::arch::x86_64::_mm256_mul_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn div(self, o: Avx) -> Avx {
-        unsafe { Avx(std::arch::x86_64::_mm256_div_pd(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn abs(self) -> Avx {
-        use std::arch::x86_64::*;
-        unsafe { Avx(_mm256_andnot_pd(_mm256_set1_pd(-0.0), self.0)) }
-    }
-    #[inline(always)]
-    fn gt(self, o: Avx) -> Avx {
-        self.cmp::<{ std::arch::x86_64::_CMP_GT_OQ }>(o)
-    }
-    #[inline(always)]
-    fn eq(self, o: Avx) -> Avx {
-        self.cmp::<{ std::arch::x86_64::_CMP_EQ_OQ }>(o)
-    }
-    #[inline(always)]
-    fn select(mask: Avx, t: Avx, e: Avx) -> Avx {
-        unsafe { Avx(std::arch::x86_64::_mm256_blendv_pd(e.0, t.0, mask.0)) }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-// SAFETY: an `Avx` is only made inside the AVX instances of `entry!`, which
-// run after `avx()` found that the CPU has AVX.
-impl Avx {
-    #[inline(always)]
-    fn cmp<const PREDICATE: i32>(self, o: Avx) -> Avx {
-        unsafe { Avx(std::arch::x86_64::_mm256_cmp_pd::<PREDICATE>(self.0, o.0)) }
     }
 }
 
@@ -368,8 +199,7 @@ pub fn sse2_baseline() -> bool {
 /// `$imp::<Pair>` otherwise. `$imp` and everything it calls inline into
 /// it, so the whole kernel is one AVX function. A closure does not inherit
 /// the feature: one holding a [`Quad`] operation would call every AVX
-/// intrinsic out of line, so none does (the solve's scratch is the
-/// caller's, not borrowed from a thread local in `with`).
+/// intrinsic out of line, so none does.
 macro_rules! entry {
     ($(#[$m:meta])* fn $name:ident<$($g:ident: $b:path),*>($($a:ident: $t:ty),*) $(-> $r:ty)? = $imp:ident) => {
         $(#[$m])*
@@ -403,21 +233,6 @@ entry!(
     /// [`gemm`] with every entry stored through `st(index, value)`.
     fn gemm_with<F: FnMut(usize, f64)>(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, st: F) = gemm_q
 );
-entry!(
-    /// [`crate::semantics::solve_batch_into`] in `f64`: four systems at a
-    /// time side by side in the lanes where they are small, the rest one
-    /// by one.
-    fn solve_batch<>(a: &[f64], b: &[f64], n: usize, k: usize, count: usize, out: &mut [f64], scratch: &mut [f64]) = solve_batch_q
-);
-entry!(
-    /// [`crate::semantics::solve_many_into`]: up to sixteen unknowns
-    /// [`solve_fixed`], else the elimination on the augmented matrix in the
-    /// caller's scratch, panel-blocked past
-    /// [`crate::constants::LU_UNBLOCKED_MAX`] (the trailing update through
-    /// [`gemm`]), the row updates four lanes wide.
-    fn solve_many<>(a: &[f64], b: &[f64], n: usize, k: usize, out: &mut [f64], scratch: &mut [f64]) = solve_q
-);
-
 #[inline(always)]
 fn finish<Q: Quad>(acc: Q, a: &[f64], b: &[f64], from: usize) -> f64 {
     let [l0, l1, l2, l3] = acc.lanes();
@@ -575,355 +390,4 @@ fn gemm_q<Q: Quad, F: FnMut(usize, f64)>(
             st(r * n + j, dot_q::<Q>(&a[r * k..][..k], &b[j * k..][..k]));
         }
     }
-}
-
-#[inline(always)]
-fn axpy_sub<Q: Quad>(row_i: &mut [f64], row_k: &[f64], l: f64) {
-    let n = row_i.len().min(row_k.len());
-    let ch = n / LANES;
-    let lv = Q::splat(l);
-    let (pi, pk) = (row_i.as_mut_ptr(), row_k.as_ptr());
-    for c in 0..ch {
-        let o = LANES * c;
-        // SAFETY: `o + 3 < n` within both rows.
-        unsafe {
-            let v = Q::load(pi.add(o)).sub(lv.mul(Q::load(pk.add(o))));
-            v.store(pi.add(o));
-        }
-    }
-    for j in ch * LANES..n {
-        row_i[j] -= l * row_k[j];
-    }
-}
-
-#[inline(always)]
-fn solve_q<Q: Quad>(
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-    out: &mut [f64],
-    scratch: &mut [f64],
-) {
-    use crate::semantics::lu_panel;
-    macro_rules! fixed {
-        ($($n:literal)*) => {
-            match n {
-                $($n => return solve_fixed::<$n>(a, b, k, out),)*
-                _ => {}
-            }
-        };
-    }
-    for_each_fixed_solve_size!(fixed);
-    match lu_panel(n) {
-        0 => solve_unblocked::<Q>(a, b, n, k, out, scratch),
-        LU_PANEL_SMALL => solve_blocked::<Q, LU_PANEL_SMALL>(a, b, n, k, out, scratch),
-        _ => solve_blocked::<Q, LU_PANEL_LARGE>(a, b, n, k, out, scratch),
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn solve_batch_q<Q: Quad>(
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-    count: usize,
-    out: &mut [f64],
-    scratch: &mut [f64],
-) {
-    let (sa, sb) = (n * n, n * k);
-    let mut c = 0;
-    if n <= SOLVE_BATCH_MAX_N && k <= SOLVE_BATCH_MAX_K {
-        macro_rules! lanes {
-            ($($n:literal)*) => {
-                match n {
-                    $($n => while c + LANES <= count {
-                        solve_lanes::<Q, $n>(&a[c * sa..], &b[c * sb..], k, &mut out[c * sb..]);
-                        c += LANES;
-                    },)*
-                    _ => {}
-                }
-            };
-        }
-        for_each_fixed_solve_size!(lanes);
-    }
-    for c in c..count {
-        solve_q::<Q>(
-            &a[c * sa..(c + 1) * sa],
-            &b[c * sb..(c + 1) * sb],
-            n,
-            k,
-            &mut out[c * sb..(c + 1) * sb],
-            scratch,
-        );
-    }
-}
-
-// https://github.com/milanofthe/rsdag/issues/242
-#[inline(always)]
-fn solve_lanes<Q: Quad, const N: usize>(a: &[f64], b: &[f64], k: usize, out: &mut [f64]) {
-    let (sa, sb) = (N * N, N * k);
-    let mut col = [[Q::zero(); N]; N];
-    for i in 0..N {
-        for (j, cj) in col.iter_mut().enumerate() {
-            cj[i] = Q::of(std::array::from_fn(|q| a[q * sa + i * N + j]));
-        }
-    }
-    let mut x = [[Q::zero(); N]; SOLVE_BATCH_MAX_K];
-    for (c, xc) in x.iter_mut().enumerate().take(k) {
-        for (i, xi) in xc.iter_mut().enumerate() {
-            *xi = Q::of(std::array::from_fn(|q| b[q * sb + c * N + i]));
-        }
-    }
-    for kk in 0..N {
-        let mut best = col[kk][kk].abs();
-        let mut p = Q::splat(kk as f64);
-        for i in kk + 1..N {
-            let v = col[kk][i].abs();
-            let gt = v.gt(best);
-            best = Q::select(gt, v, best);
-            p = Q::select(gt, Q::splat(i as f64), p);
-        }
-        for i in kk + 1..N {
-            let swap = p.eq(Q::splat(i as f64));
-            for cj in col.iter_mut() {
-                let (u, v) = (cj[kk], cj[i]);
-                cj[kk] = Q::select(swap, v, u);
-                cj[i] = Q::select(swap, u, v);
-            }
-            for xc in x.iter_mut().take(k) {
-                let (u, v) = (xc[kk], xc[i]);
-                xc[kk] = Q::select(swap, v, u);
-                xc[i] = Q::select(swap, u, v);
-            }
-        }
-        let piv = col[kk][kk];
-        let mut l = [Q::zero(); N];
-        for i in kk + 1..N {
-            l[i] = col[kk][i].div(piv);
-            col[kk][i] = l[i];
-        }
-        for cj in col.iter_mut().skip(kk + 1) {
-            let u = cj[kk];
-            for i in kk + 1..N {
-                cj[i] = cj[i].sub(l[i].mul(u));
-            }
-        }
-        for xc in x.iter_mut().take(k) {
-            let u = xc[kk];
-            for i in kk + 1..N {
-                xc[i] = xc[i].sub(l[i].mul(u));
-            }
-        }
-    }
-    for (c, xc) in x.iter_mut().enumerate().take(k) {
-        for i in (0..N).rev() {
-            let mut s = xc[i];
-            for j in i + 1..N {
-                s = s.sub(col[j][i].mul(xc[j]));
-            }
-            xc[i] = s.div(col[i][i]);
-            for (q, v) in xc[i].lanes().into_iter().enumerate() {
-                out[q * sb + c * N + i] = v;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn solve_fixed<const N: usize>(a: &[f64], b: &[f64], k: usize, out: &mut [f64]) {
-    let mut col = [[0.0f64; N]; N];
-    for i in 0..N {
-        for j in 0..N {
-            col[j][i] = a[i * N + j];
-        }
-    }
-    let x = &mut out[..N * k];
-    x.copy_from_slice(&b[..N * k]);
-    for kk in 0..N {
-        let mut p = kk;
-        let mut best = col[kk][kk].abs();
-        for i in kk + 1..N {
-            if col[kk][i].abs() > best {
-                best = col[kk][i].abs();
-                p = i;
-            }
-        }
-        if p != kk {
-            for c in col.iter_mut() {
-                c.swap(kk, p);
-            }
-            for c in 0..k {
-                x.swap(c * N + kk, c * N + p);
-            }
-        }
-        let piv = col[kk][kk];
-        let mut l = [0.0f64; N];
-        for i in kk + 1..N {
-            l[i] = col[kk][i] / piv;
-            col[kk][i] = l[i];
-        }
-        for c in col.iter_mut().skip(kk + 1) {
-            let u = c[kk];
-            for i in kk + 1..N {
-                c[i] -= l[i] * u;
-            }
-        }
-        for c in 0..k {
-            let u = x[c * N + kk];
-            for i in kk + 1..N {
-                x[c * N + i] -= l[i] * u;
-            }
-        }
-    }
-    for c in 0..k {
-        let x = &mut x[c * N..(c + 1) * N];
-        for i in (0..N).rev() {
-            let mut s = x[i];
-            for j in i + 1..N {
-                s -= col[j][i] * x[j];
-            }
-            x[i] = s / col[i][i];
-        }
-    }
-}
-
-#[inline(always)]
-fn solve_unblocked<Q: Quad>(
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-    out: &mut [f64],
-    scratch: &mut [f64],
-) {
-    let [m, ..] = crate::semantics::solve_parts(scratch, a, b, n, k);
-    let w = n + k;
-    for kk in 0..n {
-        let piv = pivot(m, n, w, kk);
-        let (top, rest) = m.split_at_mut((kk + 1) * w);
-        let row_k = &top[kk * w..(kk + 1) * w];
-        for row_i in rest.chunks_exact_mut(w) {
-            let l = row_i[kk] / piv;
-            row_i[kk] = l;
-            axpy_sub::<Q>(&mut row_i[kk + 1..w], &row_k[kk + 1..w], l);
-        }
-    }
-    back_substitute::<Q>(m, n, k, w, out);
-}
-
-#[inline(always)]
-fn pivot(m: &mut [f64], n: usize, w: usize, kk: usize) -> f64 {
-    let mut p = kk;
-    let mut best = m[kk * w + kk].abs();
-    for i in kk + 1..n {
-        let v = m[i * w + kk].abs();
-        if v > best {
-            best = v;
-            p = i;
-        }
-    }
-    if p != kk {
-        for j in 0..w {
-            m.swap(kk * w + j, p * w + j);
-        }
-    }
-    m[kk * w + kk]
-}
-
-#[inline(always)]
-fn back_substitute<Q: Quad>(m: &[f64], n: usize, k: usize, w: usize, out: &mut [f64]) {
-    let mut c = 0;
-    while c + LANES <= k {
-        let x = &mut out[c * n..(c + LANES) * n];
-        for i in (0..n).rev() {
-            let mut s = Q::of(std::array::from_fn(|q| m[i * w + n + c + q]));
-            for j in i + 1..n {
-                let xj = Q::of(std::array::from_fn(|q| x[q * n + j]));
-                s = s.sub(Q::splat(m[i * w + j]).mul(xj));
-            }
-            for (q, v) in s.lanes().into_iter().enumerate() {
-                x[q * n + i] = v / m[i * w + i];
-            }
-        }
-        c += LANES;
-    }
-    while c < k {
-        let x = &mut out[c * n..(c + 1) * n];
-        for i in (0..n).rev() {
-            let mut s = m[i * w + n + c];
-            for j in i + 1..n {
-                let t = m[i * w + j] * x[j];
-                s -= t;
-            }
-            x[i] = s / m[i * w + i];
-        }
-        c += 1;
-    }
-}
-
-#[inline(always)]
-fn solve_blocked<Q: Quad, const NB: usize>(
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-    out: &mut [f64],
-    scratch: &mut [f64],
-) {
-    let [m, ut, lrows, prod] = crate::semantics::solve_parts(scratch, a, b, n, k);
-    let w = n + k;
-    let mut k0 = 0;
-    while k0 < n {
-        let k1 = (k0 + NB).min(n);
-        for kk in k0..k1 {
-            let piv = pivot(m, n, w, kk);
-            let (top, rest) = m.split_at_mut((kk + 1) * w);
-            let row_k = &top[kk * w..(kk + 1) * w];
-            for row_i in rest.chunks_exact_mut(w) {
-                let l = row_i[kk] / piv;
-                row_i[kk] = l;
-                axpy_sub::<Q>(&mut row_i[kk + 1..k1], &row_k[kk + 1..k1], l);
-            }
-        }
-        for kk in k0..k1 {
-            let (top, rest) = m.split_at_mut((kk + 1) * w);
-            let row_k = &top[kk * w..(kk + 1) * w];
-            for row_i in rest[..(k1 - kk - 1) * w].chunks_exact_mut(w) {
-                let l = row_i[kk];
-                axpy_sub::<Q>(&mut row_i[k1..w], &row_k[k1..w], l);
-            }
-        }
-        if k1 < n {
-            let nb = k1 - k0;
-            let cols = w - k1;
-            let ut = &mut ut[..cols * nb];
-            for (jj, j) in (k1..w).enumerate() {
-                for (q, kk) in (k0..k1).enumerate() {
-                    ut[jj * nb + q] = m[kk * w + j];
-                }
-            }
-            let mut i = k1;
-            while i < n {
-                let rows = (n - i).min(LU_TRAILING_ROWS);
-                for r in 0..rows {
-                    let at = (i + r) * w;
-                    lrows[r * nb..(r + 1) * nb].copy_from_slice(&m[at + k0..at + k1]);
-                }
-                let pr = &mut prod[..rows * cols];
-                gemm_q::<Q, _>(&lrows[..rows * nb], ut, rows, nb, cols, |e, v| pr[e] = v);
-                for r in 0..rows {
-                    let at = (i + r) * w + k1;
-                    for jj in 0..cols {
-                        m[at + jj] -= prod[r * cols + jj];
-                    }
-                }
-                i += rows;
-            }
-        }
-        k0 = k1;
-    }
-    back_substitute::<Q>(m, n, k, w, out);
 }

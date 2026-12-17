@@ -16,7 +16,7 @@ Wheels for Linux (x86-64, aarch64), macOS (arm64 and x86-64) and Windows
 
 ```python
 import numpy as np
-from rsdag import jit, jacobian, matmul, solve
+from rsdag import jit, jacobian
 
 def lorenz(x, t):
     s, r, b = 10.0, 28.0, 8.0 / 3.0
@@ -26,7 +26,6 @@ f = jit(lorenz, native=True)              # traces on first call, then native
 y = f(np.array([1.0, 2.0, 3.0]), 0.0)
 J = jacobian(lorenz)(np.array([1.0, 2.0, 3.0]), 0.0)   # (3, 3), symbolic
 Js = jacobian(lorenz, sparse=True)       # the nonzeros; Js.pattern(x, t): rows, cols
-g = jit(lambda A, x: solve(A, matmul(A, x)))            # one Gemv, one Solve
 ```
 
 `jit`, `jacobian` and `grad` trace on the first call and reuse the compiled

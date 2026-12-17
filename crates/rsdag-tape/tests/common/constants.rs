@@ -25,8 +25,7 @@ pub const CENTRAL_DIFFERENCE_STEP: f64 = 1e-6;
 
 /// Error of a central difference with the step h = 1e-6 of
 /// [`CENTRAL_DIFFERENCE_STEP`] against f'(x), relative to 1 + |f'(x)|, for functions with |f| < 5,
-/// |f'''| < 10 and |x| < 8 that take at most 300 operations (the largest is
-/// the squared norm of a dense solve of order 6, |f| = 4.6). The truncation
+/// |f'''| < 10 and |x| < 8 that take at most 300 operations. The truncation
 /// error is h^2 |f'''| / 6 < 1.7e-11. Each evaluation is within 300 u |f| =
 /// 1.7e-13 of f, which the division by 2h turns into 1.7e-7. The roundings of
 /// x + h and x - h move the step by at most ulp(8) / 2h = 8.9e-10 of itself.
@@ -147,58 +146,3 @@ pub const POLYGAMMA_MPMATH: [(f64, f64, f64); 16] = [
 /// ln 2 - `LN_2` from mpmath 1.3.0 at 40 digits, rounded to the nearest
 /// double, so that `LN_2 + LN2_LO` is ln 2 to 107 bits.
 pub const LN2_LO: f64 = 2.319_046_813_846_299_6e-17;
-
-/// The absolute tolerance that the root tests pass to a call of a root,
-/// from which the bounds of those tests follow.
-pub const ROOT_ATOL: f64 = 1e-9;
-
-/// The relative tolerance of the root tests, as [`ROOT_ATOL`].
-pub const ROOT_RTOL: f64 = 1e-9;
-
-/// Error of a residual of the root tests computed in f64 at a point
-/// against its exact value there. The residuals of the cubic and of the
-/// pair are sums of at most four terms of magnitude below 0.8 in at most
-/// six roundings, within 6 u 2.4 = 1.6e-15 (Higham, Accuracy and Stability
-/// of Numerical Algorithms, 2002, ch. 3). `z - a cos z` with `|a|` and `|z|`
-/// below 1 is within the ulp of the cosine and two roundings, 4 u. The
-/// bound is 2e-15.
-pub const ROOT_RESIDUAL_ROUNDING: f64 = 2e-15;
-
-/// Smallest slope of `(z - c)(z^2 + 1)` with `c = 3/4` on `[0.7, 0.8]`,
-/// which turns its residual into a distance from the root `c` by the mean
-/// value theorem: `r' = 3 z^2 - 1.5 z + 1` increases there and is at least
-/// `r'(0.7) = 1.42`.
-pub const CUBIC_MIN_SLOPE: f64 = 1.42;
-
-/// Smallest slope of `z - a cos z` for `|a| <= 1/2`: `r' = 1 + a sin z`
-/// is at least `1 - |a| = 1/2`.
-pub const KEPLER_MIN_SLOPE: f64 = 0.5;
-
-/// Distance from the root `(3/2, 1/2)` of `z0^2 - z1 - 7/4` and
-/// `z0 z1 - 3/4` within which [`PAIR_INVERSE_NORM`] holds.
-pub const PAIR_NEIGHBOURHOOD: f64 = 1e-6;
-
-/// Bound on `||Jbar^-1||_inf` for the mean `Jbar` of the Jacobian of the
-/// pair of [`PAIR_NEIGHBOURHOOD`] on a segment from the root of length at
-/// most that distance, which turns the residuals `r(z) = Jbar (z - z*)`
-/// into a distance from the root. At the root `J = [[3, -1], [1/2, 3/2]]`
-/// and `||J^-1||_inf = 0.7`. On the segment the entries `2 z0`, `z1` and
-/// `z0` move by at most 2e-6, so `||Jbar - J||_inf <= 3e-6` and
-/// `||Jbar^-1|| <= 0.7 / (1 - 0.7 * 3e-6) < 0.7 (1 + 3e-6)`.
-pub const PAIR_INVERSE_NORM: f64 = 0.7 * (1.0 + 3e-6);
-
-const GAMMA_6: f64 = 6.0 * (f64::EPSILON / 2.0) / (1.0 - 6.0 * (f64::EPSILON / 2.0));
-
-/// Error of the pivoting solve of `A x = b` with `A = [[4, 1], [2, 3]]` and
-/// `b = (1, 2)` against the exact solution `x = (1/10, 6/10)`, per
-/// component. Elimination has the backward error `gamma_3n |L| |U|`
-/// (Higham, Accuracy and Stability of Numerical Algorithms, 2002, thm. 9.4),
-/// so `|x^ - x| <= gamma_6 |A^-1| |L| |U| |x^|`. `A` is diagonally dominant
-/// by columns, so no rows are exchanged, `L = [[1, 0], [1/2, 1]]`,
-/// `U = [[4, 1], [0, 5/2]]`, `|L| |U| = A`, `|A^-1| = [[3, 1], [2, 4]] / 10`,
-/// and with `|x^|` within an ulp of `x` the bound is `gamma_6 (0.5, 1.0)`.
-/// The rounding of the reference to f64 adds `u |x|`.
-pub const LINEAR_PIVOTING: [f64; 2] = [
-    0.5 * GAMMA_6 + 0.1 * (f64::EPSILON / 2.0),
-    1.0 * GAMMA_6 + 0.6 * (f64::EPSILON / 2.0),
-];

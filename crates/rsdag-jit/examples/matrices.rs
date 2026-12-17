@@ -1,6 +1,5 @@
 //! Small dense matrices as models have them (controllers, filters, state
-//! space, macromodels): `A x`, `A B` and the solve `A \ b` of `n` by `n`
-//! inputs, compiled to a tape (the products fused into kernels) and to
+//! space, macromodels): `A x` and `A B` of `n` by `n` inputs, compiled to a tape (the products fused into kernels) and to
 //! native code; once for one instance and once for sixteen instances of
 //! one shape, each with its own matrices (the tape batches them). Time per
 //! instance, interpreted and native, as CSV on stdout
@@ -39,16 +38,12 @@ fn build(kind: &str, n: usize, count: usize) -> (Graph<F64>, Vec<ExprId>, Vec<Sy
             })
             .collect();
         match kind {
-            "gemv" | "solve" => {
+            "gemv" => {
                 let x: Vec<ExprId> = (0..n)
                     .map(|i| sym(&mut g, &mut vals, 1.0 - 0.05 * i as f64))
                     .collect();
-                if kind == "gemv" {
-                    for i in 0..n {
-                        roots.push(g.dot(a[i * n..(i + 1) * n].to_vec(), x.clone()));
-                    }
-                } else {
-                    roots.extend(g.solve_dense(a, x));
+                for i in 0..n {
+                    roots.push(g.dot(a[i * n..(i + 1) * n].to_vec(), x.clone()));
                 }
             }
             _ => {
@@ -70,7 +65,7 @@ fn main() {
     let _run = common::Run::new("matrices");
     println!("kind,n,instances,interp_ns,native_ns");
     for count in [1usize, 16] {
-        for kind in ["gemv", "gemm", "solve"] {
+        for kind in ["gemv", "gemm"] {
             for n in [2usize, 3, 4, 6, 8, 12, 16, 24, 32] {
                 let (g, roots, syms, vals) = build(kind, n, count);
                 let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());

@@ -24,7 +24,7 @@ impl<K: Field> Graph<K> {
         name: &str,
         params: Vec<SymbolId>,
         roles: &[ParamRole],
-        body: Body,
+        body: Option<Arc<dyn ExternBundle>>,
         outputs: impl IntoIterator<Item = (Output, OutputRole)>,
     ) -> FuncId {
         debug_assert_eq!(params.len(), roles.len(), "one role per parameter");
@@ -32,7 +32,7 @@ impl<K: Field> Graph<K> {
             params: params.into(),
             roles: roles.into(),
             outputs_at_definition: outputs.into_iter().collect(),
-            body: BodyKey::of(&body),
+            body_address: body.as_ref().map(|b| Arc::as_ptr(b) as *const () as usize),
         };
         if let Some(&f) = self.defined.get(&key) {
             return f;
@@ -185,7 +185,7 @@ impl<K: Field> Graph<K> {
         let params = (params.iter().zip(&kept_index))
             .filter_map(|(&p, k)| k.map(|_| p))
             .collect();
-        let copy = self.define(&name, params, &kept_roles, Body::Exprs, outputs);
+        let copy = self.define(&name, params, &kept_roles, None, outputs);
         self.bound_copies.insert(key, copy);
         copy
     }
@@ -233,7 +233,7 @@ impl<K: Field> Graph<K> {
         let params: Vec<SymbolId> = (0..roles.len())
             .map(|i| self.symbol_id(&format!("{name}.${i}")))
             .collect();
-        self.define(name, params, roles, Body::Extern(body), outputs)
+        self.define(name, params, roles, Some(body), outputs)
     }
 
     /// Declare `d outputs[out] / d params[param]` of an extern function as
@@ -484,10 +484,6 @@ impl<K: Field> Graph<K> {
     }
 
     pub(crate) fn derivative_output(&mut self, f: FuncId, out: u32, param: u32) -> u32 {
-        assert!(
-            self.funcs[f.0 as usize].root().is_none(),
-            "the derivative of a root is stated at its call (see autodiff)"
-        );
         if let Some(k) = self.funcs[f.0 as usize].derivative(out, param) {
             return k;
         }
@@ -571,7 +567,7 @@ impl<K: Field> Graph<K> {
         let outputs = grads
             .into_iter()
             .map(|e| (Output::Expr(e), OutputRole::Plain));
-        let g = self.define(&name, formal, &roles, Body::Exprs, outputs);
+        let g = self.define(&name, formal, &roles, None, outputs);
         self.vjps.insert(key, g);
         g
     }
@@ -735,7 +731,7 @@ impl<K: Field> Graph<K> {
             .filter(|&(k, &a)| self.const_of(a).is_some() && !has_param_role(k))
             .map(|(k, &a)| (k as u32, a))
             .collect();
-        if consts.is_empty() || self.func(f).is_numeric() {
+        if consts.is_empty() || self.func(f).is_extern() {
             return None;
         }
         let params = self.func(f).params();
@@ -835,7 +831,7 @@ impl<K: Field> Rule<K> for Inline<'_, K> {
 
 impl<K: Field> Inline<'_, K> {
     fn stays_a_call(&mut self, f: FuncId) -> bool {
-        self.g.func(f).is_numeric() || !(self.which)(self.g, f)
+        self.g.func(f).is_extern() || !(self.which)(self.g, f)
     }
 }
 

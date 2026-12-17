@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use rsdag_graph::semantics::{gemm, gemv, solve};
+use rsdag_graph::semantics::{gemm, gemv};
 
 fn best(reps: usize, mut f: impl FnMut()) -> f64 {
     let mut b = f64::MAX;
@@ -37,22 +37,6 @@ fn main() {
         println!(
             "gemm,{n},{:.2},{:.4}",
             2.0 * (n * n * n) as f64 / t / 1e9,
-            t * 1e3
-        );
-        let d: Vec<f64> = (0..n * n)
-            .map(|i| {
-                if i / n == i % n {
-                    4.0
-                } else {
-                    0.5 * ((i % 11) as f64 - 5.0) / 5.0
-                }
-            })
-            .collect();
-        let mut s = vec![0.0; n];
-        let t = best(if n >= 1024 { 3 } else { 8 }, || solve(&d, &x, n, &mut s));
-        println!(
-            "solve,{n},{:.2},{:.4}",
-            (2.0 / 3.0) * (n * n * n) as f64 / t / 1e9,
             t * 1e3
         );
     }

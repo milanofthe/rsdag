@@ -3,24 +3,12 @@
 //! Builds the derivative as new nodes in the same context, so common
 //! subexpressions are shared (hash-consing) and the result can be exported or
 //! differentiated again. Used to produce analytic Jacobians for DAE export.
-//!
-//! A call of a root function (see [`Graph::root`]) is differentiated by the
-//! implicit function theorem at the point it stands for, the unknowns it
-//! computes in place of their guesses. Forward, the tangent `dz` of the
-//! unknowns solves `(dr/dz) dz = -dr`, where `dr` is the tangent of the
-//! residuals with the unknowns held. Reverse, `w` solves
-//! `(dr/dz)^T w = z_bar`, and the operands receive the adjoints `-w` of the
-//! residuals carried through the call of the function there, the unknowns
-//! held. Both are built from calls of the root function, calls of the
-//! derivatives of its function and dense solves, so they differentiate
-//! again like any expression. A guess and a tolerance do not move the
-//! root, and the scaled residual has no derivative.
 
 use crate::field::Field;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::func::{FuncId, OutputId};
-use crate::graph::{non_diff_prefix, Cone, Graph, Join, NodeTable, Set, Through};
+use crate::graph::{non_diff_prefix, Graph, Join, NodeTable, Set, Through};
 use crate::node::{ArgList, BinOp, CmpOp, ExprId, Node, ReduceOp, ScatterId, SymbolId, UnaryOp};
 use crate::scratch::Pooled;
 
@@ -499,22 +487,6 @@ fn tangent<K: Field>(
             }
             ctx.reduce(ReduceOp::Sum, terms)
         }
-        Node::Solve(l, i) => {
-            let (n, a, b) = ctx.solve_args(l);
-            let (a, b) = (a.to_vec(), b.to_vec());
-            let x = ctx.solve_dense(a.clone(), b.clone());
-            let mut rhs = Vec::with_capacity(n);
-            for r in 0..n {
-                let da: Vec<ExprId> = a[r * n..(r + 1) * n].iter().map(|&c| d(c)).collect();
-                let dax = ctx.dot(da, x.clone());
-                rhs.push(ctx.sub(d(b[r]), dax));
-            }
-            let dx = ctx.solve_dense(a, rhs);
-            for (&xk, &dk) in x.iter().zip(&dx) {
-                memo.set(xk, dk);
-            }
-            dx[i as usize]
-        }
         Node::Call(o, l) => {
             let (f, out) = ctx.output(o);
             let moving: Vec<(u32, ExprId)> = (calls.live_operands(ctx, e, o, l).iter())
@@ -547,9 +519,6 @@ fn chain<K: Field>(
     moving: &[(u32, ExprId)],
     mut acc: ExprId,
 ) -> ExprId {
-    if ctx.func(f).root().is_some() {
-        return root_tangent(ctx, (f, context, l), out, moving, acc);
-    }
     let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
     let partial_outputs = ctx.derivative_outputs(f, out, &params);
     for (&(_, dai), k) in moving.iter().zip(partial_outputs) {
@@ -558,61 +527,6 @@ fn chain<K: Field>(
         acc = ctx.add(acc, term);
     }
     acc
-}
-
-struct RootPoint {
-    z: Vec<ExprId>,
-    f: (FuncId, u32, ArgList),
-    residuals: Box<[u32]>,
-    jacobian: Vec<ExprId>,
-}
-
-impl RootPoint {
-    fn new<K: Field>(ctx: &mut Graph<K>, (g, context, l): (FuncId, u32, ArgList)) -> RootPoint {
-        let root = ctx.func(g).root().expect("a root function");
-        let (f, unknowns, residuals) = (root.f, root.unknowns.clone(), root.residuals.clone());
-        let (z, lf) = ctx.root_point(g, context, l);
-        let (zero, one) = (ctx.zero(), ctx.one());
-        let site = (f, crate::graph::NO_CONTEXT, lf);
-        let mut jacobian = Vec::with_capacity(z.len() * z.len());
-        for &r in residuals.iter() {
-            for &u in unknowns.iter() {
-                jacobian.push(chain(ctx, site, r, &[(u, one)], zero));
-            }
-        }
-        RootPoint {
-            z,
-            f: site,
-            residuals,
-            jacobian,
-        }
-    }
-}
-
-fn root_tangent<K: Field>(
-    ctx: &mut Graph<K>,
-    site: (FuncId, u32, ArgList),
-    out: u32,
-    moving: &[(u32, ExprId)],
-    acc: ExprId,
-) -> ExprId {
-    let root = ctx.func(site.0).root().expect("a root function");
-    let (n, m) = (root.unknowns.len(), ctx.func(root.f).params().len());
-    let held = |&&(i, _): &&(u32, ExprId)| (i as usize) < m && !root.unknowns.contains(&i);
-    let moving: Vec<(u32, ExprId)> = moving.iter().filter(held).copied().collect();
-    if out as usize >= n || moving.is_empty() {
-        return acc;
-    }
-    let at = RootPoint::new(ctx, site);
-    let zero = ctx.zero();
-    let rhs: Vec<ExprId> = (at.residuals.iter())
-        .map(|&r| {
-            let dr = chain(ctx, at.f, r, &moving, zero);
-            ctx.neg(dr)
-        })
-        .collect();
-    let dz = ctx.solve_dense(at.jacobian, rhs);
-    ctx.add(acc, dz[out as usize])
 }
 
 /// A sparse matrix of expressions: for each row, the `(column, entry)`
@@ -763,9 +677,8 @@ fn jacobian_of_entries<K: Field>(
                 if !classified.insert((r.part, r.site)) {
                     continue;
                 }
-                let direct = ctx.func(r.func).root().is_none()
-                    && (operands_of(ctx, &r).iter())
-                        .all(|&a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
+                let direct = (operands_of(ctx, &r).iter())
+                    .all(|&a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
                 if !direct {
                     site_class[r.part as usize][r.site as usize] = THROUGH_AN_EXPRESSION;
                 }
@@ -1043,11 +956,7 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
             if a_bar == zero {
                 break 'node;
             }
-            let sweep = Sweep {
-                act: &act,
-                at: &at,
-                cone: &cone,
-            };
+            let sweep = Sweep { act: &act, at: &at };
             let a = (a_bar, gated);
             sweep_node(ctx, e, a, &sweep, &mut adj, &mut sym_adj, &mut pending);
         }
@@ -1112,9 +1021,6 @@ fn carry<K: Field>(
         }
     }
     let calls = merged;
-    if ctx.func(func).root().is_some() {
-        return root_carry(ctx, site, calls, act, adj, at);
-    }
     let mut moving: Vec<u32> = Vec::new();
     for c in &calls {
         for &i in ctx.output_support(func, c.out).iter() {
@@ -1167,65 +1073,6 @@ fn carry<K: Field>(
     }
 }
 
-fn root_carry<K: Field>(
-    ctx: &mut Graph<K>,
-    site: CallSite,
-    calls: Vec<CarriedAdjoint>,
-    act: &dyn Fn(ExprId) -> bool,
-    adj: &mut Adjoints,
-    at: &dyn Fn(ExprId) -> usize,
-) {
-    let zero = ctx.zero();
-    let n = ctx
-        .func(site.func)
-        .root()
-        .expect("a root function")
-        .unknowns
-        .len();
-    let mut z_bar = vec![zero; n];
-    let mut gated = false;
-    for c in calls.iter().filter(|c| (c.out as usize) < n) {
-        z_bar[c.out as usize] = c.adjoint;
-        gated |= c.gated;
-    }
-    if z_bar.iter().all(|&a| a == zero) {
-        return;
-    }
-    let root = RootPoint::new(ctx, (site.func, site.context, site.args));
-    let transposed: Vec<ExprId> = (0..n * n)
-        .map(|k| root.jacobian[(k % n) * n + k / n])
-        .collect();
-    let mut w = ctx.solve_dense(transposed, z_bar.clone());
-    if gated {
-        gate_by(ctx, &z_bar, &mut w);
-    }
-    let residuals: Vec<CarriedAdjoint> = (root.residuals.iter().zip(w))
-        .map(|(&out, wk)| CarriedAdjoint {
-            out,
-            adjoint: ctx.neg(wk),
-            gated,
-        })
-        .collect();
-    let (f, context, args) = root.f;
-    let at_root = CallSite {
-        func: f,
-        context,
-        args,
-    };
-    let held = |e: ExprId| !root.z.contains(&e) && act(e);
-    carry(ctx, at_root, residuals, &held, adj, at);
-}
-
-fn gate_by<K: Field>(ctx: &mut Graph<K>, bar: &[ExprId], values: &mut [ExprId]) {
-    let zero = ctx.zero();
-    let squares = bar.iter().map(|&v| ctx.mul(v, v)).collect();
-    let norm2 = ctx.reduce(ReduceOp::Sum, squares);
-    let branch_not_taken = ctx.cmp(CmpOp::Eq, norm2, zero);
-    for v in values.iter_mut() {
-        *v = ctx.select(branch_not_taken, zero, *v);
-    }
-}
-
 struct Adjoints {
     terms: Vec<Vec<ExprId>>,
     gated: Vec<bool>,
@@ -1264,7 +1111,6 @@ fn scaled<K: Field>(ctx: &mut Graph<K>, (a_bar, gated): (ExprId, bool), p: ExprI
 struct Sweep<'s> {
     act: &'s dyn Fn(ExprId) -> bool,
     at: &'s dyn Fn(ExprId) -> usize,
-    cone: &'s Cone,
 }
 
 fn sweep_node<K: Field>(
@@ -1277,7 +1123,7 @@ fn sweep_node<K: Field>(
     pending: &mut HashMap<CallSite, Vec<CarriedAdjoint>>,
 ) {
     let (a_bar, gated) = a;
-    let (act, at, cone) = (sweep.act, sweep.at, sweep.cone);
+    let (act, at) = (sweep.act, sweep.at);
     let zero = ctx.zero();
     let push_gated_as_node = |adj: &mut Adjoints, child: ExprId, term: ExprId| {
         adj.push(at(child), term, gated);
@@ -1380,47 +1226,6 @@ fn sweep_node<K: Field>(
                     if act(y) {
                         let t = scaled(ctx, a, x);
                         push_gated_as_node(adj, y, t);
-                    }
-                }
-            }
-            // https://github.com/milanofthe/rsdag/issues/242
-            Node::Solve(l, _) => {
-                let (n, a, b) = ctx.solve_args(l);
-                let (a, b) = (a.to_vec(), b.to_vec());
-                let x = ctx.solve_dense(a.clone(), b.clone());
-                debug_assert!(x.windows(2).all(|w| w[1].0 == w[0].0 + 1));
-                let mut x_bar = vec![zero; n];
-                let mut rhs_gated = gated;
-                for (k, &xk) in x.iter().enumerate() {
-                    x_bar[k] = if xk == e {
-                        a_bar
-                    } else {
-                        match cone.find(xk) {
-                            Some(p) => {
-                                let t = std::mem::take(&mut adj.terms[p]);
-                                rhs_gated |= adj.gated[p];
-                                ctx.reduce(ReduceOp::Sum, t)
-                            }
-                            None => zero,
-                        }
-                    };
-                }
-                let a_transposed: Vec<ExprId> =
-                    (0..n * n).map(|k| a[(k % n) * n + k / n]).collect();
-                let mut b_bar = ctx.solve_dense(a_transposed, x_bar.clone());
-                if rhs_gated {
-                    gate_by(ctx, &x_bar, &mut b_bar);
-                }
-                for r in 0..n {
-                    if act(b[r]) {
-                        adj.push(at(b[r]), b_bar[r], rhs_gated);
-                    }
-                    for j in 0..n {
-                        if act(a[r * n + j]) {
-                            let t = scaled(ctx, (b_bar[r], rhs_gated), x[j]);
-                            let nt = ctx.neg(t);
-                            adj.push(at(a[r * n + j]), nt, rhs_gated);
-                        }
                     }
                 }
             }
