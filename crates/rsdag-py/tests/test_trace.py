@@ -131,16 +131,6 @@ def test_native_matches_the_interpreter():
     assert np.array_equal(f(x, 0.0), lorenz(x, 0.0))
 
 
-def test_control_flow_is_rejected():
-    def bad(x):
-        if x > 0:
-            return x
-        return -x
-
-    with pytest.raises(TypeError):
-        trace(bad, 1.0)
-
-
 def test_retrace_on_new_shape():
     f = jit(lambda x: np.sum(x))
     assert f(np.array([1.0, 2.0])) == 3.0

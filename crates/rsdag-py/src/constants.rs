@@ -5,6 +5,15 @@
 /// past this prints as its id and the bound instead.
 pub const REPR_NODES: usize = 200;
 
+/// Most paths through the branches of a function that `Scope.trace` runs,
+/// and with it the most conditions on one path, because every condition
+/// that a run takes adds a path. A loop whose count depends on a traced
+/// value has no finite number of paths, and `n` independent branches have
+/// `2^n`, so the bound is what ends such a trace. Ten independent branches
+/// are within it, and their trace takes 13 ms (measured: 1024 runs of
+/// 1.1 us each and 1023 joins of ten values of 12 us each).
+pub const TRACE_PATHS: usize = 1024;
+
 /// Programs from this many ops on release the GIL while they run; below,
 /// releasing and retaking it costs more than the evaluation.
 pub const DETACH_OPS: usize = 256;

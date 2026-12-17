@@ -21,6 +21,14 @@
 //! scope. A program's symbolic form is such a function. `Scope::extern_fn`
 //! makes a Python callable that cannot be traced an extern function of the
 //! graph, which every evaluation calls (see [`callable`]).
+//!
+//! A Python branch on a traced value is a select of the graph:
+//! `Scope::trace` calls a function once per path through its branches and
+//! joins the values of the runs with selects on the conditions. A run is a
+//! `Path`: the conditions whose truth value it took, in their order, each
+//! with the value it got. The first `next` of them are behind the run, the
+//! others are given by the runs before it and still ahead. The scope keeps
+//! the runs that are under way, the innermost last.
 
 mod callable;
 mod constants;
@@ -30,7 +38,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use constants::{DEFAULT_THREADS, DETACH_OPS, REPR_NODES};
+use constants::{DEFAULT_THREADS, DETACH_OPS, REPR_NODES, TRACE_PATHS};
 use pyo3::basic::CompareOp;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyBufferError, PyTypeError, PyValueError};
@@ -47,6 +55,20 @@ struct Traced {
     graph: RefCell<Graph<F64>>,
     cache: rsdag_tape::Cache,
     func_by_program_id: RefCell<HashMap<u64, FuncId>>,
+    paths: RefCell<Vec<Path>>,
+}
+
+struct Path {
+    taken: Vec<(ExprId, bool)>,
+    next: usize,
+}
+
+impl Path {
+    fn decided(&self, cond: ExprId) -> Option<bool> {
+        (self.taken[..self.next].iter())
+            .find(|&&(c, _)| c == cond)
+            .map(|&(_, value)| value)
+    }
 }
 
 type Shared = Rc<Traced>;
@@ -237,6 +259,35 @@ fn unsupported(other: &Bound<'_, PyAny>) -> PyErr {
     ))
 }
 
+fn too_many_paths() -> PyErr {
+    PyValueError::new_err(format!(
+        "the function has more than {TRACE_PATHS} paths through its branches, a loop whose count depends on a traced value is not traceable"
+    ))
+}
+
+fn selected<'py>(
+    join: &Bound<'py, PyAny>,
+    cond: &Bound<'py, Tracer>,
+    then: &Bound<'py, PyAny>,
+    other: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if then.is(other) {
+        return Ok(then.clone());
+    }
+    let sequence = then.get_type();
+    let elementwise = (then.is_exact_instance_of::<PyList>()
+        || then.is_exact_instance_of::<PyTuple>())
+        && other.get_type().is(&sequence)
+        && then.len()? == other.len()?;
+    if !elementwise {
+        return join.call1((cond, then, other));
+    }
+    let elements = (then.try_iter()?.zip(other.try_iter()?))
+        .map(|(x, y)| selected(join, cond, &x?, &y?))
+        .collect::<PyResult<Vec<_>>>()?;
+    sequence.call1((elements,))
+}
+
 fn powf(g: &mut Graph<F64>, a: ExprId, b: ExprId) -> ExprId {
     g.binary(BinOp::Powf, a, b)
 }
@@ -425,10 +476,38 @@ impl Tracer {
     fn __trunc__(&self) -> Tracer {
         self.unary(UnaryOp::Trunc)
     }
+    /// The truth value of a condition is the decision of the run of
+    /// `Scope::trace` that takes it: the value that the path gives, or true
+    /// for a condition that no run has taken at this place. A constant has
+    /// its own truth value, and a condition that the run or a run around it
+    /// decided before keeps that value.
     fn __bool__(&self) -> PyResult<bool> {
-        Err(PyTypeError::new_err(
-            "a traced value has no truth value: data-dependent control flow is not traceable, use rsdag.where",
-        ))
+        if let Some(value) = self.g.graph.borrow().const_f64(self.id) {
+            return Ok(value != 0.0);
+        }
+        let mut paths = self.g.paths.borrow_mut();
+        if let Some(value) = paths.iter().rev().find_map(|path| path.decided(self.id)) {
+            return Ok(value);
+        }
+        let Some(path) = paths.last_mut() else {
+            return Err(PyTypeError::new_err(
+                "a traced value has a truth value only in a function that Scope.trace calls, use rsdag.where",
+            ));
+        };
+        let value =
+            match path.taken.get(path.next) {
+                Some(&(cond, value)) if cond == self.id => value,
+                Some(_) => return Err(PyValueError::new_err(
+                    "the function takes other branches in a second run with the same truth values",
+                )),
+                None if path.taken.len() == TRACE_PATHS => return Err(too_many_paths()),
+                None => {
+                    path.taken.push((self.id, true));
+                    true
+                }
+            };
+        path.next += 1;
+        Ok(value)
     }
     fn __float__(&self) -> PyResult<f64> {
         Err(PyTypeError::new_err(
@@ -498,6 +577,7 @@ impl Scope {
                 graph: RefCell::new(Graph::new()),
                 cache: rsdag_tape::Cache::new(),
                 func_by_program_id: RefCell::default(),
+                paths: RefCell::default(),
             }),
             inputs: Vec::new(),
             roles: Vec::new(),
@@ -600,6 +680,49 @@ impl Scope {
             f,
             n_out: n_outputs,
         })
+    }
+    /// The value of `func(*args)` with the branches of the function as
+    /// selects. The function is called once per path through its branches:
+    /// the truth value of a traced value is true in the first run that
+    /// takes it, and each later run repeats the decisions of the run before
+    /// it up to the last one that was true and takes that one as false. The
+    /// values of the runs are joined with selects on the conditions in the
+    /// order in which the runs took them, lists and tuples of one length
+    /// element by element, arrays and scalars with `rsdag.where`. A function with more than [`TRACE_PATHS`] paths, such
+    /// as one with a loop whose count depends on a traced value, is refused.
+    #[pyo3(signature = (func, *args))]
+    pub fn trace<'py>(
+        &self,
+        func: &Bound<'py, PyAny>,
+        args: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut runs = Vec::new();
+        let mut taken = Vec::new();
+        loop {
+            if runs.len() == TRACE_PATHS {
+                return Err(too_many_paths());
+            }
+            self.g.paths.borrow_mut().push(Path { taken, next: 0 });
+            let value = func.call1(args);
+            let path = (self.g.paths.borrow_mut().pop()).expect("the path pushed before the call");
+            let value = value?;
+            if path.next < path.taken.len() {
+                return Err(PyValueError::new_err(
+                    "the function takes fewer branches in a second run with the same truth values",
+                ));
+            }
+            taken = path.taken.clone();
+            runs.push((path.taken, value));
+            while taken.last().is_some_and(|&(_, value)| !value) {
+                taken.pop();
+            }
+            match taken.last_mut() {
+                Some(last) => last.1 = false,
+                None => break,
+            }
+        }
+        let join = func.py().import("rsdag")?.getattr("where")?;
+        self.joined(&join, &runs, 0)
     }
     /// A constant of this scope.
     pub fn constant(&self, v: f64) -> Tracer {
@@ -731,6 +854,26 @@ impl Scope {
         let g = self.g.graph.borrow();
         let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
         Ok(Program::new(tape, self.inputs.len(), roots.len(), symbolic))
+    }
+
+    fn joined<'py>(
+        &self,
+        join: &Bound<'py, PyAny>,
+        runs: &[(Vec<(ExprId, bool)>, Bound<'py, PyAny>)],
+        depth: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (taken, value) = &runs[0];
+        if runs.len() == 1 {
+            return Ok(value.clone());
+        }
+        let cond = Tracer {
+            g: self.g.clone(),
+            id: taken[depth].0,
+        };
+        let split = runs.partition_point(|(taken, _)| taken[depth].1);
+        let then = self.joined(join, &runs[..split], depth + 1)?;
+        let other = self.joined(join, &runs[split..], depth + 1)?;
+        selected(join, &Bound::new(join.py(), cond)?, &then, &other)
     }
 
     fn wrt_symbols(&self, wrt: &[usize]) -> PyResult<Vec<SymbolId>> {

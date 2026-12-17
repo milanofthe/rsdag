@@ -5,14 +5,23 @@
     y = f([1.0, 2.0], 0.5)             # numpy array
     J = jacobian(lambda x, t: ...)([1.0, 2.0], 0.5)   # (n_out, n_in) array
 
-Tracing is operator overloading: the function is called once with tracer
-values (scalars and numpy object arrays of tracers), every arithmetic
-operation and numpy ufunc records a node. Data-dependent Python control flow
-is not traceable; use `rsdag.where(cond, a, b)`. numpy's `where`, `clip`,
-`sign`, `heaviside`, `maximum`, `minimum` and comparisons with a tracer among
-their arguments are the functions of this package. With an array of tracers
-and no tracer among the arguments numpy runs its own loops, which take the
-truth value of a comparison, so call the functions of this package there.
+Tracing is operator overloading: the function is called with tracer values
+(scalars and numpy object arrays of tracers), every arithmetic operation and
+numpy ufunc records a node. numpy's `where`, `clip`, `sign`, `heaviside`,
+`maximum`, `minimum` and comparisons with a tracer among their arguments are
+the functions of this package.
+
+A Python branch on a traced value is a select: the function is called once
+per path through its branches, and the values of the runs are joined on the
+conditions (`Scope.trace`). The trace of
+
+    def step(t):
+        return 1.0 if t > 1.0 else 0.0
+
+is the expression of `where(t > 1.0, 1.0, 0.0)`. The number of paths has a
+bound, and `n` independent branches have `2^n` paths, so an elementwise
+condition over an array is `rsdag.where(cond, a, b)`, and a loop whose count
+depends on a traced value is not traceable.
 
 Programs compose: a traced function called with tracers inside another
 trace is recorded as a call to its program rather than unrolled. The outer
@@ -32,9 +41,8 @@ another scope:
     x, u, tau = s.param(ParamRole.State(0)), s.param(ParamRole.Input(0, 0)), s.param(ParamRole.Param())
     lag = s.close([((u - x) / tau, OutputRole.StateDeriv(0))])
 
-A Python function that cannot be traced, because it branches on its
-arguments, converts them to float or calls compiled code, is an extern
-function of a scope. Every evaluation of a program that reads a call of it
+A Python function that cannot be traced, because it converts its arguments
+to float or calls compiled code, is an extern function of a scope. Every evaluation of a program that reads a call of it
 calls the function with the values of the arguments. The derivatives come
 from `jacobian`, which returns the `n_outputs` by `n_inputs` matrix, or
 from central differences without it, and only a program that reads a
@@ -277,7 +285,9 @@ class Compiled(Dispatch):
 
     def _trace(self, arg_shapes):
         scope = Scope()
-        outputs, shape = _flatten_outputs(self.func(*(_fresh_inputs(scope, s) for s in arg_shapes)))
+        outputs, shape = _flatten_outputs(
+            scope.trace(self.func, *(_fresh_inputs(scope, s) for s in arg_shapes))
+        )
         if self.mode == "value":
             program = scope.compile(outputs)
         else:

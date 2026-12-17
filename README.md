@@ -504,8 +504,11 @@ J = jacobian(lorenz)(np.array([1.0, 2.0, 3.0]), 0.0)   # (3, 3), symbolic
 Js = jacobian(lorenz, sparse=True)       # the nonzeros; Js.pattern(x, t): rows, cols
 ```
 
-Data-dependent Python control flow is not traceable; `where(cond, a, b)`
-with `gt`, `lt`, ... expresses elementwise conditions.
+A Python branch on a traced value is a select: the function is called once
+per path through its branches, and the values of the runs are joined on the
+conditions. `where(cond, a, b)` with `gt`, `lt`, ... expresses elementwise
+conditions, and a loop whose count depends on a traced value is not
+traceable.
 
 ## Build
 

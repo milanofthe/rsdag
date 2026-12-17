@@ -29,8 +29,26 @@ Js = jacobian(lorenz, sparse=True)       # the nonzeros; Js.pattern(x, t): rows,
 ```
 
 `jit`, `jacobian` and `grad` trace on the first call and reuse the compiled
-program afterwards. Data-dependent Python control flow is not traceable;
-`where(cond, a, b)` with `gt`, `lt`, ... expresses elementwise conditions.
+program afterwards.
+
+## Branches
+
+A Python branch on a traced value is a select of the graph. The function is
+called once per path through its branches, and the values of the runs are
+joined on the conditions:
+
+```python
+def friction(v):
+    return 0.3 if v > 0.0 else -0.3 if v < 0.0 else 0.0
+
+f = jit(friction)                         # three runs, two selects
+```
+
+`Scope.trace(func, *args)` gives the value of such a function for tracers of
+a scope. `n` independent branches have `2^n` paths and the number of paths
+has a bound, so an elementwise condition over an array is
+`where(cond, a, b)` with `gt`, `lt`, ... . A loop whose count depends on a
+traced value is not traceable.
 
 ## Values and sparse derivatives
 
@@ -105,19 +123,22 @@ each output the indices of the parameters that it reads.
 
 ## Functions that are not traced
 
-A Python function that cannot be traced, for example because it branches
-on its arguments, converts them to float or calls compiled code, becomes an
-extern function of a scope. A call of it with tracers or numbers is a
+A Python function that cannot be traced, for example because it converts
+its arguments to float or calls compiled code, becomes an extern function
+of a scope. A call of it with tracers or numbers is a
 tracer, or a list of tracers for several outputs. Every evaluation of a
 program that reads the call calls the function with the values of the
 arguments.
 
 ```python
 import math
+import numpy as np
 from rsdag import Scope
 
+speeds, forces = np.linspace(-1.0, 1.0, 5), np.array([-0.3, -0.2, 0.0, 0.2, 0.3])
+
 def friction(v):
-    return 0.3 if v > 0.0 else -0.3 if v < 0.0 else 0.0
+    return float(np.interp(v, speeds, forces))
 
 def pair(a, b):
     return [math.sin(a) * b, math.exp(a - b)]
