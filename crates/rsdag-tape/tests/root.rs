@@ -7,7 +7,7 @@ use common::constants::REORDERED;
 use common::{outputs, sym};
 
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, RootError, Scope, SymbolId, F64};
-use rsdag_tape::{Cache, Tape};
+use rsdag_tape::{Cache, Program, Tape};
 
 /// Unit round-off of f64.
 const U: f64 = f64::EPSILON / 2.0;
@@ -368,4 +368,24 @@ fn a_root_survives_a_module() {
     let before = eval(&g, &[z, dz], &[a_s], &[0.4]);
     let after = eval(&loaded, &roots, &[a2], &[0.4]);
     assert_eq!(common::bits(&before), common::bits(&after));
+}
+
+/// A program whose parameters run in a prolog calls the root in its main
+/// phase with the same value as the program without a prolog.
+#[test]
+fn a_root_reads_parameters_of_a_prolog() {
+    let mut g: Graph<F64> = Graph::new();
+    let (a, a_s) = sym(&mut g, "a");
+    let (x, x_s) = sym(&mut g, "x");
+    let (z, scaled) = kepler_root(&mut g, 30, a);
+    let y = g.mul(x, z);
+    let roots = [y, scaled];
+    let syms = [a_s, x_s];
+    let plain = Tape::compile(&g, &roots, &syms, &Cache::new());
+    let split = Tape::compile_split(&g, &roots, &syms, &[true, false], &Cache::new());
+    let inputs = [0.3, 2.0];
+    let (mut w, mut got) = (vec![0.0; split.work_len()], vec![0.0; split.out_len()]);
+    split.eval_prolog_into(&inputs, &mut w);
+    split.eval_main_into(&inputs, &mut w, &mut got);
+    assert_eq!(common::bits(&got), common::bits(&outputs(&plain, &inputs)));
 }
