@@ -26,6 +26,15 @@ another scope:
     s = Scope()
     x, u, tau = s.param(ParamRole.State(0)), s.param(ParamRole.Input(0, 0)), s.param(ParamRole.Param())
     lag = s.close([((u - x) / tau, OutputRole.StateDeriv(0))])
+
+A quantity that a model defines implicitly is the root of residuals.
+`root(f, iterations)` takes a function with `Free` parameters and as many
+`Residual` outputs and gives a function that is called with the guesses,
+the other parameters and the absolute and relative tolerance. It returns
+the unknowns at the root and the scaled residual, which is at most 1 where
+the Newton iteration arrived:
+
+    z, scaled = root(kepler, 20)(0.0, a, 1e-12, 1e-12)
 """
 
 import builtins
@@ -36,14 +45,14 @@ import numpy as np
 from ._rsdag import (
     Crossing, Dispatch, Function, OutputRole, ParamRole, Program, Scope, Tracer,
     select as _select, matmul as _matmul, reduce as _reduce, solve as _solve,
-    set_threads, threads,
+    root, set_threads, threads,
 )
 
 __all__ = [
     "Scope", "Tracer", "Program", "Function", "ParamRole", "OutputRole", "Crossing",
     "trace", "jit", "jacobian", "grad", "where", "clip",
     "gt", "ge", "lt", "le", "eq", "ne",
-    "dot", "matmul", "sum", "solve", "set_threads", "threads",
+    "dot", "matmul", "sum", "solve", "root", "set_threads", "threads",
 ]
 
 
