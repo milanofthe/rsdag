@@ -8,7 +8,11 @@
 Tracing is operator overloading: the function is called once with tracer
 values (scalars and numpy object arrays of tracers), every arithmetic
 operation and numpy ufunc records a node. Data-dependent Python control flow
-is not traceable; use `rsdag.where(cond, a, b)`.
+is not traceable; use `rsdag.where(cond, a, b)`. numpy's `where`, `clip`,
+`sign`, `heaviside`, `maximum`, `minimum` and comparisons with a tracer among
+their arguments are the functions of this package. With an array of tracers
+and no tracer among the arguments numpy runs its own loops, which take the
+truth value of a comparison, so call the functions of this package there.
 
 Programs compose: a traced function called with tracers inside another
 trace is one instance of its program there, not unrolled, and the outer
@@ -41,7 +45,7 @@ from ._rsdag import (
 __all__ = [
     "Scope", "Tracer", "Program", "Function", "ParamRole", "OutputRole", "Crossing",
     "trace", "jit", "jacobian", "grad", "where", "maximum", "minimum", "clip",
-    "gt", "ge", "lt", "le", "eq", "ne",
+    "sign", "heaviside", "gt", "ge", "lt", "le", "eq", "ne",
     "dot", "matmul", "sum", "set_threads", "threads",
 ]
 
@@ -129,35 +133,86 @@ def ne(a, b):
     return _compare_as_objects(np.not_equal, a, b)
 
 
-def _extremum(ufunc, method, a, b):
-    if not (_is_traced(a) or _is_traced(b)):
-        return ufunc(a, b)
-    x, y = np.broadcast_arrays(np.asarray(a, dtype=object), np.asarray(b, dtype=object))
-    out = np.empty(x.shape, dtype=object)
-    for idx in np.ndindex(x.shape):
-        xi, yi = x[idx], y[idx]
-        if isinstance(xi, Tracer):
-            out[idx] = getattr(xi, method)(yi)
-        elif isinstance(yi, Tracer):
-            out[idx] = getattr(yi, method)(xi)
+def _elementwise_symmetric(ufunc, method, *args):
+    if not builtins.any(_is_traced(a) for a in args):
+        return ufunc(*args)
+    arrays = np.broadcast_arrays(*(np.asarray(a, dtype=object) for a in args))
+    out = np.empty(arrays[0].shape, dtype=object)
+    for idx in np.ndindex(out.shape):
+        elements = [a[idx] for a in arrays]
+        traced = next((k for k, e in enumerate(elements) if isinstance(e, Tracer)), None)
+        if traced is None:
+            out[idx] = ufunc(*elements)
         else:
-            out[idx] = ufunc(xi, yi)
+            out[idx] = getattr(elements.pop(traced), method)(*elements)
     return out if out.shape else out[()]
 
 
 def maximum(a, b):
-    """Elementwise maximum over tracers, numbers and arrays of them."""
-    return _extremum(np.maximum, "maximum", a, b)
+    """Elementwise maximum over tracers, numbers and arrays of them. A NaN
+    is passed over, as by numpy's `fmax`."""
+    return _elementwise_symmetric(np.maximum, "maximum", a, b)
 
 
 def minimum(a, b):
-    """Elementwise minimum over tracers, numbers and arrays of them."""
-    return _extremum(np.minimum, "minimum", a, b)
+    """Elementwise minimum over tracers, numbers and arrays of them. A NaN
+    is passed over, as by numpy's `fmin`."""
+    return _elementwise_symmetric(np.minimum, "minimum", a, b)
 
 
 def clip(x, lo, hi):
-    """Elementwise clamp through `maximum` and `minimum`."""
-    return minimum(maximum(x, lo), hi)
+    """Elementwise clamp through `maximum` and `minimum`, without a bound
+    that is None as in numpy."""
+    if lo is not None:
+        x = maximum(x, lo)
+    if hi is not None:
+        x = minimum(x, hi)
+    return x
+
+
+def sign(x):
+    """Elementwise sign over tracers, numbers and arrays of them."""
+    return _elementwise_symmetric(np.sign, "sign", x)
+
+
+def heaviside(x, h0):
+    """The step function over tracers, numbers and arrays of them: 0 for a
+    negative `x`, 1 for a positive one and `h0` at zero."""
+    return where(gt(x, 0.0), 1.0, where(lt(x, 0.0), 0.0, where(eq(x, 0.0), h0, x)))
+
+
+_UFUNCS = {
+    np.maximum: maximum, np.minimum: minimum, np.fmax: maximum, np.fmin: minimum,
+    np.sign: sign, np.heaviside: heaviside,
+    np.greater: gt, np.greater_equal: ge, np.less: lt, np.less_equal: le,
+    np.equal: eq, np.not_equal: ne,
+}
+
+
+def _array_ufunc(ufunc, method, inputs, kwargs):
+    record = _UFUNCS.get(ufunc)
+    if record is not None and method == "__call__" and not kwargs:
+        return record(*inputs)
+    numpy_loop_over_objects = getattr(ufunc, method)
+    out = numpy_loop_over_objects(
+        *(np.asarray(v, dtype=object) if isinstance(v, Tracer) else v for v in inputs),
+        **(kwargs or {}),
+    )
+    return out[()] if isinstance(out, np.ndarray) and not out.shape else out
+
+
+def _clip(a, a_min=None, a_max=None):
+    return clip(a, a_min, a_max)
+
+
+_FUNCTIONS = {np.where: where, np.clip: _clip}
+
+
+def _array_function(func, args, kwargs):
+    record = _FUNCTIONS.get(func)
+    if record is not None:
+        return record(*args, **kwargs)
+    return func._implementation(*args, **kwargs)
 
 
 def _is_traced(v):

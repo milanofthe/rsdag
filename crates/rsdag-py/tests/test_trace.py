@@ -69,6 +69,62 @@ def test_maximum_minimum_and_clip_select_exactly():
     assert np.array_equal(rsdag.clip(x, -1.0, 1.0), np.clip(x, -1.0, 1.0))
 
 
+PAIRS = [
+    (-1.5, 0.5), (2.0, -2.0), (0.3, 0.3), (0.0, -0.0), (-0.0, 0.0), (0.0, 1.0),
+    (-1.0, 0.0), (np.inf, 1.0), (-np.inf, -1.0), (1e-300, -1e-300),
+]
+
+NUMPY_FUNCTIONS = [
+    lambda a, b: np.sign(a),
+    lambda a, b: np.maximum(a, b),
+    lambda a, b: np.minimum(a, b),
+    lambda a, b: np.fmax(a, 0.25),
+    lambda a, b: np.fmin(0.25, a),
+    lambda a, b: np.clip(a, -1.0, b),
+    lambda a, b: np.clip(a, None, 0.25),
+    lambda a, b: np.clip(a, -0.25, None),
+    lambda a, b: np.where(a > b, a, 2.0 * b),
+    lambda a, b: np.where(np.greater_equal(a, b), 1.0, -1.0),
+    lambda a, b: np.where(np.less(a, b), 1.0, -1.0),
+    lambda a, b: np.where(np.less_equal(a, b), 1.0, -1.0),
+    lambda a, b: np.where(np.equal(a, b), 1.0, -1.0),
+    lambda a, b: np.where(np.not_equal(a, b), 1.0, -1.0),
+    lambda a, b: np.heaviside(a, 0.5),
+    lambda a, b: np.heaviside(a, b),
+]
+
+
+@pytest.mark.parametrize("function", NUMPY_FUNCTIONS)
+def test_numpy_functions_of_a_tracer_select_as_numpy_does(function):
+    f = jit(function)
+    for a, b in PAIRS:
+        got, want = f(a, b), function(a, b)
+        assert got == want, (a, b)
+
+
+def test_numpy_functions_of_a_tracer_and_an_array_are_elementwise():
+    y = np.array([-1.0, 0.0, 0.5, 2.0])
+    f = jit(lambda a: [*np.maximum(a, y), *np.minimum(y, a), *np.where(a > y, a, y), *np.clip(y, a, None)])
+    for a in (-2.0, 0.25, 3.0):
+        want = [*np.maximum(a, y), *np.minimum(y, a), *np.where(a > y, a, y), *np.clip(y, a, None)]
+        assert np.array_equal(f(a), want)
+
+
+def test_numpy_loops_over_objects_call_the_operators_and_methods_of_a_tracer():
+    y = np.array([1.0, -2.0, 0.5])
+
+    def function(a, b):
+        products = y * a + np.float64(2.0) * b
+        return [
+            *products, np.add(a, 1.0), np.multiply(b, a), np.arctan2(a, b), np.power(a, 2),
+            np.add.reduce(np.stack([a, b, a])), np.hypot(a, np.float64(3.0)), *np.hstack([a, b]),
+            ]
+
+    f = jit(function)
+    a, b = 0.7, -1.3
+    assert np.allclose(f(a, b), function(a, b), rtol=LIBM, atol=LIBM)
+
+
 def test_native_matches_the_interpreter():
     f = jit(lorenz, native=True)
     x = np.array([1.0, 2.0, 3.0])
