@@ -82,10 +82,6 @@ pub(crate) trait Isa {
     /// A register's `LANES` values from or to memory.
     fn load(&mut self, r: u8, base: Base, off: usize);
     fn store(&mut self, r: u8, base: Base, off: usize);
-    /// One value, into a register's first lane or from it (the scalar
-    /// arguments and result of a host call made lane by lane).
-    fn load_lane(&mut self, r: u8, base: Base, off: usize);
-    fn store_lane(&mut self, r: u8, base: Base, off: usize);
     fn fconst(&mut self, r: u8, v: f64);
     fn mov(&mut self, d: u8, a: u8);
 

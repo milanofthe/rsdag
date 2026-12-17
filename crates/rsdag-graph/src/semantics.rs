@@ -252,7 +252,10 @@ impl MulAdd for Split {
 /// that computes them in its own instructions (it must take the same
 /// steps).
 pub mod exp_ln {
-    pub use super::{exp_core, exp_with, ln_core, ln_with};
+    pub use super::{
+        emit_exp_ln, exp_core, exp_with, ln_core, ln_with, ExpLnArg, ExpLnBackend, ExpLnGuard,
+        ExpLnOp,
+    };
     pub use super::{EXP_INDEX_MASK, EXP_SHIFT, EXP_UNBIAS, LN_EXP_MASK, LN_INDEX_MASK, LN_SHIFT};
     pub use crate::constants::{
         EXP_AT_LIMIT, EXP_INV_LN2_N, EXP_LIMIT, EXP_LN2_HI_N, EXP_LN2_LO_N, EXP_POLY,
@@ -277,64 +280,268 @@ pub const LN_SHIFT: u32 = F64_FRAC_BITS - LN_TABLE_BITS;
 /// The sign and exponent bits of an `f64`.
 pub const LN_EXP_MASK: u64 = u64::MAX << F64_FRAC_BITS;
 
+/// Binary floating-point operations used by [`emit_exp`] and [`emit_ln`].
+#[derive(Clone, Copy)]
+pub enum ExpLnOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+/// Operand of [`ExpLnBackend::bin`] or [`ExpLnBackend::madd`]: either a value
+/// in a register or a scalar constant.
+#[derive(Clone, Copy)]
+pub enum ExpLnArg<V> {
+    V(V),
+    C(f64),
+}
+
+/// Domain and special-value guard applied by [`ExpLnBackend::guard`].
+#[derive(Clone, Copy)]
+pub enum ExpLnGuard<V> {
+    ZeroIfLt(f64),
+    XIfNan,
+    IfGt(f64, V),
+    XIfNlt(f64),
+    CIfLe(f64, f64),
+}
+
+/// Primitive operations over which [`emit_exp`] and [`emit_ln`] express the
+/// exponential and the logarithm once for the Rust reference and every native
+/// code generator.
+pub trait ExpLnBackend {
+    type Val: Copy;
+    type Reg: Copy;
+    type GuardSkip;
+
+    fn bin(&mut self, op: ExpLnOp, d: Self::Reg, a: Self::Val, b: ExpLnArg<Self::Val>)
+        -> Self::Val;
+    fn madd(
+        &mut self,
+        d: Self::Reg,
+        a: Self::Val,
+        b: ExpLnArg<Self::Val>,
+        c: ExpLnArg<Self::Val>,
+    ) -> Self::Val;
+    fn exp_table_scale(
+        &mut self,
+        t: Self::Val,
+        tail: Self::Reg,
+        scale: Self::Reg,
+        tmp1: Self::Reg,
+        tmp2: Self::Reg,
+    ) -> (Self::Val, Self::Val);
+    fn ln_table_reduce(&mut self, x: Self::Val, regs: [Self::Reg; 6]) -> [Self::Val; 6];
+    fn begin_exp_guards(&mut self, x: Self::Val) -> Self::GuardSkip;
+    fn end_exp_guards(&mut self, skip: Self::GuardSkip);
+    fn guard(
+        &mut self,
+        d: Self::Reg,
+        v: Self::Val,
+        x: Self::Val,
+        g: ExpLnGuard<Self::Val>,
+    ) -> Self::Val;
+}
+
+/// Shared `exp` (`ln == false`) and `ln` (`ln == true`) algorithm over `B`.
+/// When `GUARDED` is true, also applies the [`EXP_LIMIT`] linear tail and
+/// [`LN_FLOOR`] clamp.
+#[inline(always)]
+pub fn emit_exp_ln<B: ExpLnBackend, const GUARDED: bool>(
+    b: &mut B,
+    ln: bool,
+    x: B::Val,
+    d: B::Reg,
+    [r_a, r_b, r_c, r_e, r_f]: [B::Reg; 5],
+    r_extra: B::Reg,
+) -> B::Val {
+    use ExpLnArg::{C, V};
+    use ExpLnGuard::*;
+    use ExpLnOp::*;
+    if ln {
+        let [kd, z, invc, c_row, logc_hi, logc_lo] =
+            b.ln_table_reduce(x, [r_b, r_e, r_a, r_c, r_f, d]);
+        let r = b.bin(Sub, r_e, z, V(c_row));
+        let r = b.bin(Mul, r_e, r, V(invc));
+        let w = b.madd(r_a, kd, C(LN_LN2_HI), V(logc_hi));
+        let hi = b.bin(Add, r_c, w, V(r));
+        let lo = b.bin(Sub, r_a, w, V(hi));
+        let lo = b.bin(Add, r_a, lo, V(r));
+        let k_lo = b.madd(r_f, kd, C(LN_LN2_LO), V(logc_lo));
+        let lo = b.bin(Add, r_a, lo, V(k_lo));
+        let a = LN_POLY;
+        let r2 = b.bin(Mul, r_f, r, V(r));
+        let q01 = b.madd(r_b, r, C(a[1]), C(a[0]));
+        let q23 = b.madd(d, r, C(a[3]), C(a[2]));
+        let q03 = b.madd(r_b, r2, V(q23), V(q01));
+        let q45 = b.madd(d, r, C(a[5]), C(a[4]));
+        let q46 = b.madd(d, r2, C(a[6]), V(q45));
+        let r4 = b.bin(Mul, r_extra, r2, V(r2));
+        let poly = b.madd(r_b, r4, V(q46), V(q03));
+        let t = b.madd(r_a, r2, C(-0.5), V(lo));
+        let r3 = b.bin(Mul, r_f, r2, V(r));
+        let t = b.madd(r_a, r3, V(poly), V(t));
+        let v = b.bin(Add, d, t, V(hi));
+        let v = b.guard(d, v, x, XIfNlt(f64::INFINITY));
+        return if GUARDED {
+            b.guard(d, v, x, CIfLe(LN_FLOOR, LN_AT_FLOOR))
+        } else {
+            v
+        };
+    }
+    let t = b.madd(r_a, x, C(EXP_INV_LN2_N), C(MAGIC));
+    let kd = b.bin(Sub, r_b, t, C(MAGIC));
+    let r = b.madd(r_c, kd, C(-EXP_LN2_HI_N), V(x));
+    let r = b.madd(r_c, kd, C(-EXP_LN2_LO_N), V(r));
+    let (tail, scale) = b.exp_table_scale(t, r_f, d, r_b, r_e);
+    let [c2, c3, c4, c5] = EXP_POLY;
+    let r2 = b.bin(Mul, r_a, r, V(r));
+    let p23 = b.madd(r_b, r, C(c3), C(c2));
+    let p45 = b.madd(r_e, r, C(c5), C(c4));
+    let p = b.bin(Add, r_f, tail, V(r));
+    let p = b.madd(r_f, r2, V(p23), V(p));
+    let r4 = b.bin(Mul, r_a, r2, V(r2));
+    let p = b.madd(r_f, r4, V(p45), V(p));
+    let v = b.madd(d, scale, V(p), V(scale));
+    let v = b.bin(Mul, d, v, C(EXP_UNBIAS));
+    let skip = if GUARDED {
+        Some(b.begin_exp_guards(x))
+    } else {
+        None
+    };
+    let v = b.guard(d, v, x, ZeroIfLt(EXP_UNDERFLOW));
+    let mut v = b.guard(d, v, x, XIfNan);
+    if let Some(skip) = skip {
+        let lin = b.bin(Sub, r_extra, x, C(EXP_LIMIT));
+        let lin = b.bin(Add, r_extra, lin, C(1.0));
+        let lin = b.bin(Mul, r_extra, lin, C(EXP_AT_LIMIT));
+        v = b.guard(d, v, x, IfGt(EXP_LIMIT, lin));
+        b.end_exp_guards(skip);
+    }
+    v
+}
+
+struct ScalarExpLn<M>(std::marker::PhantomData<M>);
+
+impl<M: MulAdd> ExpLnBackend for ScalarExpLn<M> {
+    type Val = f64;
+    type Reg = ();
+    type GuardSkip = ();
+
+    #[inline(always)]
+    fn bin(&mut self, op: ExpLnOp, (): (), a: f64, b: ExpLnArg<f64>) -> f64 {
+        let b = match b {
+            ExpLnArg::V(v) => v,
+            ExpLnArg::C(c) => c,
+        };
+        match op {
+            ExpLnOp::Add => a + b,
+            ExpLnOp::Sub => a - b,
+            ExpLnOp::Mul => a * b,
+        }
+    }
+    #[inline(always)]
+    fn madd(&mut self, (): (), a: f64, b: ExpLnArg<f64>, c: ExpLnArg<f64>) -> f64 {
+        let b = match b {
+            ExpLnArg::V(v) => v,
+            ExpLnArg::C(c) => c,
+        };
+        let c = match c {
+            ExpLnArg::V(v) => v,
+            ExpLnArg::C(c) => c,
+        };
+        M::mul_add(a, b, c)
+    }
+    #[inline(always)]
+    fn exp_table_scale(&mut self, t: f64, (): (), (): (), (): (), (): ()) -> (f64, f64) {
+        let ki = t.to_bits();
+        let j = (ki & EXP_INDEX_MASK) as usize;
+        let tail = f64::from_bits(EXP_TABLE[2 * j]);
+        let scale = f64::from_bits(EXP_TABLE[2 * j + 1].wrapping_add(ki << EXP_SHIFT));
+        (tail, scale)
+    }
+    #[inline(always)]
+    fn ln_table_reduce(&mut self, x: f64, _: [(); 6]) -> [f64; 6] {
+        let ix = x.to_bits();
+        let tmp = ix.wrapping_sub(LN_OFF);
+        let i = ((tmp >> LN_SHIFT) & LN_INDEX_MASK) as usize;
+        let kd = ((tmp as i64) >> F64_FRAC_BITS) as f64;
+        let z = f64::from_bits(ix.wrapping_sub(tmp & LN_EXP_MASK));
+        let [invc, c, logc_hi, logc_lo] = LN_TABLE[i];
+        [kd, z, invc, c, logc_hi, logc_lo]
+    }
+    #[inline(always)]
+    fn begin_exp_guards(&mut self, _x: f64) {}
+    #[inline(always)]
+    fn end_exp_guards(&mut self, (): ()) {}
+    #[inline(always)]
+    fn guard(&mut self, (): (), v: f64, x: f64, g: ExpLnGuard<f64>) -> f64 {
+        match g {
+            ExpLnGuard::ZeroIfLt(c) => {
+                if x < c {
+                    0.0
+                } else {
+                    v
+                }
+            }
+            ExpLnGuard::XIfNan => {
+                if x.is_nan() {
+                    x
+                } else {
+                    v
+                }
+            }
+            ExpLnGuard::IfGt(c, t) => {
+                if x > c {
+                    t
+                } else {
+                    v
+                }
+            }
+            ExpLnGuard::XIfNlt(c) => {
+                if x.is_nan() || x >= c {
+                    x
+                } else {
+                    v
+                }
+            }
+            ExpLnGuard::CIfLe(c, repl) => {
+                if x <= c {
+                    repl
+                } else {
+                    v
+                }
+            }
+        }
+    }
+}
+
 /// `exp(x)` for `x <= EXP_LIMIT` (and NaN), multiply-adds by `M`: `x = k
 /// ln 2 / N + r`, `exp(x) = 2^(k / N) exp(r)`. Zero below the subnormals.
 #[inline(always)]
 pub fn exp_with<M: MulAdd>(x: f64) -> f64 {
-    let t = M::mul_add(x, EXP_INV_LN2_N, MAGIC);
-    let kd = t - MAGIC;
-    let ki = t.to_bits();
-    let r = M::mul_add(kd, -EXP_LN2_HI_N, x);
-    let r = M::mul_add(kd, -EXP_LN2_LO_N, r);
-    let j = (ki & EXP_INDEX_MASK) as usize;
-    let tail = f64::from_bits(EXP_TABLE[2 * j]);
-    let scale = f64::from_bits(EXP_TABLE[2 * j + 1].wrapping_add(ki << EXP_SHIFT));
-    let [c2, c3, c4, c5] = EXP_POLY;
-    let r2 = r * r;
-    let p23 = M::mul_add(r, c3, c2);
-    let p45 = M::mul_add(r, c5, c4);
-    let p = M::mul_add(r2, p23, tail + r);
-    let p = M::mul_add(r2 * r2, p45, p);
-    let v = M::mul_add(scale, p, scale) * EXP_UNBIAS;
-    let v = if x < EXP_UNDERFLOW { 0.0 } else { v };
-    if x.is_nan() {
-        x
-    } else {
-        v
-    }
+    emit_exp_ln::<_, false>(
+        &mut ScalarExpLn::<M>(std::marker::PhantomData),
+        false,
+        x,
+        (),
+        [(); 5],
+        (),
+    )
 }
 
 /// `ln(x)` for normal `x > 0` (and `+inf`, NaN), multiply-adds by `M`: `x
 /// = 2^k z`, `log x = k ln 2 + logc + log1p(r)` with `r = (z - c) invc`.
 #[inline(always)]
 pub fn ln_with<M: MulAdd>(x: f64) -> f64 {
-    let ix = x.to_bits();
-    let tmp = ix.wrapping_sub(LN_OFF);
-    let i = ((tmp >> LN_SHIFT) & LN_INDEX_MASK) as usize;
-    let kd = ((tmp as i64) >> F64_FRAC_BITS) as f64;
-    let z = f64::from_bits(ix.wrapping_sub(tmp & LN_EXP_MASK));
-    let [invc, c, logc_hi, logc_lo] = LN_TABLE[i];
-    let r = (z - c) * invc;
-    let w = M::mul_add(kd, LN_LN2_HI, logc_hi);
-    let hi = w + r;
-    let lo = (w - hi) + r;
-    let lo = lo + M::mul_add(kd, LN_LN2_LO, logc_lo);
-    let a = LN_POLY;
-    let r2 = r * r;
-    let q01 = M::mul_add(r, a[1], a[0]);
-    let q23 = M::mul_add(r, a[3], a[2]);
-    let q45 = M::mul_add(r, a[5], a[4]);
-    let q03 = M::mul_add(r2, q23, q01);
-    let q46 = M::mul_add(r2, a[6], q45);
-    let p = M::mul_add(r2 * r2, q46, q03);
-    let t = M::mul_add(r2, -0.5, lo);
-    let t = M::mul_add(r2 * r, p, t);
-    let v = t + hi;
-    if x.is_nan() || x == f64::INFINITY {
-        x
-    } else {
-        v
-    }
+    emit_exp_ln::<_, false>(
+        &mut ScalarExpLn::<M>(std::marker::PhantomData),
+        true,
+        x,
+        (),
+        [(); 5],
+        (),
+    )
 }
 
 #[cfg(target_arch = "x86_64")]

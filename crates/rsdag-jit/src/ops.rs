@@ -32,10 +32,21 @@ pub(crate) fn routine<I: Isa>(op: &Op) -> Option<*const ()> {
             UnaryOp::Sqrt | UnaryOp::Abs | UnaryOp::Sign => return None,
             UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc if I::round_inline() => return None,
             UnaryOp::Exp | UnaryOp::Ln => return None,
+            _ if I::LANES > 1 => crate::host::h_unary_lanes as *const (),
             _ => crate::host::unary_addr(op).0,
         },
+        Op::Binary(..) if I::LANES > 1 => crate::host::h_binary_lanes as *const (),
         Op::Binary(..) => crate::host::h_binary as *const (),
-        Op::Powi(_, n) if powi_inline(n).is_none() => crate::host::h_powi as *const (),
+        Op::Powi(_, n) if powi_inline(n).is_none() => {
+            if I::LANES > 1 {
+                crate::host::h_powi_lanes as *const ()
+            } else {
+                crate::host::h_powi as *const ()
+            }
+        }
+        Op::Reduce(ReduceOp::Min | ReduceOp::Max, ..) if I::LANES > 1 => {
+            crate::host::h_reduce_lanes as *const ()
+        }
         Op::Reduce(ReduceOp::Min | ReduceOp::Max, ..) => crate::host::h_reduce as *const (),
         Op::Call { .. } | Op::CallProlog { .. } => crate::host::h_call as *const (),
         Op::Gemv { .. } | Op::Gemm { .. } => crate::host::h_kernel as *const (),

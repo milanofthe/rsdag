@@ -127,7 +127,7 @@ fn lane_gather_len<I: Isa>(op: &Op) -> usize {
     let l = I::LANES;
     match *op {
         _ if minmax_inline::<I>(op) => 0,
-        Op::Reduce(ReduceOp::Min | ReduceOp::Max, _, n) => n as usize * l + n as usize + l,
+        Op::Reduce(ReduceOp::Min | ReduceOp::Max, _, n) => (n as usize).max(1) * l,
         _ if routine::<I>(op).is_some() => LANE_HOST_CALL_VALUES * l,
         _ => 0,
     }
@@ -1461,56 +1461,27 @@ impl<'a, I: Isa> Emitter<'a, I> {
         self.isa.call(addr, args);
     }
     fn call_into(&mut self, dst: u32, addr: *const (), args: &[Arg]) {
-        if I::LANES == 1 {
-            self.call(addr, args);
-            let r = self.fresh_for(dst);
-            self.isa.mov(r, I::RESULT);
-            self.put(dst, r);
-            return;
-        }
+        debug_assert_eq!(I::LANES, 1, "lane code calls batched host routines");
+        self.call(addr, args);
+        let r = self.fresh_for(dst);
+        self.isa.mov(r, I::RESULT);
+        self.put(dst, r);
+    }
+    fn call_lanes_in_place(&mut self, dst: u32, addr: *const (), fargs: &[u8], iargs: &[IArg]) {
         let l = I::LANES;
         let base = self.layout.gather_start * F64_BYTES;
-        let mut nf = 0;
-        for a in args {
-            if let Arg::F(r) = *a {
-                self.isa.store(r, Base::Work, base + nf * l * F64_BYTES);
-                nf += 1;
-            }
-        }
-        let res = base + nf * l * F64_BYTES;
-        self.call_lanes(dst, addr, res, |e, lane| {
-            let mut j = 0;
-            args.iter()
-                .map(|a| match *a {
-                    Arg::F(_) => {
-                        let r = e.fresh();
-                        e.isa
-                            .load_lane(r, Base::Work, base + (j * l + lane) * F64_BYTES);
-                        j += 1;
-                        Arg::F(r)
-                    }
-                    Arg::I(i) => Arg::I(i),
-                })
-                .collect()
-        });
-    }
-    fn call_lanes(
-        &mut self,
-        dst: u32,
-        addr: *const (),
-        res: usize,
-        mut lane_args: impl FnMut(&mut Self, usize) -> Vec<Arg>,
-    ) {
-        for lane in 0..I::LANES {
-            self.release_except(&[]);
-            let args = lane_args(self, lane);
-            self.call(addr, &args);
-            self.isa
-                .store_lane(I::RESULT, Base::Work, res + lane * F64_BYTES);
+        for (j, &r) in fargs.iter().enumerate() {
+            self.isa.store(r, Base::Work, base + j * l * F64_BYTES);
         }
         self.release_except(&[]);
+        let mut args = Vec::with_capacity(iargs.len() + 2);
+        args.extend(iargs.iter().copied().map(Arg::I));
+        args.push(Arg::I(IArg::WorkAddr(base)));
+        args.push(Arg::I(IArg::Imm(l as u64)));
+        self.call(addr, &args);
+        self.release_except(&[]);
         let r = self.fresh_for(dst);
-        self.isa.load(r, Base::Work, res);
+        self.isa.load(r, Base::Work, base);
         self.put(dst, r);
     }
     fn gather(&mut self, slots: &[u32]) -> usize {
@@ -1685,22 +1656,37 @@ impl<'a, I: Isa> Emitter<'a, I> {
                 }
                 (_, None) => {
                     let x = self.get(a);
-                    self.call_into(
-                        dst,
-                        host::h_powi as *const (),
-                        &[Arg::F(x), Arg::I(IArg::Imm(n as i64 as u64))],
-                    );
+                    let exp = IArg::Imm(n as i64 as u64);
+                    if I::LANES > 1 {
+                        self.call_lanes_in_place(
+                            dst,
+                            host::h_powi_lanes as *const (),
+                            &[x],
+                            &[exp],
+                        );
+                    } else {
+                        self.call_into(dst, host::h_powi as *const (), &[Arg::F(x), Arg::I(exp)]);
+                    }
                 }
             },
             Op::Unary(uop, a) => self.unary(dst, uop, a),
             Op::Binary(bop, a, b) => {
                 let (x, y) = (self.get(a), self.get(b));
-                let code = Arg::I(IArg::Imm(BinOp::code(bop) as u64));
-                self.call_into(
-                    dst,
-                    host::h_binary as *const (),
-                    &[code, Arg::F(x), Arg::F(y)],
-                );
+                let code = IArg::Imm(BinOp::code(bop) as u64);
+                if I::LANES > 1 {
+                    self.call_lanes_in_place(
+                        dst,
+                        host::h_binary_lanes as *const (),
+                        &[x, y],
+                        &[code],
+                    );
+                } else {
+                    self.call_into(
+                        dst,
+                        host::h_binary as *const (),
+                        &[Arg::I(code), Arg::F(x), Arg::F(y)],
+                    );
+                }
             }
             Op::Cmp(cop, a, b) => {
                 let (x, y) = (self.get(a), self.get(b));
@@ -1802,23 +1788,17 @@ impl<'a, I: Isa> Emitter<'a, I> {
                     self.isa.store(r, Base::Work, base + j * l * F64_BYTES);
                     self.release_except(&[]);
                 }
-                let (one_lane_terms, results) =
-                    (base + m * l * F64_BYTES, base + (m * l + m) * F64_BYTES);
-                self.call_lanes(dst, host::h_reduce as *const (), results, |e, lane| {
-                    for j in 0..m {
-                        let t = e.fresh();
-                        e.isa
-                            .load_lane(t, Base::Work, base + (j * l + lane) * F64_BYTES);
-                        e.isa
-                            .store_lane(t, Base::Work, one_lane_terms + j * F64_BYTES);
-                        e.release_except(&[]);
-                    }
-                    vec![
-                        Arg::I(IArg::Imm(host::reduce_code(rop))),
-                        Arg::I(IArg::WorkAddr(one_lane_terms)),
-                        Arg::I(IArg::Imm(m as u64)),
-                    ]
-                });
+                let call_args = [
+                    Arg::I(IArg::Imm(host::reduce_code(rop))),
+                    Arg::I(IArg::WorkAddr(base)),
+                    Arg::I(IArg::Imm(m as u64)),
+                    Arg::I(IArg::Imm(l as u64)),
+                ];
+                self.call(host::h_reduce_lanes as *const (), &call_args);
+                self.release_except(&[]);
+                let r = self.fresh_for(dst);
+                self.isa.load(r, Base::Work, base);
+                self.put(dst, r);
             }
             ReduceOp::Min | ReduceOp::Max => {
                 let at = self.gather(args);
@@ -2146,6 +2126,14 @@ impl<'a, I: Isa> Emitter<'a, I> {
         };
         match inline {
             Some(r) => self.put(dst, r),
+            None if I::LANES > 1 => {
+                self.call_lanes_in_place(
+                    dst,
+                    host::h_unary_lanes as *const (),
+                    &[x],
+                    &[IArg::Imm(uop.code() as u64)],
+                );
+            }
             None => {
                 let (addr, code) = host::unary_addr(uop);
                 let args: Vec<Arg> = code

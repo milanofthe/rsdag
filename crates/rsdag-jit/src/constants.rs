@@ -57,9 +57,9 @@ pub(crate) const FLOAT_REG_NUMBERS: usize = 32;
 /// holds: `a`, then `x` or `b`, then the accumulator.
 pub(crate) const KERNEL_OPERANDS_A_XB_ACCUMULATOR: usize = 3;
 
-/// The values per lane that the gather area of lane code holds for a host
-/// call: two arguments and the result.
-pub(crate) const LANE_HOST_CALL_VALUES: usize = 3;
+/// The values per lane that the gather area of lane code holds for a batched
+/// host call: up to two argument vectors, with the result written in place.
+pub(crate) const LANE_HOST_CALL_VALUES: usize = 2;
 
 /// The cost of the scalar code per instance when the lanes are forced, so
 /// that the scalar code is never the cheaper way. The division leaves

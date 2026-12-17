@@ -51,11 +51,37 @@ unsafe extern "C" fn h_sincos<const SIN_FIRST: bool>(x: f64, saved: *mut f64) ->
 pub(crate) extern "C" fn h_unary_ext(op: u32, x: f64) -> f64 {
     unary_f64(UnaryOp::from_code(op), x)
 }
+pub(crate) extern "C" fn h_unary_lanes(op: u32, buf: *mut f64, lanes: usize) {
+    let op = UnaryOp::from_code(op);
+    // SAFETY: the emitted lane code wrote `lanes` contiguous values at `buf`.
+    let xs = unsafe { std::slice::from_raw_parts_mut(buf, lanes) };
+    for x in xs {
+        *x = unary_f64(op, *x);
+    }
+}
 pub(crate) extern "C" fn h_binary(op: u32, x: f64, y: f64) -> f64 {
     binary_f64(BinOp::from_code(op), x, y)
 }
+pub(crate) extern "C" fn h_binary_lanes(op: u32, buf: *mut f64, lanes: usize) {
+    let op = BinOp::from_code(op);
+    // SAFETY: the emitted lane code wrote `a` then `b` (`2 * lanes` values) at `buf`.
+    let xs = unsafe {
+        std::slice::from_raw_parts_mut(buf, crate::constants::LANE_HOST_CALL_VALUES * lanes)
+    };
+    let (a, b) = xs.split_at_mut(lanes);
+    for (x, &y) in a.iter_mut().zip(b.iter()) {
+        *x = binary_f64(op, *x, y);
+    }
+}
 pub(crate) extern "C" fn h_powi(x: f64, n: i64) -> f64 {
     rsdag_graph::semantics::powi_f64(x, n as i32)
+}
+pub(crate) extern "C" fn h_powi_lanes(n: i64, buf: *mut f64, lanes: usize) {
+    // SAFETY: the emitted lane code wrote `lanes` contiguous values at `buf`.
+    let xs = unsafe { std::slice::from_raw_parts_mut(buf, lanes) };
+    for x in xs {
+        *x = rsdag_graph::semantics::powi_f64(*x, n as i32);
+    }
 }
 
 pub(crate) fn reduce_code(op: ReduceOp) -> u64 {
@@ -66,15 +92,33 @@ pub(crate) fn reduce_code(op: ReduceOp) -> u64 {
         ReduceOp::Max => 3,
     }
 }
-pub(crate) extern "C" fn h_reduce(op: u64, ptr: *const f64, len: usize) -> f64 {
-    let xs = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let op = match op {
+fn reduce_op(op: u64) -> ReduceOp {
+    match op {
         0 => ReduceOp::Sum,
         1 => ReduceOp::Product,
         2 => ReduceOp::Min,
         _ => ReduceOp::Max,
-    };
-    reduce_slice(op, xs)
+    }
+}
+pub(crate) extern "C" fn h_reduce(op: u64, ptr: *const f64, len: usize) -> f64 {
+    let xs = unsafe { std::slice::from_raw_parts(ptr, len) };
+    reduce_slice(reduce_op(op), xs)
+}
+pub(crate) extern "C" fn h_reduce_lanes(op: u64, buf: *mut f64, terms: usize, lanes: usize) {
+    let op = reduce_op(op);
+    let len = terms.max(1) * lanes;
+    // SAFETY: the emitted lane code reserved `terms.max(1) * lanes` values at `buf`.
+    let xs = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let mut out = [0.0; crate::constants::MAX_LANES];
+    rsdag_graph::scratch::with_len(terms, 0.0, |lane_terms| {
+        for (lane, dst_lane) in out.iter_mut().enumerate().take(lanes) {
+            for (j, slot) in lane_terms.iter_mut().enumerate() {
+                *slot = xs[j * lanes + lane];
+            }
+            *dst_lane = reduce_slice(op, lane_terms);
+        }
+    });
+    xs[..lanes].copy_from_slice(&out[..lanes]);
 }
 
 // https://github.com/milanofthe/rsdag/issues/240

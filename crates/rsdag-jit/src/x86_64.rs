@@ -293,18 +293,6 @@ impl<const L: usize> X64<L> {
             self.sse_mem(prefix, op, reg, base, disp);
         }
     }
-    fn first_lane_mov(&mut self, store: bool, r: u8, base: Base, off: usize) {
-        if !store {
-            self.touch_xmm(r);
-        }
-        let op = if store {
-            MOV_UNALIGNED_STORE
-        } else {
-            MOV_UNALIGNED_LOAD
-        };
-        let b = self.base_reg(base);
-        self.mov_mem(PFX_F2, VEX_PP_F2, VEX_128, op, r, b, off);
-    }
     fn unary_rr(&mut self, prefix: u8, pp: u8, op: u8, d: u8, a: u8) {
         if self.avx {
             self.vex_rr(pp, op, d, NO_VEX_SOURCE, a);
@@ -533,12 +521,12 @@ impl<const L: usize> X64<L> {
             ((w as u8) << 7) | (v << 3) | (l << 2) | pp,
         ]);
     }
-    fn fma3(&mut self, form: u8, d: u8, v: u8, m: Operand) {
+    fn fma3(&mut self, form: u8, d: u8, v: u8, m: ExpLnArg<u8>) {
         let sd_form_is_the_next_opcode = (L == 1) as u8;
         let op = form + sd_form_is_the_next_opcode;
         let rm = match m {
-            Operand::R(r) => r,
-            Operand::C(_) => 0,
+            ExpLnArg::V(r) => r,
+            ExpLnArg::C(_) => 0,
         };
         self.vex3(
             VEX_W1,
@@ -552,52 +540,54 @@ impl<const L: usize> X64<L> {
         );
         self.b(op);
         match m {
-            Operand::R(r) => self.modrm_reg(d, r),
-            Operand::C(c) => self.modrm_const(d, c.to_bits()),
+            ExpLnArg::V(r) => self.modrm_reg(d, r),
+            ExpLnArg::C(c) => self.modrm_const(d, c.to_bits()),
         }
     }
-    fn madd(&mut self, d: u8, a: u8, b: Operand, c: Operand) {
+    fn madd_impl(&mut self, d: u8, a: u8, b: ExpLnArg<u8>, c: ExpLnArg<u8>) {
         use Arith::*;
         debug_assert!(
-            d == a || matches!(c, Operand::R(c) if c == d) || !matches!(b, Operand::R(b) if b == d)
+            d == a
+                || matches!(c, ExpLnArg::V(c) if c == d)
+                || !matches!(b, ExpLnArg::V(b) if b == d)
         );
         debug_assert!(d != XMM0 && a != XMM0);
         if !self.fma {
             let product = match c {
-                Operand::R(c) if c == d => XMM0,
+                ExpLnArg::V(c) if c == d => XMM0,
                 _ => d,
             };
             match b {
-                Operand::R(b) => self.f(Mul, product, a, b),
-                Operand::C(b) => self.fc(Mul, product, a, b),
+                ExpLnArg::V(b) => self.f(Mul, product, a, b),
+                ExpLnArg::C(b) => self.fc(Mul, product, a, b),
             }
             match c {
-                Operand::R(_) if product == XMM0 => self.f(Add, d, d, XMM0),
-                Operand::R(c) => self.f(Add, d, d, c),
-                Operand::C(c) => self.fc(Add, d, d, c),
+                ExpLnArg::V(_) if product == XMM0 => self.f(Add, d, d, XMM0),
+                ExpLnArg::V(c) => self.f(Add, d, d, c),
+                ExpLnArg::C(c) => self.fc(Add, d, d, c),
             }
             return;
         }
         match (b, c) {
-            (_, Operand::R(c)) if d == c => match b {
-                Operand::R(b) => self.fma3(FMA231, d, a, Operand::R(b)),
-                Operand::C(_) => self.fma3(FMA231, d, a, b),
+            (_, ExpLnArg::V(c)) if d == c => match b {
+                ExpLnArg::V(b) => self.fma3(FMA231, d, a, ExpLnArg::V(b)),
+                ExpLnArg::C(_) => self.fma3(FMA231, d, a, b),
             },
-            (Operand::C(_), Operand::R(c)) => {
+            (ExpLnArg::C(_), ExpLnArg::V(c)) => {
                 self.mov(d, a);
                 self.fma3(FMA132, d, c, b);
             }
-            (Operand::R(b), Operand::R(c)) => {
+            (ExpLnArg::V(b), ExpLnArg::V(c)) => {
                 let (d_in, other) = if d == b { (b, a) } else { (a, b) };
                 self.mov(d, d_in);
-                self.fma3(FMA213, d, other, Operand::R(c));
+                self.fma3(FMA213, d, other, ExpLnArg::V(c));
             }
-            (Operand::R(b), Operand::C(_)) => {
+            (ExpLnArg::V(b), ExpLnArg::C(_)) => {
                 let (d_in, other) = if d == b { (b, a) } else { (a, b) };
                 self.mov(d, d_in);
                 self.fma3(FMA213, d, other, c);
             }
-            (Operand::C(b), Operand::C(_)) => {
+            (ExpLnArg::C(b), ExpLnArg::C(_)) => {
                 debug_assert_ne!(d, a);
                 self.fconst(d, b);
                 self.fma3(FMA213, d, a, c);
@@ -861,66 +851,42 @@ impl<const L: usize> X64<L> {
             self.code.len()
         })
     }
+}
 
-    fn exp_inline(&mut self, d: u8, x: u8, [a, b, c, e, f]: [u8; 5]) {
-        use Arith::*;
-        use Operand::{C, R};
-        let t = a;
-        self.madd(t, x, C(EXP_INV_LN2_N), C(MAGIC));
-        let kd = b;
-        self.fc(Sub, kd, t, MAGIC);
-        let r = c;
-        self.madd(r, kd, C(-EXP_LN2_HI_N), R(x));
-        self.madd(r, kd, C(-EXP_LN2_LO_N), R(r));
-        let ki_into_exponent = b;
-        self.shift(true, ki_into_exponent, t, EXP_SHIFT);
-        let (tail, scale) = (f, d);
-        self.exp_rows(t, tail, scale, e);
-        self.int(Int::Add, scale, scale, ki_into_exponent);
-        let [c2, c3, c4, c5] = EXP_POLY;
-        let r2 = a;
-        self.f(Mul, r2, r, r);
-        let p23 = b;
-        self.madd(p23, r, C(c3), C(c2));
-        let p45 = e;
-        self.madd(p45, r, C(c5), C(c4));
-        let p = f;
-        self.f(Add, p, tail, r);
-        self.madd(p, r2, R(p23), R(p));
-        let r4 = a;
-        self.f(Mul, r4, r2, r2);
-        self.madd(p, r4, R(p45), R(p));
-        self.madd(d, scale, R(p), R(scale));
-        self.fc(Mul, d, d, EXP_UNBIAS);
-        let skip = self.skip_exp_guards(x);
-        self.cmp_c(x, EXP_UNDERFLOW, LT_OQ);
-        if self.avx {
-            self.vex_rr(VEX_PP_66, ANDNPD, d, XMM0, d);
-        } else {
-            self.sse(PFX_66, ANDNPD, XMM0, d);
-            self.mov(d, XMM0);
+impl<const L: usize> ExpLnBackend for X64<L> {
+    type Val = u8;
+    type Reg = u8;
+    type GuardSkip = Option<usize>;
+
+    fn bin(&mut self, op: ExpLnOp, d: u8, a: u8, b: ExpLnArg<u8>) -> u8 {
+        let op = match op {
+            ExpLnOp::Add => Arith::Add,
+            ExpLnOp::Sub => Arith::Sub,
+            ExpLnOp::Mul => Arith::Mul,
+        };
+        match b {
+            ExpLnArg::V(b) => self.f(op, d, a, b),
+            ExpLnArg::C(c) => self.fc(op, d, a, c),
         }
-        self.cmp_mask_into_xmm0(x, x, UNORD_Q);
-        self.keep_preserving_x(d, x);
-        let linear_tail = XMM1;
-        self.fc(Sub, linear_tail, x, EXP_LIMIT);
-        self.fc(Add, linear_tail, linear_tail, 1.0);
-        self.fc(Mul, linear_tail, linear_tail, EXP_AT_LIMIT);
-        self.cmp_c(x, EXP_LIMIT, GT_OQ);
-        self.keep_clobbering_t(d, linear_tail);
-        if let Some(end) = skip {
-            let disp = i32::try_from(self.code.len() - end).expect("exp guards fit a rel32");
-            self.code[end - DISP32_BYTES..end].copy_from_slice(&disp.to_le_bytes());
-        }
+        d
     }
-
-    fn ln_inline(&mut self, d: u8, x: u8, [a, b, c, e, f]: [u8; 5]) {
-        use Arith::*;
-        use Operand::{C, R};
+    fn madd(&mut self, d: u8, a: u8, b: ExpLnArg<u8>, c: ExpLnArg<u8>) -> u8 {
+        self.madd_impl(d, a, b, c);
+        d
+    }
+    fn exp_table_scale(&mut self, t: u8, tail: u8, scale: u8, tmp1: u8, tmp2: u8) -> (u8, u8) {
+        self.shift(true, tmp1, t, EXP_SHIFT);
+        self.exp_rows(t, tail, scale, tmp2);
+        self.int(Int::Add, scale, scale, tmp1);
+        (tail, scale)
+    }
+    fn ln_table_reduce(
+        &mut self,
+        x: u8,
+        [kd, z, invc, c_row, logc_hi, logc_lo]: [u8; 6],
+    ) -> [u8; 6] {
         let s = XMM1;
         let table = LN_TABLE.as_ptr().cast();
-        let (kd, z) = (b, e);
-        let (invc, c_row, logc_hi, logc_lo) = (a, c, f, d);
         if L == 1 {
             let [tmp, k, ix] = [INDEX_GPRS[0], INDEX_GPRS[1], INDEX_GPRS[2]];
             self.lane_to_gpr(ix, x);
@@ -939,69 +905,62 @@ impl<const L: usize> X64<L> {
             self.gpr_and(row, LN_ROW_MASK);
             self.rows_from(table, &[invc, c_row, logc_hi, logc_lo], s);
         } else {
-            let tmp = a;
+            let tmp = invc;
             self.int_c(Int::Sub, tmp, x, LN_OFF);
             self.shift(false, kd, tmp, F64_FRAC_BITS);
             self.int_c(Int::Xor, kd, kd, LN_K_OFFSET);
             self.int_c(Int::Add, kd, kd, MAGIC.to_bits());
-            self.fc(Sub, kd, kd, LN_K_MAGIC);
-            let exponent_bits = c;
+            self.fc(Arith::Sub, kd, kd, LN_K_MAGIC);
+            let exponent_bits = c_row;
             self.int_c(Int::And, exponent_bits, tmp, LN_EXP_MASK);
             self.int(Int::Sub, z, x, exponent_bits);
-            let row = c;
+            let row = c_row;
             self.shift(false, row, tmp, LN_SHIFT - LN_ROW_SHIFT);
             self.int_c(Int::And, row, row, LN_INDEX_MASK << LN_ROW_SHIFT);
             self.rows(table, row, &[invc, c_row, logc_hi, logc_lo], s);
         }
-        let r = e;
-        self.f(Sub, r, z, c_row);
-        self.f(Mul, r, r, invc);
-        let w = a;
-        self.madd(w, kd, C(LN_LN2_HI), R(logc_hi));
-        let hi = c;
-        self.f(Add, hi, w, r);
-        let lo = a;
-        self.f(Sub, lo, w, hi);
-        self.f(Add, lo, lo, r);
-        let k_ln2_lo_plus_logc_lo = f;
-        self.madd(k_ln2_lo_plus_logc_lo, kd, C(LN_LN2_LO), R(logc_lo));
-        self.f(Add, lo, lo, k_ln2_lo_plus_logc_lo);
-        let p = LN_POLY;
-        let r2 = s;
-        self.f(Mul, r2, r, r);
-        let q01 = b;
-        self.madd(q01, r, C(p[1]), C(p[0]));
-        let q23 = d;
-        self.madd(q23, r, C(p[3]), C(p[2]));
-        let q03 = b;
-        self.madd(q03, r2, R(q23), R(q01));
-        let q45 = d;
-        self.madd(q45, r, C(p[5]), C(p[4]));
-        let q46 = d;
-        self.madd(q46, r2, C(p[6]), R(q45));
-        let r4 = f;
-        self.f(Mul, r4, r2, r2);
-        let poly = b;
-        self.madd(poly, r4, R(q46), R(q03));
-        let t = a;
-        self.madd(t, r2, C(-0.5), R(lo));
-        let r3 = s;
-        self.f(Mul, r3, r2, r);
-        self.madd(t, r3, R(poly), R(t));
-        self.f(Add, d, t, hi);
-        self.cmp_c(x, f64::INFINITY, NLT_UQ);
-        self.keep_preserving_x(d, x);
-        let at_floor = s;
-        self.fconst(at_floor, LN_AT_FLOOR);
-        self.cmp_c(x, LN_FLOOR, LE_OQ);
-        self.keep_clobbering_t(d, at_floor);
+        [kd, z, invc, c_row, logc_hi, logc_lo]
     }
-}
-
-#[derive(Clone, Copy)]
-enum Operand {
-    R(u8),
-    C(f64),
+    fn begin_exp_guards(&mut self, x: u8) -> Option<usize> {
+        self.skip_exp_guards(x)
+    }
+    fn end_exp_guards(&mut self, skip: Option<usize>) {
+        if let Some(end) = skip {
+            let disp = i32::try_from(self.code.len() - end).expect("exp guards fit a rel32");
+            self.code[end - DISP32_BYTES..end].copy_from_slice(&disp.to_le_bytes());
+        }
+    }
+    fn guard(&mut self, d: u8, _v: u8, x: u8, g: ExpLnGuard<u8>) -> u8 {
+        match g {
+            ExpLnGuard::ZeroIfLt(c) => {
+                self.cmp_c(x, c, LT_OQ);
+                if self.avx {
+                    self.vex_rr(VEX_PP_66, ANDNPD, d, XMM0, d);
+                } else {
+                    self.sse(PFX_66, ANDNPD, XMM0, d);
+                    self.mov(d, XMM0);
+                }
+            }
+            ExpLnGuard::XIfNan => {
+                self.cmp_mask_into_xmm0(x, x, UNORD_Q);
+                self.keep_preserving_x(d, x);
+            }
+            ExpLnGuard::IfGt(c, t) => {
+                self.cmp_c(x, c, GT_OQ);
+                self.keep_clobbering_t(d, t);
+            }
+            ExpLnGuard::XIfNlt(c) => {
+                self.cmp_c(x, c, NLT_UQ);
+                self.keep_preserving_x(d, x);
+            }
+            ExpLnGuard::CIfLe(c, repl) => {
+                self.fconst(XMM1, repl);
+                self.cmp_c(x, c, LE_OQ);
+                self.keep_clobbering_t(d, XMM1);
+            }
+        }
+        d
+    }
 }
 
 const GPR_MOV: u8 = 0x89;
@@ -1321,12 +1280,6 @@ impl<const L: usize> Isa for X64<L> {
             off,
         );
     }
-    fn load_lane(&mut self, r: u8, base: Base, off: usize) {
-        self.first_lane_mov(false, r, base, off);
-    }
-    fn store_lane(&mut self, r: u8, base: Base, off: usize) {
-        self.first_lane_mov(true, r, base, off);
-    }
     fn fconst(&mut self, r: u8, v: f64) {
         self.touch_xmm(r);
         if v.to_bits() == 0 {
@@ -1473,14 +1426,8 @@ impl<const L: usize> Isa for X64<L> {
     }
     fn exp_ln(&mut self, ln: bool, d: u8, x: u8, t: [u8; 5]) {
         self.touch_xmm(d);
-        for r in t {
-            self.touch_xmm(r);
-        }
-        if ln {
-            self.ln_inline(d, x, t);
-        } else {
-            self.exp_inline(d, x, t);
-        }
+        t.into_iter().for_each(|r| self.touch_xmm(r));
+        emit_exp_ln::<_, true>(self, ln, x, d, t, XMM1);
     }
 
     fn call(&mut self, addr: *const (), args: &[Arg]) {

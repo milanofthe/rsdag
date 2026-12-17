@@ -481,3 +481,195 @@ fn vjp_function_name_and_cotangent_symbols_are_order_independent() {
     assert_eq!(sig_a, sig_b_two);
     assert_ne!(sig_b_one.0, sig_b_two.0);
 }
+
+#[test]
+fn sparse_jacobian_of_linear_and_nonlinear_calls_avoids_vjp_explosion() {
+    let n = 32usize;
+    let build_linear = |g: &mut Graph<F64>, as_call: bool| {
+        let a_syms: Vec<SymbolId> = (0..n * n).map(|k| g.symbol_id(&format!("a{k}"))).collect();
+        let x_syms: Vec<SymbolId> = (0..n).map(|k| g.symbol_id(&format!("x{k}"))).collect();
+        let a_exprs: Vec<ExprId> = a_syms.iter().map(|&s| g.symbol_expr(s)).collect();
+        let x_exprs: Vec<ExprId> = x_syms.iter().map(|&s| g.symbol_expr(s)).collect();
+        let y = if as_call {
+            let mut sc = Scope::new(g, "matvec");
+            let pa: Vec<ExprId> = (0..n * n)
+                .map(|k| sc.param(&format!("pa{k}"), ParamRole::Param))
+                .collect();
+            let px: Vec<ExprId> = (0..n)
+                .map(|k| sc.param(&format!("px{k}"), ParamRole::State { id: k as u32 }))
+                .collect();
+            let outs: Vec<(ExprId, OutputRole)> = (0..n)
+                .map(|i| {
+                    let mut acc = sc.zero();
+                    for j in 0..n {
+                        let prod = sc.mul(pa[i * n + j], px[j]);
+                        acc = sc.add(acc, prod);
+                    }
+                    (acc, OutputRole::Plain)
+                })
+                .collect();
+            let f = sc.close(outs);
+            let mut args = a_exprs.clone();
+            args.extend_from_slice(&x_exprs);
+            let out_ids: Vec<u32> = (0..n as u32).collect();
+            g.calls(f, &out_ids, &args)
+        } else {
+            (0..n)
+                .map(|i| {
+                    let mut acc = g.zero();
+                    for j in 0..n {
+                        let prod = g.mul(a_exprs[i * n + j], x_exprs[j]);
+                        acc = g.add(acc, prod);
+                    }
+                    acc
+                })
+                .collect()
+        };
+        (y, a_exprs, x_syms)
+    };
+
+    let mut gw: Graph<F64> = Graph::new();
+    let (yw, aw, xw) = build_linear(&mut gw, false);
+    let jac_w = sparse_jacobian(&mut gw, &yw, &xw);
+
+    let mut gc: Graph<F64> = Graph::new();
+    let (yc, ac, xc) = build_linear(&mut gc, true);
+    let jac_c = sparse_jacobian(&mut gc, &yc, &xc);
+
+    assert_eq!(
+        gc.n_funcs(),
+        1,
+        "linear call Jacobian must create no VJP functions"
+    );
+    assert_eq!(jac_w.len(), n);
+    assert_eq!(jac_c.len(), n);
+    for i in 0..n {
+        assert_eq!(jac_c[i].len(), n);
+        for j in 0..n {
+            assert_eq!(jac_c[i][j].0, j);
+            assert_eq!(
+                jac_c[i][j].1,
+                ac[i * n + j],
+                "linear derivative entry ({i}, {j}) must resolve directly to A symbol"
+            );
+            assert_eq!(jac_w[i][j].0, j);
+            assert_eq!(jac_w[i][j].1, aw[i * n + j]);
+        }
+    }
+
+    let build_nonlinear = |g: &mut Graph<F64>, as_call: bool| {
+        let a_syms: Vec<SymbolId> = (0..n * n).map(|k| g.symbol_id(&format!("a{k}"))).collect();
+        let x_syms: Vec<SymbolId> = (0..n).map(|k| g.symbol_id(&format!("x{k}"))).collect();
+        let a_exprs: Vec<ExprId> = a_syms.iter().map(|&s| g.symbol_expr(s)).collect();
+        let x_exprs: Vec<ExprId> = x_syms.iter().map(|&s| g.symbol_expr(s)).collect();
+        let y = if as_call {
+            let mut sc = Scope::new(g, "sin_matvec");
+            let pa: Vec<ExprId> = (0..n * n)
+                .map(|k| sc.param(&format!("pa{k}"), ParamRole::Param))
+                .collect();
+            let px: Vec<ExprId> = (0..n)
+                .map(|k| sc.param(&format!("px{k}"), ParamRole::State { id: k as u32 }))
+                .collect();
+            let outs: Vec<(ExprId, OutputRole)> = (0..n)
+                .map(|i| {
+                    let mut acc = sc.zero();
+                    for j in 0..n {
+                        let prod = sc.mul(pa[i * n + j], px[j]);
+                        acc = sc.add(acc, prod);
+                    }
+                    let s = sc.sin(acc);
+                    (s, OutputRole::Plain)
+                })
+                .collect();
+            let f = sc.close(outs);
+            let mut args = a_exprs.clone();
+            args.extend_from_slice(&x_exprs);
+            let out_ids: Vec<u32> = (0..n as u32).collect();
+            g.calls(f, &out_ids, &args)
+        } else {
+            (0..n)
+                .map(|i| {
+                    let mut acc = g.zero();
+                    for j in 0..n {
+                        let prod = g.mul(a_exprs[i * n + j], x_exprs[j]);
+                        acc = g.add(acc, prod);
+                    }
+                    g.sin(acc)
+                })
+                .collect()
+        };
+        (y, x_syms)
+    };
+
+    let mut gnw: Graph<F64> = Graph::new();
+    let (ynw, xnw) = build_nonlinear(&mut gnw, false);
+    let jac_nw = sparse_jacobian(&mut gnw, &ynw, &xnw);
+
+    let mut gnc: Graph<F64> = Graph::new();
+    let (ync, xnc) = build_nonlinear(&mut gnc, true);
+    let jac_nc = sparse_jacobian(&mut gnc, &ync, &xnc);
+
+    assert_eq!(
+        gnc.n_funcs(),
+        1,
+        "nonlinear call Jacobian must stay on the single FuncId with no VJP functions"
+    );
+    let f0 = FuncId(0);
+    let mut flat_nc_entries = Vec::with_capacity(n * n);
+    let mut flat_nw_entries = Vec::with_capacity(n * n);
+    for i in 0..n {
+        assert_eq!(jac_nc[i].len(), n);
+        assert_eq!(jac_nw[i].len(), n);
+        for j in 0..n {
+            assert_eq!(jac_nc[i][j].0, j);
+            assert_eq!(jac_nw[i][j].0, j);
+            match *gnc.node(jac_nc[i][j].1) {
+                Node::Call(o, _) => assert_eq!(gnc.output(o).0, f0),
+                other => panic!("expected call onto single FuncId, got {other:?}"),
+            }
+            flat_nc_entries.push(jac_nc[i][j].1);
+            flat_nw_entries.push(jac_nw[i][j].1);
+        }
+    }
+    let inlined_nc = gnc.inline_all(&flat_nc_entries);
+    for (k, (&a, &b)) in inlined_nc.iter().zip(&flat_nw_entries).enumerate() {
+        assert_eq!(
+            to_string(&gnc, a),
+            to_string(&gnw, b),
+            "inlined nonlinear Jacobian entry {k} differs from written-out form"
+        );
+    }
+}
+
+#[test]
+fn call_passthrough_shortcuts_formal_params_but_not_globals() {
+    let mut g: Graph<F64> = Graph::new();
+    let a = g.sym("a");
+    let x = g.sym("x");
+    let xs = g.symbol_id("x");
+    let global_s = g.symbol_id("g_ext");
+    let f = {
+        let mut sc = Scope::new(&mut g, "pass");
+        let pa = sc.param("pa", ParamRole::Param);
+        let px = sc.param("px", ParamRole::Free);
+        let gl = sc.global(global_s);
+        let out_param = sc.mul(pa, px);
+        let out_global = sc.mul(gl, px);
+        sc.close([
+            (out_param, OutputRole::Plain),
+            (out_global, OutputRole::Plain),
+        ])
+    };
+    let calls = g.calls(f, &[0, 1], &[a, x]);
+    let jac = sparse_jacobian(&mut g, &calls, &[xs]);
+    assert_eq!(
+        jac[0],
+        vec![(0, a)],
+        "derivative returning a formal parameter should resolve directly to the argument"
+    );
+    assert_eq!(jac[1].len(), 1);
+    assert!(
+        matches!(*g.node(jac[1][0].1), Node::Call(..)),
+        "derivative returning a global symbol must not be shortcut as a formal parameter"
+    );
+}
