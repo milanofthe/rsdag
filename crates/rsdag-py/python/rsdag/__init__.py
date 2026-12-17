@@ -51,6 +51,14 @@ the inputs that `wrt` lists, and central differences give the others:
 
     table = s.extern(lambda v: float(np.interp(v, grid, values)), 1)
     y = table(x) * tau
+
+When some inputs are constant across repeated evaluations, pass their indices
+or a boolean mask as `pure` to `Scope.compile`, `Scope.jacobian`,
+`Scope.sparse_jacobian` or `Scope.gradient`. Operations depending only on pure
+inputs are scheduled into a prolog prefix (`Program.prolog_len`,
+`Program.state_len`). On a bound `Program.bind(inputs, out)`, call `prolog()`
+when pure inputs change and call the binding at each step to run only the main
+phase.
 """
 
 import builtins
