@@ -24,6 +24,12 @@
 //! derivative outputs it can supply, are slots of a numeric
 //! [`crate::extern_fn::ExternBundle`] (a compiled OSDI model).
 //! A derivative an extern cannot supply is the zero output.
+//!
+//! A *root* function has no symbolic body either: its outputs are the root
+//! of another function's residuals, which a Newton iteration over that
+//! function computes (see [`Graph::root`](crate::graph::Graph::root)), and
+//! its derivative is stated at each call by the implicit function theorem
+//! (see [`crate::autodiff`]).
 
 use std::sync::Arc;
 
@@ -55,6 +61,36 @@ pub enum Output {
     Zero,
 }
 
+/// What computes the outputs of a function.
+#[derive(Clone)]
+pub enum Body {
+    /// Its expression outputs.
+    Exprs,
+    /// The slots of a numeric bundle (an extern function).
+    Extern(Arc<dyn ExternBundle>),
+    /// The root of another function's residuals.
+    Root(Root),
+}
+
+/// The root of the residuals of `f` as a function of its other parameters
+/// (see [`Graph::root`](crate::graph::Graph::root)).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Root {
+    /// The function whose residuals vanish at the root.
+    pub f: FuncId,
+    /// The most Newton steps a call takes.
+    pub iterations: u32,
+    /// The positions of the parameters of `f` with the role `Free`, the
+    /// unknowns, in parameter order.
+    pub unknowns: Box<[u32]>,
+    /// The outputs of `f` with the role `Residual`, in output order.
+    pub residuals: Box<[u32]>,
+    /// What one Newton step evaluates, over the first parameters of the
+    /// root function (those of `f`): the residuals, then their derivatives
+    /// with respect to the unknowns, row-major.
+    pub program: Box<[ExprId]>,
+}
+
 /// A function of a [`Graph`](crate::graph::Graph), read through its
 /// accessors and changed only through the graph, so the derivative index
 /// always says what the output roles say.
@@ -64,7 +100,7 @@ pub struct Function {
     param_roles: Vec<ParamRole>,
     outputs: Vec<Output>,
     output_roles: Vec<OutputRole>,
-    extern_body: Option<Arc<dyn ExternBundle>>,
+    body: Body,
     deriv_index: HashMap<(u32, u32), u32>,
     pub(crate) deps: std::sync::Mutex<Option<Arc<crate::graph::Deps>>>,
     support: std::sync::Mutex<Vec<Option<Arc<[u32]>>>>,
@@ -86,7 +122,7 @@ impl Function {
         name: &str,
         params: Vec<SymbolId>,
         param_roles: Vec<ParamRole>,
-        extern_body: Option<Arc<dyn ExternBundle>>,
+        body: Body,
     ) -> Function {
         Function {
             name: name.to_string(),
@@ -94,7 +130,7 @@ impl Function {
             params,
             outputs: Vec::new(),
             output_roles: Vec::new(),
-            extern_body,
+            body,
             deriv_index: HashMap::default(),
             deps: Default::default(),
             support: Default::default(),
@@ -229,7 +265,20 @@ impl Function {
     }
     #[doc(hidden)]
     pub fn extern_body(&self) -> Option<&Arc<dyn ExternBundle>> {
-        self.extern_body.as_ref()
+        match &self.body {
+            Body::Extern(b) => Some(b),
+            _ => None,
+        }
+    }
+    /// What `f` is the root of, for a root function.
+    pub fn root(&self) -> Option<&Root> {
+        match &self.body {
+            Body::Root(r) => Some(r),
+            _ => None,
+        }
+    }
+    pub(crate) fn body(&self) -> &Body {
+        &self.body
     }
 
     /// The expression outputs carrying `role`, and their roles, in output
@@ -244,7 +293,9 @@ impl Function {
             .collect()
     }
 
-    pub(crate) fn is_extern(&self) -> bool {
-        self.extern_body.is_some()
+    /// Whether a numeric body computes the outputs, so that there is no
+    /// expression to inline or to specialize.
+    pub fn is_numeric(&self) -> bool {
+        !matches!(self.body, Body::Exprs)
     }
 }

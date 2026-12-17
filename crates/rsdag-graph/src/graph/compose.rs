@@ -17,9 +17,10 @@ impl<K: Field> Graph<K> {
     /// A function this graph already holds with the same parameters, roles
     /// and outputs is taken for it rather than a copy made (see
     /// [`Scope`](crate::Scope)), so its instances imported along different
-    /// paths batch together. An extern function shares its body. A body a consumer registered for
-    /// a symbolic function stays with `other`; here the function compiles
-    /// its own.
+    /// paths batch together. An extern function shares its body. A root
+    /// function is the root of the import of its function, with the same
+    /// number of steps. A body a consumer registered for a symbolic function
+    /// stays with `other`; here the function compiles its own.
     pub fn import(
         &mut self,
         other: &Graph<K>,
@@ -30,6 +31,12 @@ impl<K: Field> Graph<K> {
             return g;
         }
         let func = other.func(f);
+        if let Some(root) = func.root() {
+            let of = self.import(other, root.f, imported);
+            let new = (self.root(of, root.iterations)).expect("a root imports as a root");
+            imported.insert(f, new);
+            return new;
+        }
         let params: Vec<SymbolId> = func
             .params()
             .iter()
@@ -38,7 +45,7 @@ impl<K: Field> Graph<K> {
         let built = self.import_exprs(other, &func.exprs(), imported);
         let outputs = func.outputs_over(built);
         let outputs = outputs.into_iter().zip(func.output_roles().iter().copied());
-        let body = func.extern_body().cloned();
+        let body = func.body().clone();
         let new = self.define(func.name(), params, func.param_roles(), body, outputs);
         imported.insert(f, new);
         new

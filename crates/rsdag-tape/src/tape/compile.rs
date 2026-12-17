@@ -2654,7 +2654,7 @@ fn small_leaves<K: Field>(
 
 fn body_ops_at_most<K: Field>(ctx: &Graph<K>, f: FuncId, limit: usize) -> bool {
     let func = ctx.func(f);
-    if func.extern_body().is_some() {
+    if func.is_numeric() {
         return false;
     }
     let mut stack: Vec<ExprId> = (func.outputs().iter().zip(func.output_roles()))
@@ -3068,7 +3068,7 @@ impl Between {
             true => pure_in.to_vec(),
             false => Vec::new(),
         };
-        super::cache::body_bundle(tape, n_out, pure_args)
+        Bundle::Body(super::cache::body_bundle(tape, n_out, pure_args))
     }
 
     fn narrowed(&self, read: &[bool]) -> Arc<Narrowed> {

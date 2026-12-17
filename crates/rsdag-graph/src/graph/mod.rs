@@ -6,7 +6,7 @@ use crate::field::{Field, F64};
 
 use crate::constants::POWF_AS_POWI_MAX;
 use crate::extern_fn::ExternBundle;
-use crate::func::{FuncId, Function, Output, OutputId};
+use crate::func::{Body, FuncId, Function, Output, OutputId};
 use crate::node::{
     ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, ScatterId,
     SymbolId, UnaryOp,
@@ -63,7 +63,26 @@ pub(crate) struct FuncKey {
     pub(crate) params: Box<[SymbolId]>,
     pub(crate) roles: Box<[ParamRole]>,
     pub(crate) outputs_at_definition: Box<[(Output, OutputRole)]>,
-    pub(crate) body_address: Option<usize>,
+    pub(crate) body: BodyKey,
+}
+
+/// What identifies the body of a function: an extern body by its address,
+/// a root by its function and its number of steps.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum BodyKey {
+    Exprs,
+    Extern(usize),
+    Root(FuncId, u32),
+}
+
+impl BodyKey {
+    pub(crate) fn of(body: &Body) -> BodyKey {
+        match body {
+            Body::Exprs => BodyKey::Exprs,
+            Body::Extern(b) => BodyKey::Extern(Arc::as_ptr(b) as *const () as usize),
+            Body::Root(r) => BodyKey::Root(r.f, r.iterations),
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -198,12 +217,14 @@ impl<T: Slot> Drop for NodeTable<T> {
 mod calls;
 mod compose;
 mod flow;
+mod root;
 mod scatter;
 
 pub(crate) use calls::Deps;
 #[doc(hidden)]
 pub use flow::Through;
 pub(crate) use flow::{non_diff_prefix, Cone, Join, Set};
+pub use root::RootError;
 #[doc(hidden)]
 pub use scatter::{Part, Placed, Read, Scatter};
 pub use scatter::{Placement, NO_ENTRY};

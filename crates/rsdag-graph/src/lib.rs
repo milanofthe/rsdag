@@ -27,8 +27,8 @@ pub use coo::{transpose_rows, Coo};
 pub use display::to_string;
 pub use extern_fn::{ExternBundle, Instances, Rows};
 pub use field::{Field, F64};
-pub use func::{FuncId, Function, Output, OutputId};
-pub use graph::{Arg, Bound, Graph, Placement, NO_ENTRY};
+pub use func::{FuncId, Function, Output, OutputId, Root};
+pub use graph::{Arg, Bound, Graph, Placement, RootError, NO_ENTRY};
 pub use module::{IdMap, Module, ModuleError, ScatterData, ScatterPart, MODULE_VERSION};
 pub use node::{
     ArgList, BinOp, CmpOp, ConstId, Elementary, ExprId, Node, Operands, ReduceOp, ScatterId,

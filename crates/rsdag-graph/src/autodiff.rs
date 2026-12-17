@@ -535,6 +535,9 @@ fn chain<K: Field>(
     moving: &[(u32, ExprId)],
     mut acc: ExprId,
 ) -> ExprId {
+    if ctx.func(f).root().is_some() {
+        return root_tangent(ctx, (f, context, l), out, moving, acc);
+    }
     let params: Vec<u32> = moving.iter().map(|&(i, _)| i).collect();
     let partial_outputs = ctx.derivative_outputs(f, out, &params);
     for (&(_, dai), k) in moving.iter().zip(partial_outputs) {
@@ -543,6 +546,72 @@ fn chain<K: Field>(
         acc = ctx.add(acc, term);
     }
     acc
+}
+
+/// The point a call of the root function `g` stands for (see
+/// [`Graph::root_point`]): the unknowns, a call of its function there, and
+/// the derivatives of that call's residuals with respect to the unknowns,
+/// row-major.
+struct RootAt {
+    z: Vec<ExprId>,
+    f: (FuncId, u32, ArgList),
+    residuals: Box<[u32]>,
+    jacobian: Vec<ExprId>,
+}
+
+impl RootAt {
+    fn new<K: Field>(ctx: &mut Graph<K>, (g, context, l): (FuncId, u32, ArgList)) -> RootAt {
+        let root = ctx.func(g).root().expect("a root function");
+        let (f, unknowns, residuals) = (root.f, root.unknowns.clone(), root.residuals.clone());
+        let (z, lf) = ctx.root_point(g, context, l);
+        let (zero, one) = (ctx.zero(), ctx.one());
+        let site = (f, crate::graph::NO_CONTEXT, lf);
+        let mut jacobian = Vec::with_capacity(z.len() * z.len());
+        for &r in residuals.iter() {
+            for &u in unknowns.iter() {
+                jacobian.push(chain(ctx, site, r, &[(u, one)], zero));
+            }
+        }
+        RootAt {
+            z,
+            f: site,
+            residuals,
+            jacobian,
+        }
+    }
+}
+
+// https://github.com/milanofthe/rsdag/issues/242
+/// The tangent of output `out` of a call of the root function `g`, the
+/// call's operands moving as `moving` says: by the implicit function
+/// theorem, the tangent `dz` of the unknowns solves `(dr/dz) dz = -dr`,
+/// where `dr` is the tangent of the residuals with the unknowns held. A
+/// guess and a tolerance do not move the root, and the scaled residual
+/// has no derivative.
+fn root_tangent<K: Field>(
+    ctx: &mut Graph<K>,
+    site: (FuncId, u32, ArgList),
+    out: u32,
+    moving: &[(u32, ExprId)],
+    acc: ExprId,
+) -> ExprId {
+    let root = ctx.func(site.0).root().expect("a root function");
+    let (n, m) = (root.unknowns.len(), ctx.func(root.f).params().len());
+    let held = |&&(i, _): &&(u32, ExprId)| (i as usize) < m && !root.unknowns.contains(&i);
+    let moving: Vec<(u32, ExprId)> = moving.iter().filter(held).copied().collect();
+    if out as usize >= n || moving.is_empty() {
+        return acc;
+    }
+    let at = RootAt::new(ctx, site);
+    let zero = ctx.zero();
+    let rhs: Vec<ExprId> = (at.residuals.iter())
+        .map(|&r| {
+            let dr = chain(ctx, at.f, r, &moving, zero);
+            ctx.neg(dr)
+        })
+        .collect();
+    let dz = ctx.solve_dense(at.jacobian, rhs);
+    ctx.add(acc, dz[out as usize])
 }
 
 /// A sparse matrix of expressions: for each row, the `(column, entry)`
@@ -693,8 +762,9 @@ fn jacobian_of_entries<K: Field>(
                 if !classified.insert((r.part, r.site)) {
                     continue;
                 }
-                let direct = (operands_of(ctx, &r).iter())
-                    .all(|&a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
+                let direct = ctx.func(r.func).root().is_none()
+                    && (operands_of(ctx, &r).iter())
+                        .all(|&a| moved.get(a).is_bottom() || column_of(ctx, a).is_some());
                 if !direct {
                     site_class[r.part as usize][r.site as usize] = THROUGH_AN_EXPRESSION;
                 }
@@ -1041,6 +1111,9 @@ fn carry<K: Field>(
         }
     }
     let calls = merged;
+    if ctx.func(func).root().is_some() {
+        return root_carry(ctx, site, calls, act, adj, at);
+    }
     let mut moving: Vec<u32> = Vec::new();
     for c in &calls {
         for &i in ctx.output_support(func, c.out).iter() {
@@ -1090,6 +1163,73 @@ fn carry<K: Field>(
             let t = scaled(ctx, (a_bar, gated), partial);
             adj.push(at(arg), t, gated);
         }
+    }
+}
+
+/// The adjoints of a call of the root function `g` carried to its
+/// operands: by the implicit function theorem, `w` solves
+/// `(dr/dz)^T w = z_bar`, and the operands receive the adjoints of the
+/// residuals `-w` carried through a call of the function at the root, the
+/// unknowns held.
+fn root_carry<K: Field>(
+    ctx: &mut Graph<K>,
+    site: CallSite,
+    calls: Vec<CarriedAdjoint>,
+    act: &dyn Fn(ExprId) -> bool,
+    adj: &mut Adjoints,
+    at: &dyn Fn(ExprId) -> usize,
+) {
+    let zero = ctx.zero();
+    let n = ctx
+        .func(site.func)
+        .root()
+        .expect("a root function")
+        .unknowns
+        .len();
+    let mut z_bar = vec![zero; n];
+    let mut gated = false;
+    for c in calls.iter().filter(|c| (c.out as usize) < n) {
+        z_bar[c.out as usize] = c.adjoint;
+        gated |= c.gated;
+    }
+    if z_bar.iter().all(|&a| a == zero) {
+        return;
+    }
+    let root = RootAt::new(ctx, (site.func, site.context, site.args));
+    let transposed: Vec<ExprId> = (0..n * n)
+        .map(|k| root.jacobian[(k % n) * n + k / n])
+        .collect();
+    let mut w = ctx.solve_dense(transposed, z_bar.clone());
+    if gated {
+        gate_by(ctx, &z_bar, &mut w);
+    }
+    let residuals: Vec<CarriedAdjoint> = (root.residuals.iter().zip(w))
+        .map(|(&out, wk)| CarriedAdjoint {
+            out,
+            adjoint: ctx.neg(wk),
+            gated,
+        })
+        .collect();
+    let (f, context, args) = root.f;
+    let at_root = CallSite {
+        func: f,
+        context,
+        args,
+    };
+    let held = |e: ExprId| !root.z.contains(&e) && act(e);
+    carry(ctx, at_root, residuals, &held, adj, at);
+}
+
+/// `values` zero where every adjoint of `bar` is: the adjoints of a
+/// solve's right-hand side through a branch that is not taken, whose
+/// values need not be finite there (see `scaled`).
+fn gate_by<K: Field>(ctx: &mut Graph<K>, bar: &[ExprId], values: &mut [ExprId]) {
+    let zero = ctx.zero();
+    let squares = bar.iter().map(|&v| ctx.mul(v, v)).collect();
+    let norm2 = ctx.reduce(ReduceOp::Sum, squares);
+    let branch_not_taken = ctx.cmp(CmpOp::Eq, norm2, zero);
+    for v in values.iter_mut() {
+        *v = ctx.select(branch_not_taken, zero, *v);
     }
 }
 
@@ -1276,12 +1416,7 @@ fn sweep_node<K: Field>(
                     (0..n * n).map(|k| a[(k % n) * n + k / n]).collect();
                 let mut b_bar = ctx.solve_dense(a_transposed, x_bar.clone());
                 if rhs_gated {
-                    let squares = (x_bar.iter()).map(|&v| ctx.mul(v, v)).collect();
-                    let x_bar_norm2 = ctx.reduce(ReduceOp::Sum, squares);
-                    let branch_not_taken = ctx.cmp(CmpOp::Eq, x_bar_norm2, zero);
-                    for v in b_bar.iter_mut() {
-                        *v = ctx.select(branch_not_taken, zero, *v);
-                    }
+                    gate_by(ctx, &x_bar, &mut b_bar);
                 }
                 for r in 0..n {
                     if act(b[r]) {
