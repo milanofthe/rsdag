@@ -5,27 +5,17 @@
 
 #[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
-use common::sym;
+use common::constants::{
+    KEPLER_MIN_SLOPE, ROOT_ATOL as ATOL, ROOT_RESIDUAL_ROUNDING, ROOT_RTOL as RTOL,
+};
+use common::{kepler, sym};
 
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
 use rsdag_jit::NativeTape;
 use rsdag_tape::{Cache, Program, Tape};
 
-const ATOL: f64 = 1e-9;
-const RTOL: f64 = 1e-9;
-
-/// `h(a)`: the root `z` of `z - a cos z` from the guess 0, and its scaled
-/// residual.
 fn kepler_root(g: &mut Graph<F64>) -> FuncId {
-    let f = {
-        let mut s = Scope::new(g, "kepler");
-        let z = s.param("kepler.z", ParamRole::Free);
-        let a = s.param("kepler.a", ParamRole::Param);
-        let c = s.cos(z);
-        let ac = s.mul(a, c);
-        let r = s.sub(z, ac);
-        s.close([(r, OutputRole::Residual { id: 0 })])
-    };
+    let f = kepler(g);
     let root = g.root(f, 30).expect("kepler has a root");
     let (a, a_s) = sym(g, "h.a");
     let (zero, atol, rtol) = (g.zero(), g.konst_f64(ATOL), g.konst_f64(RTOL));
@@ -35,16 +25,11 @@ fn kepler_root(g: &mut Graph<F64>) -> FuncId {
     s.close([(out[0], OutputRole::Plain), (out[1], OutputRole::Plain)])
 }
 
-/// Two values that both have a scaled residual of at most 1 for
-/// `r = z - a cos z` lie within `(atol + rtol |z|) / min r'` of the root
-/// each, where `r' = 1 + a sin z >= 1 - |a| >= 1/2` for `|a| <= 1/2`, so
-/// within twice that of each other. The residuals are computed in three
-/// roundings and a cosine of magnitudes below 1, within `4 u` of the exact
-/// ones.
 fn agree_within_the_tolerance(native: &[f64], interpreted: &[f64]) {
     for (k, (n, i)) in native.chunks(2).zip(interpreted.chunks(2)).enumerate() {
         assert!(n[1] <= 1.0 && i[1] <= 1.0, "instance {k}: {n:?} {i:?}");
-        let each = (ATOL + RTOL * n[0].abs().max(i[0].abs()) + 2.0 * f64::EPSILON) / 0.5;
+        let residual = ATOL + RTOL * n[0].abs().max(i[0].abs()) + ROOT_RESIDUAL_ROUNDING;
+        let each = residual / KEPLER_MIN_SLOPE;
         assert!(
             (n[0] - i[0]).abs() <= 2.0 * each,
             "instance {k}: {n:?} {i:?}"
@@ -76,8 +61,6 @@ fn native_and_interpreted_roots_agree_for_one_instance_and_a_batch() {
     }
 }
 
-/// Compiling a program natively compiles the program inside its root
-/// within it, and a second program over the same body finds it compiled.
 #[test]
 fn the_program_inside_a_root_is_compiled_natively_once() {
     let (g, roots, syms) = instances(8);

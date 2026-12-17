@@ -28,9 +28,6 @@ pub struct RootBody {
 }
 
 impl RootBody {
-    /// The iteration of `root` over `program`, which evaluates the
-    /// residuals and their derivatives (`root.program`) from the `n_args`
-    /// parameters of the function whose root it is.
     pub(crate) fn new(program: Arc<dyn TapeBody>, root: &Root, n_args: usize) -> RootBody {
         RootBody {
             run: program.clone(),
@@ -47,7 +44,6 @@ impl RootBody {
     }
 }
 
-/// `max_k |r_k| / (atol + rtol |z_k|)`, NaN where a quotient is.
 fn scaled_residual(r: &[f64], x: &[f64], unknowns: &[u32], atol: f64, rtol: f64) -> f64 {
     let mut scaled = 0.0f64;
     for (rk, &u) in r.iter().zip(unknowns) {

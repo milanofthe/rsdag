@@ -208,3 +208,15 @@ pub fn cells(n: usize, entries: usize) -> Circuit {
         pure,
     }
 }
+
+/// `z - a cos z` with the unknown `z` and the parameter `a`, whose root
+/// the root tests take.
+pub fn kepler(g: &mut Graph<F64>) -> FuncId {
+    let mut s = Scope::new(g, "kepler");
+    let z = s.param("kepler.z", ParamRole::Free);
+    let a = s.param("kepler.a", ParamRole::Param);
+    let c = s.cos(z);
+    let ac = s.mul(a, c);
+    let r = s.sub(z, ac);
+    s.close([(r, OutputRole::Residual { id: 0 })])
+}

@@ -3,6 +3,18 @@
 //! Builds the derivative as new nodes in the same context, so common
 //! subexpressions are shared (hash-consing) and the result can be exported or
 //! differentiated again. Used to produce analytic Jacobians for DAE export.
+//!
+//! A call of a root function (see [`Graph::root`]) is differentiated by the
+//! implicit function theorem at the point it stands for, the unknowns it
+//! computes in place of their guesses. Forward, the tangent `dz` of the
+//! unknowns solves `(dr/dz) dz = -dr`, where `dr` is the tangent of the
+//! residuals with the unknowns held. Reverse, `w` solves
+//! `(dr/dz)^T w = z_bar`, and the operands receive the adjoints `-w` of the
+//! residuals carried through the call of the function there, the unknowns
+//! held. Both are built from calls of the root function, calls of the
+//! derivatives of its function and dense solves, so they differentiate
+//! again like any expression. A guess and a tolerance do not move the
+//! root, and the scaled residual has no derivative.
 
 use crate::field::Field;
 use rustc_hash::FxHashMap as HashMap;
@@ -548,19 +560,15 @@ fn chain<K: Field>(
     acc
 }
 
-/// The point a call of the root function `g` stands for (see
-/// [`Graph::root_point`]): the unknowns, a call of its function there, and
-/// the derivatives of that call's residuals with respect to the unknowns,
-/// row-major.
-struct RootAt {
+struct RootPoint {
     z: Vec<ExprId>,
     f: (FuncId, u32, ArgList),
     residuals: Box<[u32]>,
     jacobian: Vec<ExprId>,
 }
 
-impl RootAt {
-    fn new<K: Field>(ctx: &mut Graph<K>, (g, context, l): (FuncId, u32, ArgList)) -> RootAt {
+impl RootPoint {
+    fn new<K: Field>(ctx: &mut Graph<K>, (g, context, l): (FuncId, u32, ArgList)) -> RootPoint {
         let root = ctx.func(g).root().expect("a root function");
         let (f, unknowns, residuals) = (root.f, root.unknowns.clone(), root.residuals.clone());
         let (z, lf) = ctx.root_point(g, context, l);
@@ -572,7 +580,7 @@ impl RootAt {
                 jacobian.push(chain(ctx, site, r, &[(u, one)], zero));
             }
         }
-        RootAt {
+        RootPoint {
             z,
             f: site,
             residuals,
@@ -581,13 +589,6 @@ impl RootAt {
     }
 }
 
-// https://github.com/milanofthe/rsdag/issues/242
-/// The tangent of output `out` of a call of the root function `g`, the
-/// call's operands moving as `moving` says: by the implicit function
-/// theorem, the tangent `dz` of the unknowns solves `(dr/dz) dz = -dr`,
-/// where `dr` is the tangent of the residuals with the unknowns held. A
-/// guess and a tolerance do not move the root, and the scaled residual
-/// has no derivative.
 fn root_tangent<K: Field>(
     ctx: &mut Graph<K>,
     site: (FuncId, u32, ArgList),
@@ -602,7 +603,7 @@ fn root_tangent<K: Field>(
     if out as usize >= n || moving.is_empty() {
         return acc;
     }
-    let at = RootAt::new(ctx, site);
+    let at = RootPoint::new(ctx, site);
     let zero = ctx.zero();
     let rhs: Vec<ExprId> = (at.residuals.iter())
         .map(|&r| {
@@ -1166,11 +1167,6 @@ fn carry<K: Field>(
     }
 }
 
-/// The adjoints of a call of the root function `g` carried to its
-/// operands: by the implicit function theorem, `w` solves
-/// `(dr/dz)^T w = z_bar`, and the operands receive the adjoints of the
-/// residuals `-w` carried through a call of the function at the root, the
-/// unknowns held.
 fn root_carry<K: Field>(
     ctx: &mut Graph<K>,
     site: CallSite,
@@ -1195,7 +1191,7 @@ fn root_carry<K: Field>(
     if z_bar.iter().all(|&a| a == zero) {
         return;
     }
-    let root = RootAt::new(ctx, (site.func, site.context, site.args));
+    let root = RootPoint::new(ctx, (site.func, site.context, site.args));
     let transposed: Vec<ExprId> = (0..n * n)
         .map(|k| root.jacobian[(k % n) * n + k / n])
         .collect();
@@ -1220,9 +1216,6 @@ fn root_carry<K: Field>(
     carry(ctx, at_root, residuals, &held, adj, at);
 }
 
-/// `values` zero where every adjoint of `bar` is: the adjoints of a
-/// solve's right-hand side through a branch that is not taken, whose
-/// values need not be finite there (see `scaled`).
 fn gate_by<K: Field>(ctx: &mut Graph<K>, bar: &[ExprId], values: &mut [ExprId]) {
     let zero = ctx.zero();
     let squares = bar.iter().map(|&v| ctx.mul(v, v)).collect();

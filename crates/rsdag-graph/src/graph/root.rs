@@ -104,10 +104,6 @@ impl<K: Field> Graph<K> {
         Ok(self.define(&name, params, &roles, Body::Root(root), outputs))
     }
 
-    /// The point a call of the root function `g` stands for: the unknowns
-    /// it computes, calls of `g` over the call's arguments, and the
-    /// argument list of a call of its function there, the call's arguments
-    /// with the unknowns in place of their guesses.
     pub(crate) fn root_point(&mut self, g: FuncId, ctx: u32, l: ArgList) -> (Vec<ExprId>, ArgList) {
         let root = self.func(g).root().expect("a root function");
         let (f, unknowns) = (root.f, root.unknowns.clone());

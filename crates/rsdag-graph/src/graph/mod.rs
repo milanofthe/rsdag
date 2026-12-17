@@ -66,8 +66,6 @@ pub(crate) struct FuncKey {
     pub(crate) body: BodyKey,
 }
 
-/// What identifies the body of a function: an extern body by its address,
-/// a root by its function and its number of steps.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum BodyKey {
     Exprs,
