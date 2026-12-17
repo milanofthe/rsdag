@@ -399,3 +399,15 @@ def test_binding_rejects_invalid_buffers_before_evaluation():
     out.flags.writeable = False
     with pytest.raises(ValueError):
         p.bind(x, out)
+
+
+def test_the_id_of_a_tracer_identifies_its_expression():
+    scope = rsdag.Scope()
+    x, y = scope.input(), scope.input()
+
+    def f(scale):
+        return np.sin(x) * scale + y
+
+    assert f(2.0).id == f(2.0).id
+    assert f(2.0).id != f(3.0).id
+    assert x.id != y.id
