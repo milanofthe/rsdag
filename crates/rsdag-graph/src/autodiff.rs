@@ -972,6 +972,14 @@ pub fn gradient<K: Field>(ctx: &mut Graph<K>, f: ExprId, wrt: &[SymbolId]) -> Ve
     gradient_inner(ctx, f, wrt, VjpPolicy::Always, None)
 }
 
+pub(crate) fn gradient_without_vjp<K: Field>(
+    ctx: &mut Graph<K>,
+    f: ExprId,
+    wrt: &[SymbolId],
+) -> Vec<ExprId> {
+    gradient_inner(ctx, f, wrt, VjpPolicy::Never, None)
+}
+
 fn gradient_inner<K: Field>(
     ctx: &mut Graph<K>,
     f: ExprId,
