@@ -73,6 +73,35 @@ Keep the storage and layout fixed while bound. For concurrent evaluations
 use separate bindings with independent output buffers and leave the
 inputs unchanged during each call.
 
+## Functions with roles
+
+A system states what its parameters and outputs stand for. A scope hands
+out a parameter with a `ParamRole` and closes a function over outputs
+with an `OutputRole`. A function is called with tracers inside another
+scope, and the program around the calls is compiled as one.
+
+```python
+from rsdag import OutputRole, ParamRole, Scope
+
+s = Scope()
+x = s.param(ParamRole.State(0))
+u = s.param(ParamRole.Input(0, 0))
+tau = s.param(ParamRole.Param())
+output = s.close([(x, OutputRole.Output(0, 0))], params=[x])
+dynamics = s.close([((u - x) / tau, OutputRole.StateDeriv(0))])
+
+loop = Scope()
+x, tau = loop.param(ParamRole.State(0)), loop.param(ParamRole.Param())
+y = output(x)[0]
+program = loop.compile([dynamics(x, -y, tau)[0]])
+assert program.eval(1.0, 0.5) == [-4.0]
+```
+
+`params` lists the parameters that a function takes. The output function
+above does not take the input, so the feedback from the output to the
+input of the same instance is not a cycle. `dynamics.reads()` returns for
+each output the indices of the parameters that it reads.
+
 ## License
 
 GNU Affero General Public License v3.0. The copyright holder licenses rsdag

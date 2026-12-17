@@ -14,6 +14,11 @@
 //! function's programs by argument shapes; a call reads numpy arrays
 //! through the buffer protocol and evaluates on per-thread buffers without
 //! leaving Rust.
+//!
+//! The function layer is the Rust one: a parameter of a scope carries a
+//! [`ParamRole`], `Scope::close` gives a `Function` whose outputs carry an
+//! [`OutputRole`], and a function is called with tracers inside another
+//! scope. A program's symbolic form is such a function.
 
 mod constants;
 
@@ -30,8 +35,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyList, PyTuple};
 
 use rsdag_graph::{
-    BinOp, CmpOp, Elementary, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp, SymbolId,
-    UnaryOp, F64,
+    BinOp, CmpOp, Crossing, Elementary, ExprId, FuncId, Graph, OutputRole, ParamRole, ReduceOp,
+    SymbolId, UnaryOp, F64,
 };
 use rsdag_tape::Tape;
 
@@ -43,12 +48,109 @@ struct Traced {
 
 type Shared = Rc<Traced>;
 
-/// An open graph: hands out input tracers and closes into programs.
+/// An open graph: hands out parameters as tracers and closes into functions
+/// and programs.
 #[pyclass(unsendable)]
 pub struct Scope {
     g: Shared,
     inputs: Vec<SymbolId>,
+    roles: Vec<ParamRole>,
 }
+
+/// [`Crossing`] under its name.
+#[pyclass(name = "Crossing", eq, eq_int, frozen, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PyCrossing {
+    Either,
+    Rising,
+    Falling,
+}
+
+impl From<PyCrossing> for Crossing {
+    fn from(c: PyCrossing) -> Crossing {
+        match c {
+            PyCrossing::Either => Crossing::Either,
+            PyCrossing::Rising => Crossing::Rising,
+            PyCrossing::Falling => Crossing::Falling,
+        }
+    }
+}
+
+impl From<Crossing> for PyCrossing {
+    fn from(c: Crossing) -> PyCrossing {
+        match c {
+            Crossing::Either => PyCrossing::Either,
+            Crossing::Rising => PyCrossing::Rising,
+            Crossing::Falling => PyCrossing::Falling,
+        }
+    }
+}
+
+macro_rules! role_class {
+    ($py:ident, $name:literal, $role:ident { $($variant:ident { $($field:ident: $t:ty),* }),* $(,)? }) => {
+        #[doc = concat!("[`", stringify!($role), "`] under its name, variant by variant.")]
+        #[pyclass(name = $name, eq, frozen, from_py_object)]
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum $py {
+            $($variant { $($field: $t),* }),*
+        }
+
+        impl From<$py> for $role {
+            fn from(r: $py) -> $role {
+                match r {
+                    $($py::$variant { $($field),* } => $role::$variant { $($field: $field.into()),* }),*
+                }
+            }
+        }
+
+        impl From<$role> for $py {
+            fn from(r: $role) -> $py {
+                match r {
+                    $($role::$variant { $($field),* } => $py::$variant { $($field: $field.into()),* }),*
+                }
+            }
+        }
+
+        #[pymethods]
+        impl $py {
+            fn __repr__(&self) -> String {
+                format!(concat!($name, ".{:?}"), $role::from(*self))
+            }
+        }
+    };
+}
+
+role_class!(PyParamRole, "ParamRole", ParamRole {
+    Free {},
+    Input { port: u32, elem: u32 },
+    Param {},
+    State { id: u32 },
+    StateDot { id: u32 },
+    Time {},
+    Memory { slot: u32, offset: u32 },
+    History { id: u32 },
+    Noise { id: u32 },
+    Rate { id: u32 },
+});
+
+role_class!(PyOutputRole, "OutputRole", OutputRole {
+    Plain {},
+    Output { port: u32, elem: u32 },
+    StateDeriv { id: u32 },
+    Residual { id: u32 },
+    Charge { id: u32 },
+    StateWrite { id: u32 },
+    MemoryWrite { slot: u32, offset: u32 },
+    Guard { id: u32, dir: PyCrossing },
+    DelaySource { id: u32 },
+    DelayTime { id: u32 },
+    NoiseLevel { id: u32, elem: u32 },
+    NoiseGain { id: u32, row: u32 },
+    Rate { id: u32 },
+    Observer { id: u32 },
+    Limit { id: u32, elem: u32 },
+    Derivative { of: u32, wrt: u32 },
+});
 
 /// An expression handle into a scope's graph.
 #[pyclass(unsendable, skip_from_py_object)]
@@ -354,11 +456,19 @@ impl Scope {
                 func_by_program_id: RefCell::default(),
             }),
             inputs: Vec::new(),
+            roles: Vec::new(),
         }
     }
-    /// A new positional input.
+    /// A new positional input: a parameter with the role `Free`.
     #[pyo3(signature = (name = None))]
     pub fn input(&mut self, name: Option<&str>) -> Tracer {
+        self.param(PyParamRole::Free {}, name)
+    }
+    /// A new parameter with its role. The parameters keep the order they
+    /// were asked for, which is the order of a program's inputs and of a
+    /// call's arguments.
+    #[pyo3(signature = (role, name = None))]
+    pub fn param(&mut self, role: PyParamRole, name: Option<&str>) -> Tracer {
         let k = self.inputs.len();
         let mut g = self.g.graph.borrow_mut();
         let name = name
@@ -367,11 +477,54 @@ impl Scope {
         let s = g.symbol_id(&name);
         let e = g.symbol_expr(s);
         self.inputs.push(s);
+        self.roles.push(role.into());
         drop(g);
         Tracer {
             g: self.g.clone(),
             id: e,
         }
+    }
+    /// Close a function over `outputs`, each a tracer or a number, alone
+    /// (the role `Plain`) or in a pair with its `OutputRole`. The function
+    /// takes the parameters `params` of this scope in the order given, all
+    /// of them when omitted; an output may read only those.
+    #[pyo3(signature = (outputs, params = None, name = None))]
+    pub fn close(
+        &self,
+        outputs: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyAny>>,
+        name: Option<&str>,
+    ) -> PyResult<Function> {
+        let mut closed = Vec::new();
+        for o in outputs.try_iter()? {
+            let o = o?;
+            closed.push(match o.extract::<(Bound<'_, PyAny>, PyOutputRole)>() {
+                Ok((value, role)) => (self.output_id(&value)?, role.into()),
+                Err(_) => (self.output_id(&o)?, OutputRole::Plain),
+            });
+        }
+        let params = match params {
+            None => self.params(),
+            Some(given) => {
+                let g = self.g.graph.borrow();
+                let mut params = Vec::new();
+                for p in given.try_iter()? {
+                    let p = p?;
+                    let declared = (p.cast::<Tracer>().ok())
+                        .filter(|t| Rc::ptr_eq(&t.borrow().g, &self.g))
+                        .and_then(|t| g.as_symbol(t.borrow().id))
+                        .and_then(|s| self.inputs.iter().position(|&x| x == s));
+                    let k = declared.ok_or_else(|| {
+                        PyValueError::new_err("params takes parameters of this scope")
+                    })?;
+                    params.push((self.inputs[k], self.roles[k]));
+                }
+                params
+            }
+        };
+        Ok(Function {
+            sym: self.define(name.unwrap_or("function"), &params, &closed)?,
+        })
     }
     /// A constant of this scope.
     pub fn constant(&self, v: f64) -> Tracer {
@@ -454,22 +607,48 @@ impl Scope {
 }
 
 impl Scope {
-    fn program(&self, roots: &[ExprId]) -> Program {
+    fn params(&self) -> Vec<(SymbolId, ParamRole)> {
+        (self.inputs.iter().copied())
+            .zip(self.roles.iter().copied())
+            .collect()
+    }
+
+    fn define(
+        &self,
+        name: &str,
+        params: &[(SymbolId, ParamRole)],
+        outputs: &[(ExprId, OutputRole)],
+    ) -> PyResult<Arc<Symbolic>> {
         let mut g = self.g.graph.borrow_mut();
-        let mut s = rsdag_graph::Scope::new(&mut g, "program");
-        for &x in &self.inputs {
-            s.param(x, ParamRole::Free);
+        let mut s = rsdag_graph::Scope::new(&mut g, name);
+        for &(x, role) in params {
+            s.param(x, role);
         }
-        let f = s.close(roots.iter().map(|&e| (e, OutputRole::Plain)));
-        let mut graph_for_composition = Graph::new();
-        let func = graph_for_composition.import(&g, f, &mut Default::default());
-        let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
-        let mut p = Program::new(tape, self.inputs.len(), roots.len());
-        p.symbolic = Some(Arc::new(Symbolic {
-            graph: graph_for_composition,
+        let f = s.close(outputs.iter().copied());
+        if g.func(f).params().len() != params.len() {
+            return Err(PyValueError::new_err(
+                "an output reads a parameter that params does not list",
+            ));
+        }
+        let mut graph = Graph::new();
+        let func = graph.import(&g, f, &mut Default::default());
+        Ok(Arc::new(Symbolic {
+            graph,
             func,
             program_id: NEXT_PROGRAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        }));
+        }))
+    }
+
+    fn program(&self, roots: &[ExprId]) -> Program {
+        let outputs: Vec<(ExprId, OutputRole)> =
+            roots.iter().map(|&e| (e, OutputRole::Plain)).collect();
+        let symbolic = self
+            .define("program", &self.params(), &outputs)
+            .expect("a program takes every parameter of its scope");
+        let g = self.g.graph.borrow();
+        let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
+        let mut p = Program::new(tape, self.inputs.len(), roots.len());
+        p.symbolic = Some(symbolic);
         p
     }
 
@@ -487,17 +666,55 @@ impl Scope {
             .collect()
     }
     fn output_ids(&self, outputs: &Bound<'_, PyList>) -> PyResult<Vec<ExprId>> {
-        let mut ids = Vec::with_capacity(outputs.len());
-        for o in outputs.iter() {
-            if let Ok(t) = o.cast::<Tracer>() {
-                ids.push(t.borrow().id);
-            } else if let Ok(v) = o.extract::<f64>() {
-                ids.push(self.g.graph.borrow_mut().konst_f64(v));
-            } else {
-                return Err(PyTypeError::new_err("outputs must be tracers or numbers"));
-            }
+        outputs.iter().map(|o| self.output_id(&o)).collect()
+    }
+    fn output_id(&self, o: &Bound<'_, PyAny>) -> PyResult<ExprId> {
+        if let Ok(t) = o.cast::<Tracer>() {
+            Ok(t.borrow().id)
+        } else if let Ok(v) = o.extract::<f64>() {
+            Ok(self.g.graph.borrow_mut().konst_f64(v))
+        } else {
+            Err(PyTypeError::new_err("outputs must be tracers or numbers"))
         }
-        Ok(ids)
+    }
+}
+
+/// A function of the graph: parameters with roles, outputs with roles,
+/// called with tracers inside a scope.
+#[pyclass(frozen)]
+pub struct Function {
+    sym: Arc<Symbolic>,
+}
+
+#[pymethods]
+impl Function {
+    /// One instance of the function inside a trace: `args` are its
+    /// parameters in order, tracers of that trace or numbers; the result is
+    /// one tracer per output. The function comes into a graph once, however
+    /// often it is called there; a function it calls comes along.
+    #[pyo3(signature = (*args))]
+    fn __call__(&self, args: &Bound<'_, PyTuple>) -> PyResult<Vec<Tracer>> {
+        self.sym.call(args)
+    }
+    #[getter]
+    fn name(&self) -> String {
+        self.sym.function().name().to_string()
+    }
+    #[getter]
+    fn param_roles(&self) -> Vec<PyParamRole> {
+        let roles = self.sym.function().param_roles().iter();
+        roles.map(|&r| r.into()).collect()
+    }
+    #[getter]
+    fn output_roles(&self) -> Vec<PyOutputRole> {
+        let roles = self.sym.function().output_roles().iter();
+        roles.map(|&r| r.into()).collect()
+    }
+    /// For each output, the indices of the parameters it reads.
+    fn reads(&self) -> Vec<Vec<u32>> {
+        let all: Vec<u32> = (0..self.sym.function().params().len() as u32).collect();
+        let reads = (self.sym.graph).reads(self.sym.func, rsdag_graph::graph::Through::Reads, &all);
+        reads.iter().map(|r| r.to_vec()).collect()
     }
 }
 
@@ -520,6 +737,65 @@ struct Symbolic {
 }
 
 static NEXT_PROGRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Symbolic {
+    fn function(&self) -> &rsdag_graph::Function {
+        self.graph.func(self.func)
+    }
+
+    fn call(&self, args: &Bound<'_, PyTuple>) -> PyResult<Vec<Tracer>> {
+        let (n_in, n_out) = (
+            self.function().params().len(),
+            self.function().outputs().len(),
+        );
+        if args.len() != n_in {
+            return Err(PyValueError::new_err(format!(
+                "expected {n_in} inputs, got {}",
+                args.len()
+            )));
+        }
+        let mut shared: Option<Shared> = None;
+        for a in args.iter() {
+            if let Ok(t) = a.cast::<Tracer>() {
+                let g = t.borrow().g.clone();
+                match &shared {
+                    Some(s) if !Rc::ptr_eq(s, &g) => {
+                        return Err(PyValueError::new_err("inputs from different traces"))
+                    }
+                    _ => shared = Some(g),
+                }
+            }
+        }
+        let g =
+            shared.ok_or_else(|| PyTypeError::new_err("a call takes the tracers of a trace"))?;
+        let mut ids = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            if let Ok(t) = a.cast::<Tracer>() {
+                ids.push(t.borrow().id);
+            } else {
+                let v: f64 = a
+                    .extract()
+                    .map_err(|_| PyTypeError::new_err("inputs must be tracers or numbers"))?;
+                ids.push(g.graph.borrow_mut().konst_f64(v));
+            }
+        }
+        let f = *g
+            .func_by_program_id
+            .borrow_mut()
+            .entry(self.program_id)
+            .or_insert_with(|| {
+                g.graph
+                    .borrow_mut()
+                    .import(&self.graph, self.func, &mut Default::default())
+            });
+        let outs: Vec<u32> = (0..n_out as u32).collect();
+        let calls = g.graph.borrow_mut().calls(f, &outs, &ids);
+        Ok(calls
+            .into_iter()
+            .map(|id| Tracer { g: g.clone(), id })
+            .collect())
+    }
+}
 
 #[derive(Default)]
 struct Scratch {
@@ -794,57 +1070,10 @@ impl Program {
     /// called there; a program it calls comes along.
     #[pyo3(signature = (*args))]
     pub fn compose(&self, args: &Bound<'_, PyTuple>) -> PyResult<Vec<Tracer>> {
-        let sym = self
-            .symbolic
+        self.symbolic
             .as_ref()
-            .ok_or_else(|| PyValueError::new_err("this program has no symbolic form"))?;
-        if args.len() != self.n_in {
-            return Err(PyValueError::new_err(format!(
-                "expected {} inputs, got {}",
-                self.n_in,
-                args.len()
-            )));
-        }
-        let mut shared: Option<Shared> = None;
-        for a in args.iter() {
-            if let Ok(t) = a.cast::<Tracer>() {
-                let g = t.borrow().g.clone();
-                match &shared {
-                    Some(s) if !Rc::ptr_eq(s, &g) => {
-                        return Err(PyValueError::new_err("inputs from different traces"))
-                    }
-                    _ => shared = Some(g),
-                }
-            }
-        }
-        let g =
-            shared.ok_or_else(|| PyTypeError::new_err("compose takes the tracers of a trace"))?;
-        let mut ids = Vec::with_capacity(args.len());
-        for a in args.iter() {
-            if let Ok(t) = a.cast::<Tracer>() {
-                ids.push(t.borrow().id);
-            } else {
-                let v: f64 = a
-                    .extract()
-                    .map_err(|_| PyTypeError::new_err("inputs must be tracers or numbers"))?;
-                ids.push(g.graph.borrow_mut().konst_f64(v));
-            }
-        }
-        let f = *g
-            .func_by_program_id
-            .borrow_mut()
-            .entry(sym.program_id)
-            .or_insert_with(|| {
-                g.graph
-                    .borrow_mut()
-                    .import(&sym.graph, sym.func, &mut Default::default())
-            });
-        let outs: Vec<u32> = (0..self.n_out as u32).collect();
-        let calls = g.graph.borrow_mut().calls(f, &outs, &ids);
-        Ok(calls
-            .into_iter()
-            .map(|id| Tracer { g: g.clone(), id })
-            .collect())
+            .ok_or_else(|| PyValueError::new_err("this program has no symbolic form"))?
+            .call(args)
     }
 
     /// Bind one vector or a batch of vectors to a reusable no-argument call.
@@ -1082,6 +1311,10 @@ fn _rsdag(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scope>()?;
     m.add_class::<Tracer>()?;
     m.add_class::<Program>()?;
+    m.add_class::<Function>()?;
+    m.add_class::<PyParamRole>()?;
+    m.add_class::<PyOutputRole>()?;
+    m.add_class::<PyCrossing>()?;
     m.add_class::<Dispatch>()?;
     m.add_function(wrap_pyfunction!(select, m)?)?;
     m.add_function(wrap_pyfunction!(matmul, m)?)?;
