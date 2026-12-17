@@ -1073,18 +1073,25 @@ fn carry<K: Field>(
         context,
         args: l,
     } = site;
-    calls.sort_by_key(|c| c.out);
-    let mut merged: Vec<CarriedAdjoint> = Vec::with_capacity(calls.len());
-    for c in calls {
-        match merged.last_mut() {
-            Some(last) if last.out == c.out => {
-                last.adjoint = ctx.add(last.adjoint, c.adjoint);
-                last.gated |= c.gated;
+    calls.sort_unstable_by_key(|c| c.out);
+    let calls: Vec<CarriedAdjoint> = calls
+        .chunk_by(|a, b| a.out == b.out)
+        .map(|group| {
+            let out = group[0].out;
+            let gated = group.iter().any(|c| c.gated);
+            let adjoint = if group.len() == 1 {
+                group[0].adjoint
+            } else {
+                let terms: Vec<ExprId> = group.iter().map(|c| c.adjoint).collect();
+                ctx.reduce(ReduceOp::Sum, terms)
+            };
+            CarriedAdjoint {
+                out,
+                adjoint,
+                gated,
             }
-            _ => merged.push(c),
-        }
-    }
-    let calls = merged;
+        })
+        .collect();
     let mut moving: Vec<u32> = Vec::new();
     for c in &calls {
         for &i in ctx.output_support(func, c.out).iter() {

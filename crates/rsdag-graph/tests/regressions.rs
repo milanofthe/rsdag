@@ -357,3 +357,127 @@ fn autodiff_min_max_product_and_direct_scatter_jacobian() {
     assert_eq!(jac[0].len(), 3);
     assert_eq!(jac[1].len(), 3);
 }
+
+#[test]
+fn reduce_constant_folding_is_bit_identical_under_all_permutations() {
+    let perms = [
+        [0.1_f64, 0.2, 0.3],
+        [0.1, 0.3, 0.2],
+        [0.2, 0.1, 0.3],
+        [0.2, 0.3, 0.1],
+        [0.3, 0.1, 0.2],
+        [0.3, 0.2, 0.1],
+    ];
+    for op in [ReduceOp::Sum, ReduceOp::Product] {
+        let mut expected_bits: Option<u64> = None;
+        for perm in perms {
+            let mut g: Graph<F64> = Graph::new();
+            let args: Vec<ExprId> = perm.iter().map(|&v| g.konst_f64(v)).collect();
+            let folded = g.reduce(op, args);
+            let bits = g
+                .const_f64(folded)
+                .expect("reduce over constants folds to a constant")
+                .to_bits();
+            match expected_bits {
+                None => expected_bits = Some(bits),
+                Some(want) => assert_eq!(bits, want, "op={op:?} perm={perm:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn gradient_of_weighted_sum_is_bit_identical_across_build_permutations() {
+    let perms = [
+        [0.1_f64, 0.2, 0.3],
+        [0.1, 0.3, 0.2],
+        [0.2, 0.1, 0.3],
+        [0.2, 0.3, 0.1],
+        [0.3, 0.1, 0.2],
+        [0.3, 0.2, 0.1],
+    ];
+    let mut expected_bits: Option<u64> = None;
+    for perm in perms {
+        let mut g: Graph<F64> = Graph::new();
+        let xs = g.symbol_id("x");
+        let x = g.symbol_expr(xs);
+        let terms: Vec<ExprId> = perm
+            .iter()
+            .map(|&c| {
+                let k = g.konst_f64(c);
+                g.mul(k, x)
+            })
+            .collect();
+        let sum = g.reduce(ReduceOp::Sum, terms);
+        let grad = gradient(&mut g, sum, &[xs])[0];
+        let bits = g
+            .const_f64(grad)
+            .expect("gradient of linear combination folds to a constant")
+            .to_bits();
+        match expected_bits {
+            None => expected_bits = Some(bits),
+            Some(want) => assert_eq!(bits, want, "perm={perm:?}"),
+        }
+    }
+}
+
+#[test]
+fn vjp_function_name_and_cotangent_symbols_are_order_independent() {
+    let n = rsdag_graph::autodiff::REVERSE_MIN_TOUCHED;
+    let build_dev = |g: &mut Graph<F64>| {
+        let mut sc = Scope::new(g, "dev");
+        let ps: Vec<ExprId> = (0..n)
+            .map(|i| sc.param(&format!("p{i}"), ParamRole::Free))
+            .collect();
+        let sq: Vec<ExprId> = ps.iter().map(|&p| sc.mul(p, p)).collect();
+        let out0 = sc.reduce(ReduceOp::Sum, sq);
+        let lin: Vec<ExprId> = ps
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let c = sc.konst_int((i + 1) as i64);
+                sc.mul(c, p)
+            })
+            .collect();
+        let out1 = sc.reduce(ReduceOp::Sum, lin);
+        sc.close([(out0, OutputRole::Plain), (out1, OutputRole::Plain)])
+    };
+
+    let vjp_signature =
+        |g: &Graph<F64>, prefix: &str, n_cotangents: usize| -> (String, Vec<String>) {
+            let f = (0..g.n_funcs())
+                .map(|i| g.func(FuncId(i as u32)))
+                .find(|f| f.name().starts_with(prefix) && f.params().len() == n + n_cotangents)
+                .expect("expected VJP function");
+            let cotangents: Vec<String> = f.params()[n..]
+                .iter()
+                .map(|&s| g.symbol_name(s).to_string())
+                .collect();
+            (f.name().to_string(), cotangents)
+        };
+
+    let mut ga: Graph<F64> = Graph::new();
+    let dev_a = build_dev(&mut ga);
+    let syms_a: Vec<SymbolId> = (0..n).map(|i| ga.symbol_id(&format!("x{i}"))).collect();
+    let args_a: Vec<ExprId> = syms_a.iter().map(|&s| ga.symbol_expr(s)).collect();
+    let calls_a = ga.calls(dev_a, &[0, 1], &args_a);
+    let root_a = ga.add(calls_a[0], calls_a[1]);
+    let _ = gradient(&mut ga, root_a, &syms_a);
+    let sig_a = vjp_signature(&ga, "dev#vjp", 2);
+
+    let mut gb: Graph<F64> = Graph::new();
+    let dev_b = build_dev(&mut gb);
+    let syms_b: Vec<SymbolId> = (0..n).map(|i| gb.symbol_id(&format!("x{i}"))).collect();
+    let args_b: Vec<ExprId> = syms_b.iter().map(|&s| gb.symbol_expr(s)).collect();
+    let c0_b = gb.call(dev_b, 0, &args_b);
+    let _ = gradient(&mut gb, c0_b, &syms_b);
+    let sig_b_one = vjp_signature(&gb, "dev#vjp", 1);
+
+    let calls_b = gb.calls(dev_b, &[0, 1], &args_b);
+    let root_b = gb.add(calls_b[0], calls_b[1]);
+    let _ = gradient(&mut gb, root_b, &syms_b);
+    let sig_b_two = vjp_signature(&gb, "dev#vjp", 2);
+
+    assert_eq!(sig_a, sig_b_two);
+    assert_ne!(sig_b_one.0, sig_b_two.0);
+}

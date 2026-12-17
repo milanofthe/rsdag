@@ -32,12 +32,12 @@ pub struct Graph<K: Field = F64> {
     nodes: Vec<Node>,
     // https://github.com/milanofthe/rsdag/issues/242
     shape: Vec<u64>,
-    dedup: HashMap<Node, ExprId>,
+    dedup: table::IndexTable<ExprId>,
     consts: Vec<K>,
-    const_dedup: HashMap<K, ConstId>,
+    const_dedup: table::IndexTable<ConstId>,
     const_by_f64_bits: HashMap<u64, ExprId>,
     arg_pool: Vec<ExprId>,
-    arg_dedup: HashMap<Box<[ExprId]>, ArgList>,
+    arg_dedup: table::IndexTable<ArgList>,
     // https://github.com/milanofthe/rsdag/issues/242
     list_shape: HashMap<(u32, ArgList), u64>,
     zero: ExprId,
@@ -235,6 +235,7 @@ mod calls;
 mod compose;
 mod flow;
 mod scatter;
+mod table;
 
 pub(crate) use calls::Deps;
 #[doc(hidden)]
@@ -255,12 +256,12 @@ impl<K: Field> Graph<K> {
         let mut ctx = Graph {
             nodes: Vec::new(),
             shape: Vec::new(),
-            dedup: HashMap::default(),
+            dedup: table::IndexTable::new(),
             consts: Vec::new(),
-            const_dedup: HashMap::default(),
+            const_dedup: table::IndexTable::new(),
             const_by_f64_bits: HashMap::default(),
             arg_pool: Vec::new(),
-            arg_dedup: HashMap::default(),
+            arg_dedup: table::IndexTable::new(),
             list_shape: HashMap::default(),
             zero: ExprId(0),
             one: ExprId(0),
@@ -356,15 +357,23 @@ impl<K: Field> Graph<K> {
         if let Node::Scatter(s, t) = node {
             return self.scatters[s.0 as usize].entry(t);
         }
-        if let Some(&id) = self.dedup.get(&node) {
-            return id;
+        let hash = table::fx_hash(&node);
+        match self
+            .dedup
+            .find_or_slot(hash, |id| self.nodes[id.0 as usize] == node)
+        {
+            Ok(id) => id,
+            Err(slot) => {
+                let id = ExprId(self.nodes.len() as u32);
+                let shape = self.shape_of(&node);
+                self.nodes.push(node);
+                self.shape.push(shape);
+                let nodes = &self.nodes;
+                self.dedup
+                    .insert_at(slot, hash, id, |e| table::fx_hash(&nodes[e.0 as usize]));
+                id
+            }
         }
-        let id = ExprId(self.nodes.len() as u32);
-        let shape = self.shape_of(&node);
-        self.nodes.push(node);
-        self.shape.push(shape);
-        self.dedup.insert(node, id);
-        id
     }
 
     fn shape_of(&self, node: &Node) -> u64 {
@@ -411,20 +420,31 @@ impl<K: Field> Graph<K> {
     }
 
     pub(crate) fn intern_args(&mut self, args: &[ExprId]) -> ArgList {
-        if let Some(&l) = self.arg_dedup.get(args) {
-            return l;
+        let hash = table::fx_hash(args);
+        match self.arg_dedup.find_or_slot(hash, |l| {
+            l.len as usize == args.len()
+                && &self.arg_pool[l.start as usize..(l.start + l.len) as usize] == args
+        }) {
+            Ok(l) => l,
+            Err(slot) => {
+                let l = ArgList {
+                    start: self.arg_pool.len() as u32,
+                    len: args.len() as u32,
+                };
+                self.arg_pool.extend_from_slice(args);
+                let pool = &self.arg_pool;
+                self.arg_dedup.insert_at(slot, hash, l, |existing| {
+                    table::fx_hash(
+                        &pool[existing.start as usize..(existing.start + existing.len) as usize],
+                    )
+                });
+                let shape = args.iter().fold(0, |h, &a| {
+                    crate::node::shape::mix(h, self.shape[a.0 as usize])
+                });
+                self.list_shape.insert((NO_CONTEXT, l), shape);
+                l
+            }
         }
-        let l = ArgList {
-            start: self.arg_pool.len() as u32,
-            len: args.len() as u32,
-        };
-        self.arg_pool.extend_from_slice(args);
-        self.arg_dedup.insert(args.into(), l);
-        let shape = args.iter().fold(0, |h, &a| {
-            crate::node::shape::mix(h, self.shape[a.0 as usize])
-        });
-        self.list_shape.insert((NO_CONTEXT, l), shape);
-        l
     }
 
     #[inline]
@@ -452,12 +472,18 @@ impl<K: Field> Graph<K> {
     }
 
     pub(crate) fn konst(&mut self, r: K) -> ExprId {
-        let c = match self.const_dedup.get(&r) {
-            Some(&c) => c,
-            None => {
+        let hash = table::fx_hash(&r);
+        let c = match self
+            .const_dedup
+            .find_or_slot(hash, |c| self.consts[c.0 as usize] == r)
+        {
+            Ok(c) => c,
+            Err(slot) => {
                 let c = ConstId(self.consts.len() as u32);
-                self.consts.push(r.clone());
-                self.const_dedup.insert(r, c);
+                self.consts.push(r);
+                let consts = &self.consts;
+                self.const_dedup
+                    .insert_at(slot, hash, c, |e| table::fx_hash(&consts[e.0 as usize]));
                 c
             }
         };
@@ -815,7 +841,8 @@ impl<K: Field> Graph<K> {
             ReduceOp::Product => (Some(self.one), Some(self.zero)),
             ReduceOp::Min | ReduceOp::Max => (None, None),
         };
-        let mut acc: Option<K> = None;
+        let mut first_const: Option<(ExprId, ConstId)> = None;
+        let mut extra_consts: Vec<ConstId> = Vec::new();
         let mut write = 0;
         for read in 0..args.len() {
             let a = args[read];
@@ -825,18 +852,30 @@ impl<K: Field> Graph<K> {
             if identity == Some(a) {
                 continue;
             }
-            if let Some(r) = self.const_of(a) {
-                acc = Some(match acc {
-                    Some(s) => fold_reduce_const(op, s, r),
-                    None => r.clone(),
-                });
+            if let Node::Const(c) = *self.node(a) {
+                match first_const {
+                    None => first_const = Some((a, c)),
+                    Some((_, first)) => {
+                        if extra_consts.is_empty() {
+                            extra_consts.push(first);
+                        }
+                        extra_consts.push(c);
+                    }
+                }
             } else {
                 args[write] = a;
                 write += 1;
             }
         }
         args.truncate(write);
-        if let Some(acc) = acc {
+        if !extra_consts.is_empty() {
+            extra_consts.sort_unstable_by(|a, b| {
+                self.consts[a.0 as usize].total_cmp(&self.consts[b.0 as usize])
+            });
+            let mut acc = self.consts[extra_consts[0].0 as usize].clone();
+            for &c in &extra_consts[1..] {
+                acc = fold_reduce_const(op, acc, &self.consts[c.0 as usize]);
+            }
             if op == ReduceOp::Product && acc.is_zero() {
                 return self.zero;
             }
@@ -849,6 +888,8 @@ impl<K: Field> Graph<K> {
                 let k = self.konst(acc);
                 args.push(k);
             }
+        } else if let Some((a, _)) = first_const {
+            args.push(a);
         }
         self.finish_reduce(op, args)
     }
