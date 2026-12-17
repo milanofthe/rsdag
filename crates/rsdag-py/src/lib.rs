@@ -18,8 +18,11 @@
 //! The function layer is the Rust one: a parameter of a scope carries a
 //! [`ParamRole`], `Scope::close` gives a `Function` whose outputs carry an
 //! [`OutputRole`], and a function is called with tracers inside another
-//! scope. A program's symbolic form is such a function.
+//! scope. A program's symbolic form is such a function. `Scope::extern_fn`
+//! makes a Python callable that cannot be traced an extern function of the
+//! graph, which every evaluation calls (see [`callable`]).
 
+mod callable;
 mod constants;
 
 use std::cell::RefCell;
@@ -560,6 +563,33 @@ impl Scope {
             sym: self.define(name.unwrap_or("function"), &params, &closed)?,
         })
     }
+    /// `func` as a function of this scope that is not traced: a call with
+    /// tracers or numbers is one tracer, or a list of `n_outputs` tracers,
+    /// and every evaluation of a program that reads one calls
+    /// `func(*floats)`, which returns a float or a sequence of `n_outputs`
+    /// floats. The derivatives come from `jacobian(*floats)`, an
+    /// `n_outputs` by `n_inputs` matrix, or from central differences of
+    /// `func` without it, and only a program that reads one computes them.
+    /// A program that reads a second derivative is refused.
+    #[pyo3(name = "extern", signature = (func, n_inputs, n_outputs = 1, jacobian = None))]
+    pub fn extern_fn(
+        &self,
+        func: &Bound<'_, PyAny>,
+        n_inputs: usize,
+        n_outputs: usize,
+        jacobian: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Extern> {
+        if n_outputs == 0 {
+            return Err(PyValueError::new_err("an extern function has an output"));
+        }
+        let mut g = self.g.graph.borrow_mut();
+        let f = callable::define(&mut g, func, jacobian, n_inputs, n_outputs)?;
+        Ok(Extern {
+            g: self.g.clone(),
+            f,
+            n_out: n_outputs,
+        })
+    }
     /// A constant of this scope.
     pub fn constant(&self, v: f64) -> Tracer {
         let id = self.g.graph.borrow_mut().konst_f64(v);
@@ -575,7 +605,7 @@ impl Scope {
     /// Close the scope over `outputs` into a program.
     pub fn compile(&self, outputs: &Bound<'_, PyList>) -> PyResult<Program> {
         let ids = self.output_ids(outputs)?;
-        Ok(self.program(&ids))
+        self.program(&ids)
     }
     /// The Jacobian `d outputs / d inputs[wrt]` as a program with
     /// `len(outputs) * len(wrt)` outputs (row-major); `wrt` are input
@@ -596,7 +626,7 @@ impl Scope {
             flat.extend(dense);
         }
         drop(g);
-        Ok(self.program(&flat))
+        self.program(&flat)
     }
     /// The Jacobian `d outputs / d inputs[wrt]` in its nonzeros: a program
     /// whose outputs are the structurally nonzero entries, row by row in
@@ -620,7 +650,7 @@ impl Scope {
         } else {
             jac.vals
         };
-        let mut p = self.program(&roots);
+        let mut p = self.program(&roots)?;
         p.sparse_jacobian_pattern = Some((jac.rows, jac.cols));
         Ok(p)
     }
@@ -632,7 +662,7 @@ impl Scope {
         let mut g = self.g.graph.borrow_mut();
         let grad = rsdag_graph::gradient(&mut g, output.id, &wrt);
         drop(g);
-        Ok(self.program(&grad))
+        self.program(&grad)
     }
     /// Number of nodes in the graph.
     pub fn n_nodes(&self) -> usize {
@@ -673,7 +703,12 @@ impl Scope {
         }))
     }
 
-    fn program(&self, roots: &[ExprId]) -> Program {
+    fn program(&self, roots: &[ExprId]) -> PyResult<Program> {
+        if callable::reads_a_second_derivative(&self.g.graph.borrow(), roots) {
+            return Err(PyValueError::new_err(
+                "the program reads a second derivative of an extern function, which has first derivatives only",
+            ));
+        }
         let outputs: Vec<(ExprId, OutputRole)> =
             roots.iter().map(|&e| (e, OutputRole::Plain)).collect();
         let symbolic = self
@@ -683,7 +718,7 @@ impl Scope {
         let tape = Tape::compile(&g, roots, &self.inputs, &self.g.cache);
         let mut p = Program::new(tape, self.inputs.len(), roots.len());
         p.symbolic = Some(symbolic);
-        p
+        Ok(p)
     }
 
     fn wrt_symbols(&self, wrt: &[usize]) -> PyResult<Vec<SymbolId>> {
@@ -782,37 +817,7 @@ impl Symbolic {
             self.function().params().len(),
             self.function().outputs().len(),
         );
-        if args.len() != n_in {
-            return Err(PyValueError::new_err(format!(
-                "expected {n_in} inputs, got {}",
-                args.len()
-            )));
-        }
-        let mut shared: Option<Shared> = None;
-        for a in args.iter() {
-            if let Ok(t) = a.cast::<Tracer>() {
-                let g = t.borrow().g.clone();
-                match &shared {
-                    Some(s) if !Rc::ptr_eq(s, &g) => {
-                        return Err(PyValueError::new_err("inputs from different traces"))
-                    }
-                    _ => shared = Some(g),
-                }
-            }
-        }
-        let g =
-            shared.ok_or_else(|| PyTypeError::new_err("a call takes the tracers of a trace"))?;
-        let mut ids = Vec::with_capacity(args.len());
-        for a in args.iter() {
-            if let Ok(t) = a.cast::<Tracer>() {
-                ids.push(t.borrow().id);
-            } else {
-                let v: f64 = a
-                    .extract()
-                    .map_err(|_| PyTypeError::new_err("inputs must be tracers or numbers"))?;
-                ids.push(g.graph.borrow_mut().konst_f64(v));
-            }
-        }
+        let (g, ids) = call_arguments(args, n_in, None)?;
         let f = *g
             .func_by_program_id
             .borrow_mut()
@@ -822,12 +827,77 @@ impl Symbolic {
                     .borrow_mut()
                     .import(&self.graph, self.func, &mut Default::default())
             });
-        let outs: Vec<u32> = (0..n_out as u32).collect();
-        let calls = g.graph.borrow_mut().calls(f, &outs, &ids);
-        Ok(calls
-            .into_iter()
-            .map(|id| Tracer { g: g.clone(), id })
-            .collect())
+        Ok(calls_of(&g, f, n_out, &ids))
+    }
+}
+
+fn calls_of(g: &Shared, f: FuncId, n_out: usize, args: &[ExprId]) -> Vec<Tracer> {
+    let outs: Vec<u32> = (0..n_out as u32).collect();
+    let calls = g.graph.borrow_mut().calls(f, &outs, args);
+    let tracer = |id| Tracer { g: g.clone(), id };
+    calls.into_iter().map(tracer).collect()
+}
+
+fn call_arguments(
+    args: &Bound<'_, PyTuple>,
+    n_in: usize,
+    scope: Option<&Shared>,
+) -> PyResult<(Shared, Vec<ExprId>)> {
+    if args.len() != n_in {
+        return Err(PyValueError::new_err(format!(
+            "expected {n_in} inputs, got {}",
+            args.len()
+        )));
+    }
+    let mut shared: Option<Shared> = scope.cloned();
+    for a in args.iter() {
+        if let Ok(t) = a.cast::<Tracer>() {
+            let g = t.borrow().g.clone();
+            match &shared {
+                Some(s) if !Rc::ptr_eq(s, &g) => {
+                    return Err(PyValueError::new_err("inputs from different traces"))
+                }
+                _ => shared = Some(g),
+            }
+        }
+    }
+    let g = shared.ok_or_else(|| PyTypeError::new_err("a call takes the tracers of a trace"))?;
+    let mut ids = Vec::with_capacity(args.len());
+    for a in args.iter() {
+        if let Ok(t) = a.cast::<Tracer>() {
+            ids.push(t.borrow().id);
+        } else {
+            let v: f64 = a
+                .extract()
+                .map_err(|_| PyTypeError::new_err("inputs must be tracers or numbers"))?;
+            ids.push(g.graph.borrow_mut().konst_f64(v));
+        }
+    }
+    Ok((g, ids))
+}
+
+/// A Python callable as a function of a scope (see `Scope.extern`).
+#[pyclass(unsendable)]
+pub struct Extern {
+    g: Shared,
+    f: FuncId,
+    n_out: usize,
+}
+
+#[pymethods]
+impl Extern {
+    /// One call inside the scope: `args` are tracers of the scope or
+    /// numbers; the result is one tracer, or a list of one per output.
+    #[pyo3(signature = (*args))]
+    fn __call__<'py>(&self, args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyAny>> {
+        let py = args.py();
+        let n_in = self.g.graph.borrow().func(self.f).params().len();
+        let (g, ids) = call_arguments(args, n_in, Some(&self.g))?;
+        let mut calls = calls_of(&g, self.f, self.n_out, &ids);
+        match self.n_out {
+            1 => Ok(Bound::new(py, calls.remove(0))?.into_any()),
+            _ => Ok(PyList::new(py, calls)?.into_any()),
+        }
     }
 }
 
@@ -972,9 +1042,11 @@ impl Program {
         Ok(len / stride)
     }
     fn run_many(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
-        lent(py, || {
-            self.backend()
-                .eval_many(&s.ins, self.n_in.max(1), &mut s.out);
+        callable::raising(|| {
+            lent(py, || {
+                self.backend()
+                    .eval_many(&s.ins, self.n_in.max(1), &mut s.out);
+            })
         })
     }
     fn run(&self, py: Python<'_>, s: &mut Scratch) -> PyResult<()> {
@@ -987,14 +1059,16 @@ impl Program {
         }
         let p = self.backend();
         let mut run = || p.eval(&s.ins, &mut s.work, &mut s.out);
-        if self.tape.n_ops() < DETACH_OPS {
-            run();
-        } else if self.tape.may_use_pool() {
-            lent(py, run)?;
-        } else {
-            py.detach(run);
-        }
-        Ok(())
+        callable::raising(|| {
+            if self.tape.n_ops() < DETACH_OPS {
+                run();
+            } else if self.tape.may_use_pool() {
+                lent(py, run)?;
+            } else {
+                py.detach(run);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1332,6 +1406,7 @@ fn _rsdag(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Tracer>()?;
     m.add_class::<Program>()?;
     m.add_class::<Function>()?;
+    m.add_class::<Extern>()?;
     m.add_class::<PyParamRole>()?;
     m.add_class::<PyOutputRole>()?;
     m.add_class::<PyCrossing>()?;

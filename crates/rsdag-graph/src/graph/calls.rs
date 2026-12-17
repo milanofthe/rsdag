@@ -237,7 +237,8 @@ impl<K: Field> Graph<K> {
     }
 
     /// Declare `d outputs[out] / d params[param]` of an extern function as
-    /// `deriv` (a slot of its body, or zero). Undeclared derivatives are zero.
+    /// `deriv`: a slot of its body, zero, or an expression over its
+    /// parameters (see [`Output::Expr`]). Undeclared derivatives are zero.
     pub fn declare_derivative(&mut self, f: FuncId, out: u32, param: u32, deriv: Output) -> u32 {
         self.push_output(
             f,
@@ -473,9 +474,16 @@ impl<K: Field> Graph<K> {
     }
 
     pub(crate) fn call_list_in(&mut self, f: FuncId, out: u32, ctx: u32, l: ArgList) -> ExprId {
-        match self.funcs[f.0 as usize].outputs()[out as usize] {
+        let func = &self.funcs[f.0 as usize];
+        match func.outputs()[out as usize] {
             Output::Zero => return self.zero,
             Output::Expr(e) if matches!(self.node(e), Node::Const(_)) => return e,
+            Output::Expr(e) if func.is_extern() => {
+                let bind: HashMap<SymbolId, ExprId> = (func.params().iter().copied())
+                    .zip(self.site_args(ctx, l).iter().copied())
+                    .collect();
+                return crate::transform::substitute(self, &[e], &bind)[0];
+            }
             _ => {}
         }
         let o = self.output_in(f, out, ctx);

@@ -101,6 +101,42 @@ above does not take the input, so the feedback from the output to the
 input of the same instance is not a cycle. `dynamics.reads()` returns for
 each output the indices of the parameters that it reads.
 
+## Functions that are not traced
+
+A Python function that cannot be traced, for example because it branches
+on its arguments, converts them to float or calls compiled code, becomes an
+extern function of a scope. A call of it with tracers or numbers is a
+tracer, or a list of tracers for several outputs. Every evaluation of a
+program that reads the call calls the function with the values of the
+arguments.
+
+```python
+import math
+from rsdag import Scope
+
+def friction(v):
+    return 0.3 if v > 0.0 else -0.3 if v < 0.0 else 0.0
+
+def pair(a, b):
+    return [math.sin(a) * b, math.exp(a - b)]
+
+s = Scope()
+x, y = s.input(), s.input()
+u, v = s.extern(pair, 2, n_outputs=2)(x, y)
+force = s.extern(friction, 1)(y) * u
+values = s.compile([force, v])
+jacobian = s.jacobian([u, v])  # central differences of pair
+```
+
+The derivatives of the outputs come from `jacobian`, a function that
+returns the `n_outputs` by `n_inputs` matrix, or from central differences
+of the function without it. Only a program that reads a derivative
+computes it, and a program that reads a second derivative is refused when
+it is built. The calls of one evaluation run one after the other in the
+order of the program, also on the thread pool, so a function may keep
+state or draw random numbers. An exception that the function raises ends
+the evaluation and reaches the caller of the program.
+
 ## License
 
 GNU Affero General Public License v3.0. The copyright holder licenses rsdag

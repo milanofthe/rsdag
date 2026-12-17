@@ -14,3 +14,18 @@ pub const DETACH_OPS: usize = 256;
 /// a stage or a batch runs on as many of them as its work is worth, so
 /// small programs stay on the calling thread whatever the count.
 pub const DEFAULT_THREADS: usize = 0;
+
+/// Relative step of the central differences that give the derivatives of
+/// an extern function made without a Jacobian: argument `x` moves by
+/// `h = FINITE_DIFFERENCE_STEP * max(|x|, 1)` up and down, and a derivative
+/// is the difference of the two values over the distance
+/// `(x + h) - (x - h)` that the rounded arguments have. Its error is the
+/// truncation `h^2 |f'''| / 6` plus the rounding `eps |f| / h` of two values
+/// that are each within `eps |f|`. The sum is least at
+/// `h = (3 eps |f| / |f'''|)^(1/3)`, which is `(3 eps)^(1/3)` for a function
+/// on the scale of its argument, and its least value is
+/// `1.04 eps^(2/3) |f|^(2/3) |f'''|^(1/3)`, 3.8e-11 at unit scale. Measured
+/// over 601 points in [-3, 3] for sin, exp, log(1 + x^2), x^3, tanh and
+/// 1 / (1 + x^2), the error is at most 1.1e-10 of 1 + |f'| (exp at 3, where
+/// the step grows with the argument) and has a median of 6e-12.
+pub const FINITE_DIFFERENCE_STEP: f64 = 8.733476581980381e-6;

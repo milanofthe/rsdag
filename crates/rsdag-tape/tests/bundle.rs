@@ -81,3 +81,82 @@ fn bundle_scatters_and_runs_once() {
         "the second eval of the compiled tape runs the bundle once more"
     );
 }
+
+struct Counted {
+    calls: Arc<AtomicUsize>,
+    n_out: usize,
+    eval: fn(&[f64], &mut [f64]),
+}
+
+impl ExternBundle for Counted {
+    fn n_outputs(&self) -> usize {
+        self.n_out
+    }
+    fn call_into(&self, args: &[f64], _work: &mut [f64], out: &mut [f64]) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        (self.eval)(args, out);
+    }
+}
+
+fn counted(n_out: usize, eval: fn(&[f64], &mut [f64])) -> (Arc<Counted>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bundle = Counted {
+        calls: calls.clone(),
+        n_out,
+        eval,
+    };
+    (Arc::new(bundle), calls)
+}
+
+#[test]
+fn derivatives_in_another_extern_function_run_only_where_read() {
+    let (product, value_calls) = counted(1, |a, out| out[0] = a[0] * a[1]);
+    let (partials, partial_calls) = counted(2, |a, out| out.copy_from_slice(&[a[1], a[0]]));
+    let mut g: Graph<rsdag_graph::F64> = Graph::new();
+    let roles = [ParamRole::Free; 2];
+    let f = g.define_extern_func("f", &roles, product, [(Output::Slot(0), OutputRole::Plain)]);
+    let df = g.define_extern_func(
+        "df",
+        &roles,
+        partials,
+        [Output::Slot(0), Output::Slot(1)].map(|o| (o, OutputRole::Plain)),
+    );
+    let params: Vec<_> = (g.func(f).params().to_vec().into_iter())
+        .map(|s| g.symbol_expr(s))
+        .collect();
+    for wrt in 0..2u32 {
+        let d = g.call(df, wrt, &params);
+        g.declare_derivative(f, 0, wrt, Output::Expr(d));
+    }
+    let (xs, ys) = (g.symbol_id("x"), g.symbol_id("y"));
+    let (x, y) = (g.symbol_expr(xs), g.symbol_expr(ys));
+    let xx = g.mul(x, x);
+    let root = g.call(f, 0, &[xx, y]);
+    let cache = rsdag_tape::Cache::new();
+    let values = Tape::compile(&g, &[root], &[xs, ys], &cache);
+    let (mut work, mut out) = (Vec::new(), Vec::new());
+    values.eval(&[3.0, 4.0], &mut work, &mut out);
+    assert_eq!(out, [36.0]);
+    assert_eq!(value_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        partial_calls.load(Ordering::Relaxed),
+        0,
+        "no derivative read"
+    );
+
+    let jac = rsdag_graph::sparse_jacobian(&mut g, &[root], &[xs, ys]);
+    let entries: Vec<_> = jac[0].iter().map(|&(_, e)| e).collect();
+    let derivatives = Tape::compile(&g, &entries, &[xs, ys], &cache);
+    derivatives.eval(&[3.0, 4.0], &mut work, &mut out);
+    assert_eq!(
+        out,
+        [2.0 * 3.0 * 4.0, 9.0],
+        "the chain rule over the declared partials"
+    );
+    assert_eq!(value_calls.load(Ordering::Relaxed), 1, "no value read");
+    assert_eq!(
+        partial_calls.load(Ordering::Relaxed),
+        1,
+        "one call for both partials"
+    );
+}
