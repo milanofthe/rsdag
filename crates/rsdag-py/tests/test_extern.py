@@ -11,7 +11,7 @@ import pytest
 
 import rsdag
 from rsdag import OutputRole, ParamRole, Scope
-from constants import EXTERN_DIFFERENCE, NEWTON_ROOT
+from constants import EXTERN_DIFFERENCE, EXTERN_RELATIVE_DIFFERENCE, NEWTON_ROOT
 
 POINTS = [(0.3, -0.4), (-0.9, 0.8), (1.0, 1.0), (0.0, -1.0)]
 
@@ -110,6 +110,17 @@ def test_a_jacobian_of_the_wrong_shape_is_an_error():
             s.jacobian(f(x, y)).eval(0.1, 0.2)
 
 
+def test_a_call_takes_the_tracers_of_its_own_scope():
+    s = Scope()
+    f = s.extern(pair, 2, 2)
+    with pytest.raises(ValueError, match="inputs from different traces"):
+        f(s.input(), Scope().input())
+    with pytest.raises(ValueError, match="inputs from different traces"):
+        f(Scope().input(), 1.0)
+    u, v = f(0.5, 2.0)
+    assert s.compile([u, v]).eval(0.0) == pair(0.5, 2.0)
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_central_differences_are_within_their_bound(native):
     s = Scope()
@@ -130,17 +141,40 @@ def test_central_differences_are_within_their_bound(native):
         assert np.max(np.abs(np.array(G.eval(a, b)) - gradient)) <= 2 * 7.39 * EXTERN_DIFFERENCE
 
 
+def triple(a, b, c):
+    return [a * b + c, math.sin(c) * a]
+
+
+def triple_jacobian(a, b, c):
+    return [[b, a, 1.0], [math.sin(c), 0.0, math.cos(c) * a]]
+
+
+def test_the_difference_step_scales_with_the_argument():
+    s = Scope()
+    x = s.input()
+    J = s.jacobian([s.extern(lambda a: a * a, 1)(x)])
+    for a in (1e4, -3e5, 7.5e6):
+        assert abs(J.eval(a)[0] - 2 * a) <= EXTERN_RELATIVE_DIFFERENCE * 2 * abs(a)
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_a_jacobian_callable_gives_the_derivatives_exactly(native):
     s = Scope()
     x, y = s.input(), s.input()
     u, v = s.extern(pair, 2, 2, jacobian=pair_jacobian)(x * x, y)
-    J = s.jacobian([u, v])
+    w, z = s.extern(triple, 3, 2, jacobian=triple_jacobian)(x, y, x * y)
+    J = s.jacobian([u, v, w, z])
     if native:
         J.compile_native()
     for a, b in POINTS:
         j = pair_jacobian(a * a, b)
-        assert J.eval(a, b) == [j[0][0] * (2 * a), j[0][1], j[1][0] * (2 * a), j[1][1]]
+        t = triple_jacobian(a, b, a * b)
+        assert J.eval(a, b) == [
+            j[0][0] * (2 * a), j[0][1],
+            j[1][0] * (2 * a), j[1][1],
+            t[0][0] + t[0][2] * b, t[0][1] + t[0][2] * a,
+            t[1][0] + t[1][2] * b, t[1][1] + t[1][2] * a,
+        ]
 
 
 def test_the_jacobian_may_be_an_array():
@@ -257,6 +291,12 @@ def test_a_parameter_argument_is_called_in_every_evaluation():
     for _ in range(3):
         assert p.eval(2.0, 0.5) == [2.0, 4.5]
     assert sorted(f.take()) == [(2.0,)] * 3 + [(3.0,)] * 3
+    out = np.empty(2)
+    bound = p.bind(np.array([2.0, 0.5]), out)
+    for _ in range(3):
+        bound()
+        assert out.tolist() == [2.0, 4.5]
+    assert sorted(f.take()) == [(2.0,)] * 3 + [(3.0,)] * 3
 
 
 class Refused(Exception):
@@ -336,22 +376,30 @@ def test_calls_run_inside_functions_and_composed_programs():
     assert J.eval(*x) == pytest.approx([2.0, -2.0, 0.0, 0.0], abs=4 * EXTERN_DIFFERENCE)
 
 
-def test_calls_run_in_program_order():
+def test_calls_run_in_program_order_on_the_evaluating_thread():
     order = Counted(lambda a: a)
+    threads = Counted(lambda a: float(threading.get_ident()))
+    n = 256
     s = Scope()
-    xs = [s.input() for _ in range(64)]
+    xs = [s.input() for _ in range(n)]
     e = s.extern(order, 1)
-    p = s.compile([e(xs[k] * xs[(k + 1) % 64]) for k in range(64)])
-    native = s.compile([e(xs[k] * xs[(k + 1) % 64]) for k in range(64)])
+    outputs = [e(xs[k] * xs[(k + 1) % n]) for k in range(n)]
+    p = s.compile(outputs)
+    native = s.compile(outputs)
     native.compile_native()
-    x = list(np.linspace(0.5, 1.5, 64))
+    assert p.n_ops >= 256
+    x = list(np.linspace(0.5, 1.5, n))
     rsdag.set_threads(4)
     try:
         p.eval(*x)
         first = order.take()
+        assert len(first) == n
         for program in (p, native, p, native):
             program.eval(*x)
             assert order.take() == first
+        caller = s.extern(threads, 1)
+        q = s.compile([caller(xs[k] * xs[(k + 1) % n]) for k in range(n)])
+        assert set(q.eval(*x)) == {float(threading.get_ident())}
     finally:
         rsdag.set_threads(0)
 
