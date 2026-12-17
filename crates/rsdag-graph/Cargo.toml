@@ -9,7 +9,7 @@ description = "Hash-consed expression graph with functions, scatters, symbolic d
 
 [features]
 # The graph (nodes, functions, differentiation, roles, modules) depends on
-# `rustc-hash`, `libm`, `rspool` and `rsprobe` alone and computes in `f64`;
+# `rustc-hash`, `libm` and `rsprobe` alone and computes in `f64`;
 # `rsprobe` records only in a binary that enables `rsprobe/on`. Everything
 # else is opt-in, so a consumer that builds and evaluates pays for nothing
 # more.
@@ -24,7 +24,6 @@ serde = ["dep:serde", "num-rational?/serde", "num-bigint?/serde"]
 
 [dependencies]
 rustc-hash.workspace = true
-rspool.workspace = true
 rsprobe.workspace = true
 libm.workspace = true
 serde = { version = "1", features = ["derive"], optional = true }

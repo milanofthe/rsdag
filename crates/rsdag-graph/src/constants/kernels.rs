@@ -1,11 +1,6 @@
 //! The kernels of the reference semantics ([`crate::semantics`]): their
-//! blocking, and what an op of interpreted code costs. Time only: the
-//! blocking changes neither the fold orders nor any result.
-
-/// The ns an op of interpreted code costs ([`rspool::Rate`]): a tape's own
-/// ops, an interpreted body, and an extern bundle without a rate of its
-/// own. Machine: an estimate, nothing measured at run time.
-pub const INTERPRETED_NS_PER_OP: f32 = 5.0;
+//! blocking. Time only: the blocking changes neither the fold orders nor any
+//! result.
 
 /// The rows that a dense matrix-vector product takes at a time, each with
 /// its own [`FOLD_LANES`](crate::constants::FOLD_LANES) accumulators. This

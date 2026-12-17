@@ -29,10 +29,10 @@ use std::hash::Hasher;
 
 use rustc_hash::{FxHashMap as HashMap, FxHasher};
 
-use rsdag_graph::extern_fn::{ExternBundle, Instances, Rows};
-
+use super::body::{Bundle, Instances, Rows, RuntimeBundle};
 use super::input_index;
 use crate::constants::CALL_BLOCK_VALUES;
+use rsdag_graph::extern_fn::ExternBundle;
 
 /// Which entry of its bundle a call runs, in the order a body's phases
 /// run.
@@ -180,7 +180,7 @@ impl<'a> Operands<'a, u32> {
 /// A call over `n_groups` instances of `bundle`.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
-    pub bundle: &'a dyn ExternBundle,
+    pub bundle: &'a Bundle,
     pub phase: Phase,
     pub n_groups: usize,
     /// Arguments per instance: the bundle's, or a prolog's pure ones.
@@ -505,7 +505,7 @@ unsafe fn run_gathered(
 /// A stage of `n` independent calls, the `k`th of them `call(k)`: on as
 /// many threads of the installed pool as its work is worth
 /// ([`rspool::ranges`]; each call's ops at its bundle's
-/// [`rate`](ExternBundle::rate)), every range of instances a thread claims
+/// [`rate`](RuntimeBundle::rate)), every range of instances a thread claims
 /// over scratch of its thread's, else one call after the other. Either way the results are
 /// the serial ones, and nothing is allocated.
 ///

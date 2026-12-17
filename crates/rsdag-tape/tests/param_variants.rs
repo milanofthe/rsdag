@@ -84,7 +84,7 @@ pub fn runs_variants(body: &rsdag_tape::Bundle) -> bool {
 
 /// The variant an instance of `body` runs once its prolog ran on `pure`:
 /// the last value of its state.
-pub fn variant_of(body: &dyn rsdag_graph::ExternBundle, pure: &[f64]) -> f64 {
+pub fn variant_of(body: &dyn rsdag_tape::RuntimeBundle, pure: &[f64]) -> f64 {
     let mut state = vec![f64::NAN; body.state_len()];
     let mut work = vec![0.0; body.work_len()];
     body.prolog_into(pure, &mut work, &mut state);

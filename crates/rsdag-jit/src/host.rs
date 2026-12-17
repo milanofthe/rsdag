@@ -3,16 +3,12 @@
 //! [`unary_f64`](rsdag_graph::semantics::unary_f64) as the interpreter, so the domain
 //! guards hold identically and the backends agree to the bit.
 
-use rsdag_graph::extern_fn::ExternBundle;
 use rsdag_graph::node::{BinOp, ReduceOp, UnaryOp};
 use rsdag_graph::semantics::{binary_f64, reduce_slice, unary_f64};
 use rsdag_tape::tape::calls::{run_call, run_stage, Call, Shared};
-use std::sync::Arc;
 
 use crate::constants::KERNEL_OPERANDS_A_XB_ACCUMULATOR;
 use crate::native::Layout;
-
-pub(crate) type Bundles = Vec<Arc<dyn ExternBundle>>;
 
 macro_rules! unary_trampolines {
     ($($name:ident = $op:ident),* $(,)?) => {

@@ -2,8 +2,12 @@
 //! rsdag's code costs. Time only: a stage computes the same bits on any
 //! number of threads.
 
-/// The ns an op of native code costs, against
-/// [`INTERPRETED_NS_PER_OP`](rsdag_graph::constants::INTERPRETED_NS_PER_OP)
+/// The ns an op of interpreted code costs ([`rspool::Rate`]): a tape's own
+/// ops, an interpreted body, and an extern bundle without a rate of its
+/// own. Machine: an estimate, nothing measured at run time.
+pub const INTERPRETED_NS_PER_OP: f32 = 5.0;
+
+/// The ns an op of native code costs, against [`INTERPRETED_NS_PER_OP`]
 /// for interpreted code. Machine: an estimate.
 pub const NATIVE_NS_PER_OP: f32 = 0.5;
 /// The ns a background native compile takes per op of a program and of the

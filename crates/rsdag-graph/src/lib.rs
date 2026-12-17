@@ -25,7 +25,7 @@ pub(crate) mod transform;
 pub use autodiff::{affine_in, differentiate, gradient, sparse_jacobian, vjp, SparseRows};
 pub use coo::{transpose_rows, Coo};
 pub use display::to_string;
-pub use extern_fn::{ExternBundle, Instances, Rows};
+pub use extern_fn::ExternBundle;
 pub use field::{Field, F64};
 pub use func::{FuncId, Function, Output, OutputId};
 pub use graph::{Arg, Bound, Graph, Placement, NO_ENTRY};

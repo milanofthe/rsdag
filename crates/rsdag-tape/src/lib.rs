@@ -8,7 +8,7 @@
 //! in a stage is a piece of work of its own. Where a pool is lent on the
 //! calling thread ([`rspool::install`]), a stage runs on as many of its
 //! threads as its work is worth: its ops at what an op of its bodies costs
-//! (each body's [`Rate`](rsdag_graph::ExternBundle::rate)) against what a
+//! (each body's [`Rate`](RuntimeBundle::rate)) against what a
 //! section costs the pool. Either way an instance computes exactly what the
 //! serial loop computes, so the results are the same bit for bit, whatever
 //! the thread count. Both backends, the interpreter and the native code,
@@ -25,6 +25,7 @@ pub use adaptive::{Adaptive, Compiler, Episode, Policy, Session, Stats};
 pub use choices::ChoicePolicy;
 pub use eval::eval;
 pub use tape::{
-    BackendCache, BodyBackend, BodyCompiler, Bundle, Cache, Guards, Lowered, NoTrace, ParamSelects,
-    Program, Region, SpecializedTape, Submit, Tape, TapeBody, TraceSink,
+    spread_pure, BackendCache, BodyBackend, BodyCompiler, Bundle, Cache, Guards, Instances,
+    Lowered, NoTrace, ParamSelects, Program, Region, Rows, RuntimeBundle, SpecializedTape, Submit,
+    Tape, TapeBody, TraceSink,
 };
