@@ -94,6 +94,15 @@ fn hold_panic_past_emitted_frames(f: impl FnOnce()) {
     }
 }
 
+fn a_panic_is_held() -> bool {
+    FIRST_PANIC_HELD_PAST_EMITTED_FRAMES.with(|c| {
+        let held = c.take();
+        let is_held = held.is_some();
+        c.set(held);
+        is_held
+    })
+}
+
 pub(crate) fn resume_panic() {
     if let Some(p) = FIRST_PANIC_HELD_PAST_EMITTED_FRAMES.with(|c| c.take()) {
         std::panic::resume_unwind(p);
@@ -122,6 +131,9 @@ pub(crate) extern "C" fn h_call(
     inputs: *const f64,
 ) {
     let (l, c) = unsafe { (&*layout, &*c) };
+    if a_panic_is_held() {
+        return;
+    }
     // SAFETY: `work` and `inputs` are the program's buffers, laid out as
     // `layout`, and the call's regions are disjoint by the layout.
     hold_panic_past_emitted_frames(|| unsafe {
@@ -139,6 +151,9 @@ pub(crate) extern "C" fn h_stage(
     inputs: *const f64,
 ) {
     let (l, calls) = unsafe { (&*layout, std::slice::from_raw_parts(c, n as usize)) };
+    if a_panic_is_held() {
+        return;
+    }
     // SAFETY: `work` and `inputs` are the program's buffers, laid out as
     // `layout`; the calls of a stage read nothing another one writes
     // (`rsdag`'s stage planning), their arguments apart.

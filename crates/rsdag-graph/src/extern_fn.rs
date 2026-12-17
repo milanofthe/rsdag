@@ -131,6 +131,17 @@ pub trait ExternBundle: Send + Sync {
         &SHARED
     }
 
+    /// Whether the calls of this bundle run one at a time, in the order of
+    /// the program that calls them, on the thread that evaluates it: a body
+    /// whose result depends on the calls before it (a random number, a
+    /// state of its own) or that runs code that two threads may not enter
+    /// at once needs this. A tape runs such a call on its own and never in
+    /// a stage. The body of a function has no calls, because a function
+    /// that calls others is compiled into the program that calls it.
+    fn ordered(&self) -> bool {
+        false
+    }
+
     /// The instances a batch of this bundle runs side by side in one pass
     /// ([`main_batch`](Self::main_batch) and the other batches): a pass
     /// costs as much with lanes left empty, so this many instances are the

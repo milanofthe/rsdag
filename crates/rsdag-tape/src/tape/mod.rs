@@ -507,6 +507,9 @@ fn plan_stages(
             }
             _ => return None,
         };
+        if bundles[bundle as usize].ordered() {
+            return None;
+        }
         reads.sort_unstable();
         let per = call_ops(&bundles[bundle as usize], &ops[i]);
         Some(CallFootprint {

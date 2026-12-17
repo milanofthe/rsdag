@@ -91,3 +91,52 @@ fn a_bundle_that_grew_its_outputs_is_refused() {
         );
     }
 }
+
+struct Refusing {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ExternBundle for Refusing {
+    fn n_outputs(&self) -> usize {
+        1
+    }
+    fn call_into(&self, args: &[f64], _work: &mut [f64], out: &mut [f64]) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        assert!(args[0] >= 0.0, "negative argument");
+        out[0] = args[0] + 1.0;
+    }
+}
+
+#[test]
+fn a_panic_ends_the_evaluation_before_the_next_call() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut g: Graph<F64> = Graph::new();
+    let (x, xs) = sym(&mut g, "x");
+    let mut chained = x;
+    for k in 0..3 {
+        let body = Arc::new(Refusing {
+            calls: calls.clone(),
+        });
+        let f = g.define_extern_func(
+            &format!("refusing{k}"),
+            &[ParamRole::Free],
+            body,
+            [(Output::Slot(0), OutputRole::Plain)],
+        );
+        chained = g.call(f, 0, &[chained]);
+    }
+    let tape = Tape::compile(&g, &[chained], &[xs], &rsdag_tape::Cache::new());
+    let native = NativeTape::compile(&tape).expect("native");
+    let (mut w, mut o) = (Vec::new(), Vec::new());
+    native.eval(&[1.0], &mut w, &mut o);
+    assert_eq!((o[0], calls.swap(0, Ordering::Relaxed)), (4.0, 3));
+    let caught = catch_unwind(AssertUnwindSafe(|| native.eval(&[-5.0], &mut w, &mut o)));
+    assert!(caught.is_err());
+    assert_eq!(
+        calls.swap(0, Ordering::Relaxed),
+        1,
+        "no call after the panic"
+    );
+    native.eval(&[2.0], &mut w, &mut o);
+    assert_eq!((o[0], calls.load(Ordering::Relaxed)), (5.0, 3));
+}
