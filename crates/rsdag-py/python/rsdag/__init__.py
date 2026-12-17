@@ -30,6 +30,17 @@ another scope:
     s = Scope()
     x, u, tau = s.param(ParamRole.State(0)), s.param(ParamRole.Input(0, 0)), s.param(ParamRole.Param())
     lag = s.close([((u - x) / tau, OutputRole.StateDeriv(0))])
+
+A Python function that cannot be traced, because it branches on its
+arguments, converts them to float or calls compiled code, is an extern
+function of a scope. Every evaluation of a program that reads a call of it
+calls the function with the values of the arguments. The derivatives come
+from `jacobian`, which returns the `n_outputs` by `n_inputs` matrix, or
+from central differences without it, and only a program that reads a
+derivative computes them:
+
+    table = s.extern(lambda v: float(np.interp(v, grid, values)), 1)
+    y = table(x) * tau
 """
 
 import builtins
@@ -38,12 +49,12 @@ import math
 import numpy as np
 
 from ._rsdag import (
-    Crossing, Dispatch, Function, OutputRole, ParamRole, Program, Scope, Tracer,
+    Crossing, Dispatch, Extern, Function, OutputRole, ParamRole, Program, Scope, Tracer,
     select as _select, matmul as _matmul, reduce as _reduce, set_threads, threads,
 )
 
 __all__ = [
-    "Scope", "Tracer", "Program", "Function", "ParamRole", "OutputRole", "Crossing",
+    "Scope", "Tracer", "Program", "Function", "Extern", "ParamRole", "OutputRole", "Crossing",
     "trace", "jit", "jacobian", "grad", "where", "maximum", "minimum", "clip",
     "sign", "heaviside", "gt", "ge", "lt", "le", "eq", "ne",
     "dot", "matmul", "sum", "set_threads", "threads",
