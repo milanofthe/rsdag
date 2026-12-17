@@ -58,6 +58,17 @@ def test_where_and_comparisons():
     assert np.array_equal(v(np.array([0.5, 2.0])), np.array([0.0, 2.0]))
 
 
+def test_maximum_minimum_and_clip_select_exactly():
+    x = np.array([-2.0, -0.5, 0.25, 3.0])
+    y = np.array([1.0, -1.0, 0.25, 2.0])
+    f = jit(lambda a, b: [*rsdag.maximum(a, b), *rsdag.minimum(a, 0.5), *rsdag.clip(a, -1.0, b)])
+    want = [*np.maximum(x, y), *np.minimum(x, 0.5), *np.clip(x, -1.0, y)]
+    assert np.array_equal(f(x, y), want)
+    g = jit(lambda a: rsdag.clip(a, -1.0, 1.0))
+    assert [g(v) for v in (-2.0, 0.5, 2.0)] == [-1.0, 0.5, 1.0]
+    assert np.array_equal(rsdag.clip(x, -1.0, 1.0), np.clip(x, -1.0, 1.0))
+
+
 def test_native_matches_the_interpreter():
     f = jit(lorenz, native=True)
     x = np.array([1.0, 2.0, 3.0])
