@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from rsdag import Scope, jacobian, jit, where
+import rsdag
+from rsdag import Scope, TracerArray, grad, jacobian, jit, where
 
 
 def friction(v):
@@ -195,3 +196,76 @@ def test_a_truth_value_outside_a_trace_is_refused():
         scope.trace(failing, x)
     with pytest.raises(TypeError):
         bool(x > 0.0)
+
+
+ARRAY_CASES = [
+    ("maximum", lambda x, y: np.maximum(x, y), lambda x, y: rsdag.maximum(x, y)),
+    ("minimum", lambda x, y: np.minimum(x, y), lambda x, y: rsdag.minimum(x, y)),
+    ("fmax", lambda x, y: np.fmax(x, y), lambda x, y: rsdag.maximum(x, y)),
+    ("fmin", lambda x, y: np.fmin(x, y), lambda x, y: rsdag.minimum(x, y)),
+    ("clip", lambda x, y: np.clip(x, -0.5, y), lambda x, y: rsdag.clip(x, -0.5, y)),
+    ("clip_kw", lambda x, y: np.clip(x, a_min=-0.5, a_max=y), lambda x, y: rsdag.clip(x, -0.5, y)),
+    ("clip_method", lambda x, y: x.clip(-0.5, y), lambda x, y: rsdag.clip(x, -0.5, y)),
+    ("where", lambda x, y: np.where(x > 0.5, x, y), lambda x, y: rsdag.where(rsdag.gt(x, 0.5), x, y)),
+    ("sign", lambda x, y: np.sign(x), lambda x, y: rsdag.sign(x)),
+    ("heaviside", lambda x, y: np.heaviside(x, y), lambda x, y: rsdag.heaviside(x, y)),
+    ("lt", lambda x, y: x < y, lambda x, y: rsdag.lt(x, y)),
+    ("le", lambda x, y: x <= y, lambda x, y: rsdag.le(x, y)),
+    ("gt", lambda x, y: x > y, lambda x, y: rsdag.gt(x, y)),
+    ("ge", lambda x, y: x >= y, lambda x, y: rsdag.ge(x, y)),
+    ("eq", lambda x, y: x == y, lambda x, y: rsdag.eq(x, y)),
+    ("ne", lambda x, y: x != y, lambda x, y: rsdag.ne(x, y)),
+    ("reflected_lt", lambda x, y: 0.5 < x, lambda x, y: rsdag.gt(x, 0.5)),
+]
+
+
+@pytest.mark.parametrize("name,numpy_fn,rsdag_fn", ARRAY_CASES, ids=[c[0] for c in ARRAY_CASES])
+def test_numpy_array_conditions_trace_without_branching(name, numpy_fn, rsdag_fn):
+    n = 1024
+    scope = Scope()
+    x = np.array([scope.input() for _ in range(n)], dtype=object)
+    y = np.array([scope.input() for _ in range(n)], dtype=object)
+    runs = []
+
+    def traced(a, b):
+        runs.append(None)
+        return numpy_fn(a, b)
+
+    out = scope.trace(traced, x, y)
+    want = rsdag_fn(x, y)
+    assert len(runs) == 1
+    assert isinstance(out, TracerArray)
+    assert [e.id for e in out] == [e.id for e in want]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_numpy_only_array_function_runs_through_jit_for_1024_elements(native):
+    n = 1024
+    x = np.linspace(-2.0, 2.0, n)
+    f = jit(lambda a: np.where(a > 0.5, a, 0.1), native=native)
+    assert np.array_equal(f(x), np.where(x > 0.5, x, 0.1))
+
+    def pipeline(a):
+        z = np.zeros_like(a)
+        _ = np.where(z == 0)
+        z = np.maximum(z, 0.0)
+        b = a.copy()
+        b += 0.25
+        s = np.concatenate([b[: n // 2], b[n // 2 :].reshape(-1)])
+        return np.where(s > 0.5, np.clip(s, -0.5, 1.0), np.sign(s) * (s < 0.0) + z)
+
+    g = jit(pipeline, native=native)
+    assert np.array_equal(g(x), pipeline(x))
+
+
+def test_tracer_array_works_with_differentiation_and_explicit_construction():
+    x = np.array([-1.5, 0.25, 2.0])
+    fn = lambda a: np.sum(np.where(a > 0.0, a * a, -2.0 * a))
+    assert np.array_equal(grad(fn)(x), np.array([-2.0, 0.5, 4.0]))
+
+    def built_inside(a, b):
+        arr = TracerArray([a, b, a - b])
+        return np.where(arr > 0.0, np.clip(arr, -1.0, 1.0), 0.0)
+
+    f = jit(built_inside)
+    assert np.array_equal(f(0.5, -0.25), np.array([0.5, 0.0, 0.75]))

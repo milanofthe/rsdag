@@ -6,10 +6,14 @@
     J = jacobian(lambda x, t: ...)([1.0, 2.0], 0.5)   # (n_out, n_in) array
 
 Tracing is operator overloading: the function is called with tracer values
-(scalars and numpy object arrays of tracers), every arithmetic operation and
-numpy ufunc records a node. numpy's `where`, `clip`, `sign`, `heaviside`,
-`maximum`, `minimum` and comparisons with a tracer among their arguments are
-the functions of this package.
+(scalars and `TracerArray` objects, an `object` subclass of `numpy.ndarray`),
+so every arithmetic operation, comparison and numpy ufunc records graph nodes.
+numpy's `where`, `clip`, `sign`, `heaviside`, `maximum`, `minimum` and the six
+comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) on scalars or `TracerArray`
+arguments dispatch to the functions of this package without branching per
+element. A plain `numpy.ndarray` built inside a traced function (for example
+with `np.array([...])`) is not a `TracerArray`; wrap it with `TracerArray(...)`
+or call the functions of this package directly.
 
 A Python branch on a traced value is a select: the function is called once
 per path through its branches, and the values of the runs are joined on the
@@ -19,9 +23,10 @@ conditions (`Scope.trace`). The trace of
         return 1.0 if t > 1.0 else 0.0
 
 is the expression of `where(t > 1.0, 1.0, 0.0)`. The number of paths has a
-bound, and `n` independent branches have `2^n` paths, so an elementwise
-condition over an array is `rsdag.where(cond, a, b)`, and a loop whose count
-depends on a traced value is not traceable.
+bound, and `n` independent Python branches have `2^n` paths, so elementwise
+conditions over arrays should use numpy's array operations (`np.where(x > c, a, b)`,
+`np.maximum`, `np.clip`, ...) or `rsdag.where`, and a loop whose count depends
+on a traced value is not traceable.
 
 Programs compose: a traced function called with tracers inside another
 trace is recorded as a call to its program rather than unrolled. The outer
@@ -73,7 +78,8 @@ from ._rsdag import (
 )
 
 __all__ = [
-    "Scope", "Tracer", "Program", "Function", "Extern", "ParamRole", "OutputRole", "Crossing",
+    "Scope", "Tracer", "TracerArray", "Program", "Function", "Extern",
+    "ParamRole", "OutputRole", "Crossing",
     "trace", "jit", "jacobian", "grad", "where", "maximum", "minimum", "clip",
     "sign", "heaviside", "gt", "ge", "lt", "le", "eq", "ne",
     "rand_uniform", "rand_stream",
@@ -81,8 +87,53 @@ __all__ = [
 ]
 
 
+class TracerArray(np.ndarray):
+    """Object `ndarray` of tracers that intercepts numpy ufuncs, comparisons
+    and array functions elementwise without branching per element."""
+
+    def __new__(cls, obj):
+        return np.asarray(obj, dtype=object).view(cls)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        return _array_ufunc(ufunc, method, inputs, kwargs)
+
+    def __array_function__(self, func, types, args, kwargs):
+        return _array_function(func, args, kwargs)
+
+
+def _plain(v):
+    if isinstance(v, TracerArray):
+        return v.view(np.ndarray)
+    if isinstance(v, Tracer):
+        return np.asarray(v, dtype=object)
+    return v
+
+
+def _wrap(out):
+    if isinstance(out, tuple):
+        return tuple(_wrap(v) for v in out)
+    if isinstance(out, np.ndarray):
+        if not out.shape:
+            return out[()]
+        if out.dtype == object and not isinstance(out, TracerArray) and _is_traced(out):
+            return out.view(TracerArray)
+    return out
+
+
+def _wrap_trace_arg(v):
+    if isinstance(v, TracerArray):
+        return v
+    if isinstance(v, np.ndarray) and v.dtype == object and _is_traced(v):
+        return v.view(TracerArray)
+    if type(v) is list:
+        return [_wrap_trace_arg(e) for e in v]
+    if type(v) is tuple:
+        return tuple(_wrap_trace_arg(e) for e in v)
+    return v
+
+
 def _flat(v):
-    return np.asarray(v, dtype=object).ravel()
+    return np.asarray(_plain(v), dtype=object).ravel()
 
 
 def dot(a, b):
@@ -93,36 +144,36 @@ def dot(a, b):
         if a.size != b.size:
             raise ValueError("dot takes two vectors of one length")
         return _matmul(a, b, 1)[0]
-    return np.dot(a, b)
+    return np.dot(_plain(a), _plain(b))
 
 
 def matmul(a, b):
     """`a @ b` over tracers, vectors and matrices: one `Dot` per entry of
     the product, fused into one kernel (`Gemv`, `Gemm`) once compiled."""
     if not (_is_traced(a) or _is_traced(b)):
-        return np.matmul(a, b)
-    a = np.asarray(a, dtype=object)
-    b = np.asarray(b, dtype=object)
+        return np.matmul(_plain(a), _plain(b))
+    a = np.asarray(_plain(a), dtype=object)
+    b = np.asarray(_plain(b), dtype=object)
     if not (a.ndim in (1, 2) and b.ndim in (1, 2) and a.shape[-1] == b.shape[0]):
         raise ValueError("matmul over tracers takes vectors and matrices of matching sizes")
     entries = _matmul(a.ravel(), b.ravel(), b.shape[1] if b.ndim == 2 else 1)
     out = np.empty(len(entries), dtype=object)
     out[:] = entries
     out = out.reshape(a.shape[:-1] + b.shape[1:])
-    return out if out.ndim else out[()]
+    return out.view(TracerArray) if out.ndim else out[()]
 
 
 def sum(x):
     """The sum of a vector, one `Reduce` node in the reference fold order."""
     if _is_traced(x):
         return _reduce("sum", _flat(x))
-    return np.sum(x)
+    return np.sum(_plain(x))
 
 
 def where(cond, a, b):
     """Elementwise select over tracers, numbers and arrays of them."""
     if _is_traced(cond) or _is_traced(a) or _is_traced(b):
-        c, x, y = np.broadcast_arrays(*(np.asarray(v, dtype=object) for v in (cond, a, b)))
+        c, x, y = np.broadcast_arrays(*(np.asarray(_plain(v), dtype=object) for v in (cond, a, b)))
         out = np.empty(c.shape, dtype=object)
         for idx in np.ndindex(c.shape):
             ci, xi, yi = c[idx], x[idx], y[idx]
@@ -130,14 +181,19 @@ def where(cond, a, b):
                 out[idx] = _select(ci, xi, yi)
             else:
                 out[idx] = xi if ci else yi
-        return out if out.shape else out[()]
-    return np.where(cond, a, b)
+        return out.view(TracerArray) if out.shape else out[()]
+    return np.where(_plain(cond), _plain(a), _plain(b))
 
 
 def _compare_as_objects(ufunc, a, b):
     if _is_traced(a) or _is_traced(b):
-        return ufunc(np.asarray(a, dtype=object), np.asarray(b, dtype=object), dtype=object)
-    return ufunc(a, b)
+        out = ufunc(
+            np.asarray(_plain(a), dtype=object),
+            np.asarray(_plain(b), dtype=object),
+            dtype=object,
+        )
+        return _wrap(out)
+    return ufunc(_plain(a), _plain(b))
 
 
 def gt(a, b):
@@ -166,8 +222,8 @@ def ne(a, b):
 
 def _elementwise_symmetric(ufunc, method, *args):
     if not builtins.any(_is_traced(a) for a in args):
-        return ufunc(*args)
-    arrays = np.broadcast_arrays(*(np.asarray(a, dtype=object) for a in args))
+        return ufunc(*(_plain(a) for a in args))
+    arrays = np.broadcast_arrays(*(np.asarray(_plain(a), dtype=object) for a in args))
     out = np.empty(arrays[0].shape, dtype=object)
     for idx in np.ndindex(out.shape):
         elements = [a[idx] for a in arrays]
@@ -176,7 +232,7 @@ def _elementwise_symmetric(ufunc, method, *args):
             out[idx] = ufunc(*elements)
         else:
             out[idx] = getattr(elements.pop(traced), method)(*elements)
-    return out if out.shape else out[()]
+    return out.view(TracerArray) if out.shape else out[()]
 
 
 def maximum(a, b):
@@ -216,11 +272,11 @@ def rand_uniform(key):
     """Counter-based uniform sample in `[0, 1)` keyed by the IEEE-754 bits of `key`."""
     if isinstance(key, Tracer) or np.isscalar(key):
         return _rand_uniform(key)
-    arr = np.asarray(key, dtype=object)
+    arr = np.asarray(_plain(key), dtype=object)
     out = np.empty(arr.shape, dtype=object if _is_traced(arr) else float)
     for idx in np.ndindex(arr.shape):
         out[idx] = _rand_uniform(arr[idx])
-    return out if out.shape else out[()]
+    return _wrap(out)
 
 
 def rand_stream(stream, counter):
@@ -229,11 +285,14 @@ def rand_stream(stream, counter):
         isinstance(counter, Tracer) or np.isscalar(counter)
     ):
         return _rand_stream(stream, counter)
-    s, c = np.broadcast_arrays(np.asarray(stream, dtype=object), np.asarray(counter, dtype=object))
+    s, c = np.broadcast_arrays(
+        np.asarray(_plain(stream), dtype=object),
+        np.asarray(_plain(counter), dtype=object),
+    )
     out = np.empty(s.shape, dtype=object if (_is_traced(s) or _is_traced(c)) else float)
     for idx in np.ndindex(s.shape):
         out[idx] = _rand_stream(s[idx], c[idx])
-    return out if out.shape else out[()]
+    return _wrap(out)
 
 
 _UFUNCS = {
@@ -242,32 +301,56 @@ _UFUNCS = {
     np.greater: gt, np.greater_equal: ge, np.less: lt, np.less_equal: le,
     np.equal: eq, np.not_equal: ne,
 }
+_UMATH = getattr(getattr(np, "_core", getattr(np, "core", None)), "umath", None)
+if hasattr(_UMATH, "clip"):
+    _UFUNCS[_UMATH.clip] = clip
 
 
 def _array_ufunc(ufunc, method, inputs, kwargs):
     record = _UFUNCS.get(ufunc)
-    if record is not None and method == "__call__" and not kwargs:
-        return record(*inputs)
+    if record is not None and method == "__call__" and (not kwargs or set(kwargs) == {"out"}):
+        res = record(*inputs)
+        out_arg = kwargs.get("out") if kwargs else None
+        if out_arg is not None:
+            target = out_arg[0]
+            target[...] = res
+            return target
+        return res
+    plain_kwargs = dict(kwargs) if kwargs else {}
+    out_arg = plain_kwargs.get("out")
+    if out_arg is not None:
+        plain_kwargs["out"] = tuple(_plain(o) for o in out_arg)
     numpy_loop_over_objects = getattr(ufunc, method)
-    out = numpy_loop_over_objects(
-        *(np.asarray(v, dtype=object) if isinstance(v, Tracer) else v for v in inputs),
-        **(kwargs or {}),
-    )
-    return out[()] if isinstance(out, np.ndarray) and not out.shape else out
+    out = numpy_loop_over_objects(*(_plain(v) for v in inputs), **plain_kwargs)
+    if out_arg is not None:
+        return out_arg[0] if len(out_arg) == 1 else out_arg
+    return _wrap(out)
 
 
-def _clip(a, a_min=None, a_max=None):
-    return clip(a, a_min, a_max)
+def _clip(a, a_min=None, a_max=None, out=None, *, min=None, max=None):
+    lo = min if a_min is None else a_min
+    hi = max if a_max is None else a_max
+    res = clip(a, lo, hi)
+    if out is not None:
+        out[...] = res
+        return out
+    return res
 
 
-_FUNCTIONS = {np.where: where, np.clip: _clip}
+def _where(cond, *rest):
+    if len(rest) == 2:
+        return where(cond, rest[0], rest[1])
+    return np.where._implementation(_plain(cond), *(_plain(v) for v in rest))
+
+
+_FUNCTIONS = {np.where: _where, np.clip: _clip}
 
 
 def _array_function(func, args, kwargs):
     record = _FUNCTIONS.get(func)
     if record is not None:
         return record(*args, **kwargs)
-    return func._implementation(*args, **kwargs)
+    return _wrap(func._implementation(*args, **kwargs))
 
 
 def _is_traced(v):
@@ -296,7 +379,7 @@ def _fresh_inputs(scope, shape):
     arr = np.empty(_size(shape), dtype=object)
     for k in range(arr.size):
         arr[k] = scope.input()
-    return arr.reshape(shape)
+    return arr.reshape(shape).view(TracerArray)
 
 
 def _flatten_outputs(result):
@@ -350,7 +433,7 @@ class Compiled(Dispatch):
         outs = program.compose(*flat)
         if shape is None:
             return outs[0]
-        return np.array(outs, dtype=object).reshape(shape)
+        return np.array(outs, dtype=object).reshape(shape).view(TracerArray)
 
     def pattern(self, *args):
         """`(rows, cols)` of a sparse Jacobian's values for arguments of the
