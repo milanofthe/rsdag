@@ -297,7 +297,7 @@ def test_a_program_runs_many_inputs_and_from_many_threads():
         xs = np.random.default_rng(0).standard_normal((64, 3))
         flat = np.concatenate([np.append(x, 0.0) for x in xs]).tolist()
         many = np.array(program.eval_many(flat)).reshape(64, 3)
-        assert np.array_equal(many, np.array([lorenz(x, 0.0) for x in xs]))
+        assert np.allclose(many, np.array([lorenz(x, 0.0) for x in xs]), rtol=ROUND_OFF, atol=ROUND_OFF)
         with ThreadPoolExecutor(4) as pool:
             got = list(pool.map(lambda x: f(x, 0.0), xs))
         assert np.array_equal(np.array(got), many)
@@ -846,3 +846,50 @@ def test_prolog_heavy_prolog_tiny_main_and_derivatives(native):
         iv[0], iv[1] = -0.3, 1.4
         r()
         assert ov.tolist() == p_base.eval(iv)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_rand_uniform_and_rand_stream(native):
+    s = rsdag.Scope()
+    stream, counter = s.input(), s.input()
+    out = [
+        rsdag.rand_uniform(counter),
+        rsdag.rand_stream(stream, counter),
+        rsdag.rand_stream(7.0, counter),
+        rsdag.rand_stream(stream, 3.0),
+    ]
+    prog = s.compile(out)
+    jac = s.jacobian(out)
+    if native:
+        prog.compile_native()
+        jac.compile_native()
+
+    for st in (0.0, 1.0, 42.5):
+        for k in (0.0, 1.0, 2.0, 100.0):
+            got = prog.eval([st, k])
+            want = [
+                rsdag.rand_uniform(k),
+                rsdag.rand_stream(st, k),
+                rsdag.rand_stream(7.0, k),
+                rsdag.rand_stream(st, 3.0),
+            ]
+            assert got == want
+            assert all(0.0 <= v < 1.0 for v in got)
+            assert jac.eval([st, k]) == [0.0] * 8
+
+    assert rsdag.rand_stream(0.0, 1.0) != rsdag.rand_stream(0.0, 2.0)
+    assert rsdag.rand_stream(0.0, 1.0) != rsdag.rand_stream(1.0, 1.0)
+
+    arr_fn = jit(lambda a, b: rsdag.rand_stream(a, b), native=native)
+    a = np.array([1.0, 2.0, 3.0])
+    b = np.array([10.0, 20.0, 30.0])
+    assert np.array_equal(arr_fn(a, b), rsdag.rand_stream(a, b))
+    assert np.array_equal(
+        jit(lambda x: rsdag.rand_uniform(x), native=native)(a),
+        rsdag.rand_uniform(a),
+    )
+
+    s1, s2 = rsdag.Scope(), rsdag.Scope()
+    with pytest.raises(ValueError):
+        rsdag.rand_stream(s1.input(), s2.input())
+

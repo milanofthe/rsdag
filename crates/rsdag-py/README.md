@@ -186,6 +186,13 @@ order of the program, also on the thread pool, so a function may keep
 state or draw random numbers. An exception that the function raises ends
 the evaluation and reaches the caller of the program.
 
+## Counter-based random numbers
+
+`rsdag.rand_uniform(key)` and `rsdag.rand_stream(stream, counter)` trace
+pure counter-based uniform draws in `[0, 1)` keyed by the IEEE-754 bits
+of their operands, and evaluate identically on plain numbers and arrays.
+Their derivatives are zero.
+
 ## License
 
 GNU Affero General Public License v3.0. The copyright holder licenses rsdag

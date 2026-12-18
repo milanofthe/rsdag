@@ -2197,6 +2197,32 @@ fn exprs(t: &Tracer, items: &[Bound<'_, PyAny>]) -> PyResult<Vec<ExprId>> {
 }
 
 #[pyfunction]
+fn rand_uniform<'py>(py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(t) = key.cast::<Tracer>() {
+        let t = t.borrow().unary(UnaryOp::RandUniform);
+        return Ok(Bound::new(py, t)?.into_any());
+    }
+    let v: f64 = key.extract().map_err(|_| unsupported(key))?;
+    Ok(PyFloat::new(py, rsdag_graph::semantics::rand_uniform(v)).into_any())
+}
+
+#[pyfunction]
+fn rand_stream<'py>(
+    py: Python<'py>,
+    stream: &Bound<'py, PyAny>,
+    counter: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(t) = first_tracer([stream, counter].into_iter()) {
+        let (s, c) = (t.operand(stream)?, t.operand(counter)?);
+        let id = t.g.graph.borrow_mut().binary(BinOp::RandStream, s, c);
+        return Ok(Bound::new(py, t.wrap(id))?.into_any());
+    }
+    let s: f64 = stream.extract().map_err(|_| unsupported(stream))?;
+    let c: f64 = counter.extract().map_err(|_| unsupported(counter))?;
+    Ok(PyFloat::new(py, rsdag_graph::semantics::rand_stream(s, c)).into_any())
+}
+
+#[pyfunction]
 fn select(cond: &Bound<'_, PyAny>, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Tracer> {
     let t = first_tracer([cond, a, b].into_iter())?;
     let (c, x, y) = (t.operand(cond)?, t.operand(a)?, t.operand(b)?);
@@ -2294,6 +2320,8 @@ fn _rsdag(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOutputRole>()?;
     m.add_class::<PyCrossing>()?;
     m.add_class::<Dispatch>()?;
+    m.add_function(wrap_pyfunction!(rand_uniform, m)?)?;
+    m.add_function(wrap_pyfunction!(rand_stream, m)?)?;
     m.add_function(wrap_pyfunction!(select, m)?)?;
     m.add_function(wrap_pyfunction!(matmul, m)?)?;
     m.add_function(wrap_pyfunction!(reduce, m)?)?;

@@ -68,6 +68,7 @@ import numpy as np
 
 from ._rsdag import (
     Crossing, Dispatch, Extern, Function, OutputRole, ParamRole, Program, Scope, Tracer,
+    rand_stream as _rand_stream, rand_uniform as _rand_uniform,
     select as _select, matmul as _matmul, reduce as _reduce, set_threads, threads,
 )
 
@@ -75,6 +76,7 @@ __all__ = [
     "Scope", "Tracer", "Program", "Function", "Extern", "ParamRole", "OutputRole", "Crossing",
     "trace", "jit", "jacobian", "grad", "where", "maximum", "minimum", "clip",
     "sign", "heaviside", "gt", "ge", "lt", "le", "eq", "ne",
+    "rand_uniform", "rand_stream",
     "dot", "matmul", "sum", "set_threads", "threads",
 ]
 
@@ -208,6 +210,30 @@ def heaviside(x, h0):
     """The step function over tracers, numbers and arrays of them: 0 for a
     negative `x`, 1 for a positive one and `h0` at zero."""
     return where(gt(x, 0.0), 1.0, where(lt(x, 0.0), 0.0, where(eq(x, 0.0), h0, x)))
+
+
+def rand_uniform(key):
+    """Counter-based uniform sample in `[0, 1)` keyed by the IEEE-754 bits of `key`."""
+    if isinstance(key, Tracer) or np.isscalar(key):
+        return _rand_uniform(key)
+    arr = np.asarray(key, dtype=object)
+    out = np.empty(arr.shape, dtype=object if _is_traced(arr) else float)
+    for idx in np.ndindex(arr.shape):
+        out[idx] = _rand_uniform(arr[idx])
+    return out if out.shape else out[()]
+
+
+def rand_stream(stream, counter):
+    """Counter-based uniform sample in `[0, 1)` for a `(stream, counter)` pair."""
+    if (isinstance(stream, Tracer) or np.isscalar(stream)) and (
+        isinstance(counter, Tracer) or np.isscalar(counter)
+    ):
+        return _rand_stream(stream, counter)
+    s, c = np.broadcast_arrays(np.asarray(stream, dtype=object), np.asarray(counter, dtype=object))
+    out = np.empty(s.shape, dtype=object if (_is_traced(s) or _is_traced(c)) else float)
+    for idx in np.ndindex(s.shape):
+        out[idx] = _rand_stream(s[idx], c[idx])
+    return out if out.shape else out[()]
 
 
 _UFUNCS = {
