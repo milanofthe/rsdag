@@ -105,6 +105,30 @@ pub(crate) trait Isa {
     fn arith_const(&mut self, _op: Arith, _d: u8, _a: u8, _c: f64) {
         unreachable!("no constant operands")
     }
+    /// Whether [`fmadd`](Self::fmadd) computes a single-rounding hardware FMA.
+    fn has_fma(&self) -> bool {
+        false
+    }
+    /// `dst = a * b + c`; `dst` may alias `a`, `b` or `c`.
+    fn fmadd(&mut self, dst: u8, a: u8, b: u8, c: u8);
+    /// `dst = a * [base + off] + c`; `dst` may alias `a` or `c`.
+    fn fmadd_mem(&mut self, _dst: u8, _a: u8, _base: Base, _off: usize, _c: u8) {
+        unreachable!("no memory operands")
+    }
+    /// `dst = a * b + [base + off]`; `dst` may alias `a` or `b`.
+    fn fmadd_add_mem(&mut self, _dst: u8, _a: u8, _b: u8, _base: Base, _off: usize) {
+        unreachable!("no memory operands")
+    }
+    /// `dst = a * b + c` with constant `b` from the constant pool; `dst` may
+    /// alias `a` or `c`.
+    fn fmadd_const(&mut self, _dst: u8, _a: u8, _b: f64, _c: u8) {
+        unreachable!("no constant operands")
+    }
+    /// `dst = a * b + c` with constant `c` from the constant pool; `dst` may
+    /// alias `a` or `b`.
+    fn fmadd_add_const(&mut self, _dst: u8, _a: u8, _b: u8, _c: f64) {
+        unreachable!("no constant operands")
+    }
     fn neg(&mut self, d: u8, a: u8);
     fn abs(&mut self, d: u8, a: u8);
     fn sqrt(&mut self, d: u8, a: u8);

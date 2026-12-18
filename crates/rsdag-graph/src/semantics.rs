@@ -733,7 +733,9 @@ pub fn cmp_bool<T: PartialOrd>(op: CmpOp, x: T, y: T) -> bool {
     cmp_ordering(op, x.partial_cmp(&y))
 }
 
-/// The inner product in the fold of [`reduce_slice`] over the products.
+/// The inner product folded over four accumulators merged as
+/// `(a0 + a1) + (a2 + a3)`, then the tail in order. Each step uses hardware
+/// FMA when [`fused`] holds and separate rounding otherwise.
 pub fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     crate::simd::dot(a, b)
 }

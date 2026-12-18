@@ -5,7 +5,9 @@
 #[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
 use common::allocs::after_a_warm_up;
-use common::{bits, cells, outputs, pool, same, sine_series, sym, symbol_of};
+use common::constants::REORDERED;
+use common::reference::reference;
+use common::{bits, cells, close, close_value, outputs, pool, same, sine_series, sym, symbol_of};
 
 use rsdag_graph::{CmpOp, Graph, OutputRole, ParamRole, Scope, F64};
 use rsdag_jit::{Batch, NativeTape, Options};
@@ -40,11 +42,42 @@ fn native_matches_the_arena_at_every_chunk_size() {
             ..Options::default()
         };
         let jit = NativeTape::compile_opts(&case.tape, &opts, &[]).expect("compile chunks");
+        let full = NativeTape::compile(&case.tape).expect("compile full");
         let (mut jw, mut jo) = (Vec::new(), Vec::new());
-        case.expect_bits(&format!("native (chunk {chunk_ops})"), |row| {
+        let (mut fw, mut fo) = (Vec::new(), Vec::new());
+        if !rsdag_graph::semantics::fused() {
+            case.expect_bits(&format!("native (chunk {chunk_ops})"), |row| {
+                jit.eval(row, &mut jw, &mut jo);
+                jo.clone()
+            });
+            continue;
+        }
+        for (row, want) in case.rows.iter().zip(case.reference()) {
             jit.eval(row, &mut jw, &mut jo);
-            jo.clone()
-        });
+            full.eval(row, &mut fw, &mut fo);
+            assert!(
+                same(&jo, &fo),
+                "seed {}: chunk {chunk_ops} vs full native differ",
+                case.seed
+            );
+            let refs = (case.spec.vocab == Vocabulary::Ring && case.spec.steps <= 16)
+                .then(|| reference(&case.graph, &case.roots, &case.syms, row));
+            for (k, (&got, &w)) in jo.iter().zip(&want).enumerate() {
+                if let Some(Some(r)) = refs.as_ref().and_then(|rs| rs.get(k)) {
+                    assert!(
+                        r.admits(got),
+                        "seed {} output {k}: native {got:e} outside rational reference {r:?}",
+                        case.seed
+                    );
+                } else {
+                    assert!(
+                        close_value(got, w, REORDERED),
+                        "seed {} output {k}: arena {w:e} vs native {got:e}",
+                        case.seed
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -69,7 +102,7 @@ fn compiled_specialized_tape_matches_the_interpreter() {
             spec.tape().eval(probe, &mut wi, &mut oi);
             jit.eval(probe, &mut wn, &mut on);
             assert!(
-                same(&oi, &on),
+                close(&oi, &on, REORDERED),
                 "seed {}: specialized interpreter {oi:?} vs native {on:?}",
                 case.seed
             );
@@ -312,8 +345,15 @@ fn both_backends_through_one_interface() {
             p.eval_into(&ins, &mut w, &mut o);
             outs.push(o);
         }
-        assert!(same(&outs[0], &outs[1]), "seed {seed}: eval_into");
-        for (a, b) in [(0, 1), (1, 0)] {
+        if !rsdag_graph::semantics::fused() {
+            assert!(
+                same(&outs[0], &outs[1]),
+                "seed {seed}: eval_into {:?} vs {:?}",
+                outs[0],
+                outs[1]
+            );
+        }
+        for (a, b) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
             let (pa, pb) = (backends[a], backends[b]);
             assert_eq!(pa.state_len(), pb.state_len());
             let mut wa = vec![0.0; pa.work_len()];
@@ -323,10 +363,31 @@ fn both_backends_through_one_interface() {
             wb[..s].copy_from_slice(&wa[..s]);
             let mut o = vec![0.0; pb.out_len()];
             pb.eval_main_into(&ins, &mut wb, &mut o);
-            assert!(
-                same(&o, &outs[0]),
-                "seed {seed}: prolog by {a}, main by {b}"
-            );
+            if a == b {
+                assert!(
+                    same(&o, &outs[a]),
+                    "seed {seed}: prolog and main on backend {a} match whole"
+                );
+            } else if !rsdag_graph::semantics::fused() {
+                assert!(
+                    same(&o, &outs[0]),
+                    "seed {seed}: prolog by {a}, main by {b}"
+                );
+            } else {
+                assert_eq!(o.len(), outs[b].len());
+                for (&got, &expected) in o.iter().zip(&outs[b]) {
+                    assert_eq!(
+                        got.is_nan(),
+                        expected.is_nan(),
+                        "seed {seed}: NaN mismatch prolog {a} main {b}"
+                    );
+                    assert_eq!(
+                        got.is_infinite(),
+                        expected.is_infinite(),
+                        "seed {seed}: Inf mismatch prolog {a} main {b}"
+                    );
+                }
+            }
         }
     }
 }

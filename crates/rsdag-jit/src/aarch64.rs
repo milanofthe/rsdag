@@ -219,7 +219,7 @@ impl A64 {
     fn fcsel(&mut self, dd: u32, dn: u32, dm: u32, cond: u32) {
         self.w(FCSEL_D | (dm << 16) | (cond << 12) | (dn << 5) | dd);
     }
-    fn fmadd(&mut self, dd: u32, dn: u32, dm: u32, da: u32) {
+    fn emit_fmadd(&mut self, dd: u32, dn: u32, dm: u32, da: u32) {
         self.w(0x1F40_0000 | (dm << 16) | (da << 10) | (dn << 5) | dd);
     }
     fn ldp(&mut self, t1: u32, t2: u32, xn: u32, off: usize) {
@@ -475,7 +475,7 @@ impl ExpLnBackend for A64 {
                 D1
             }
         };
-        self.fmadd(d as u32, a as u32, b, c);
+        self.emit_fmadd(d as u32, a as u32, b, c);
         d
     }
     fn exp_table_scale(&mut self, t: u8, tail: u8, scale: u8, _tmp1: u8, _tmp2: u8) -> (u8, u8) {
@@ -647,6 +647,13 @@ impl Isa for A64 {
             Arith::Div => FDIV_D,
         };
         self.fbin(opc, d as u32, a as u32, b as u32);
+    }
+    fn has_fma(&self) -> bool {
+        true
+    }
+    fn fmadd(&mut self, dst: u8, a: u8, b: u8, c: u8) {
+        self.touch_d(dst);
+        self.emit_fmadd(dst as u32, a as u32, b as u32, c as u32);
     }
     fn neg(&mut self, d: u8, a: u8) {
         self.touch_d(d);

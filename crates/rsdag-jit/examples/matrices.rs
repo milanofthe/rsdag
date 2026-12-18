@@ -75,8 +75,17 @@ fn main() {
                 let t_interp = per_call(|| tape.eval_into(&vals, &mut w, &mut o));
                 let (mut wn, mut on) = (vec![0.0; native.work_len()], vec![0.0; native.out_len()]);
                 native.eval_into(&vals, &mut wn, &mut on);
+                let fused = rsdag_graph::semantics::fused();
+                let close = |a: f64, b: f64| {
+                    a.to_bits() == b.to_bits()
+                        || (fused
+                            && a.is_finite()
+                            && b.is_finite()
+                            && (a - b).abs()
+                                <= (2 * n) as f64 * f64::EPSILON * (1.0 + a.abs().max(b.abs())))
+                };
                 assert!(
-                    o.iter().zip(&on).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    o.iter().zip(&on).all(|(&a, &b)| close(a, b)),
                     "{kind} {n} x{count}: native differs from the interpreter"
                 );
                 let t_native = per_call(|| native.eval_into(&vals, &mut wn, &mut on));

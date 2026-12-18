@@ -26,8 +26,10 @@
 //!   [`rsdag_graph::semantics::dot_slice`] fold with four accumulators merged as
 //!   `(a0 + a1) + (a2 + a3)`, then the tail in order; a kernel is those
 //!   folds row by row.
-//! - **No contraction.** [`Op::MulAdd`] is a fused *dispatch*, not
-//!   a fused rounding: it rounds the product and the sum separately.
+//! - **Hardware FMA.** [`Op::MulAdd`] and [`Op::Dot`] may contract a
+//!   multiply-add into a single rounding on backends with hardware FMA, so
+//!   results may differ in the last bits from an unfused evaluation while
+//!   preserving domain guards and NaN/Inf behavior.
 //! - **The sums of a scatter.** [`Op::Sums`] adds the terms of an entry
 //!   from the left, one after the other ([`sums`]), as the `Add` nodes of
 //!   the entry's expansion do.
@@ -57,9 +59,10 @@ pub enum Op {
     Const(f64),
     Add(u32, u32),
     Mul(u32, u32),
-    /// `a*b + c` as one instruction, a fused *dispatch* with two roundings,
-    /// so results stay bit-identical to the arena. Emitted by `compile`
-    /// when an `Add` consumes a single-use `Mul`.
+    /// `a*b + c` as one instruction, emitted by `compile` when an `Add`
+    /// consumes a single-use `Mul` in the same phase. The interpreter rounds
+    /// the product and the sum separately; native backends with hardware FMA
+    /// contract the operation into one rounding.
     MulAdd(u32, u32, u32),
     /// `a - b`, from an `Add` consuming a single-use `Neg`.
     Sub(u32, u32),

@@ -521,12 +521,13 @@ impl<const L: usize> X64<L> {
             ((w as u8) << 7) | (v << 3) | (l << 2) | pp,
         ]);
     }
-    fn fma3(&mut self, form: u8, d: u8, v: u8, m: ExpLnArg<u8>) {
+    fn fma3_rm(&mut self, form: u8, d: u8, v: u8, m: Rm) {
         let sd_form_is_the_next_opcode = (L == 1) as u8;
         let op = form + sd_form_is_the_next_opcode;
         let rm = match m {
-            ExpLnArg::V(r) => r,
-            ExpLnArg::C(_) => 0,
+            Rm::Reg(r) => r,
+            Rm::Mem(b, _) => b,
+            Rm::Const(_) => 0,
         };
         self.vex3(
             VEX_W1,
@@ -540,8 +541,61 @@ impl<const L: usize> X64<L> {
         );
         self.b(op);
         match m {
-            ExpLnArg::V(r) => self.modrm_reg(d, r),
-            ExpLnArg::C(c) => self.modrm_const(d, c.to_bits()),
+            Rm::Reg(r) => self.modrm_reg(d, r),
+            Rm::Mem(b, disp) => self.modrm_mem(d, b, disp),
+            Rm::Const(c) => self.modrm_const(d, c.to_bits()),
+        }
+    }
+    fn fma3(&mut self, form: u8, d: u8, v: u8, m: ExpLnArg<u8>) {
+        let m = match m {
+            ExpLnArg::V(r) => Rm::Reg(r),
+            ExpLnArg::C(c) => Rm::Const(c),
+        };
+        self.fma3_rm(form, d, v, m);
+    }
+    fn arith_mem_raw(&mut self, op: Arith, d: u8, a: u8, base: u8, off: usize) {
+        if self.avx {
+            self.vex(Self::PP, VEX_MAP_0F, d, a, base);
+        } else {
+            self.mov(d, a);
+            self.b(Self::PFX);
+            self.rex(false, d, base);
+            self.b(ESCAPE_0F);
+        }
+        self.b(Self::arith_op(op));
+        self.modrm_mem(d, base, off);
+    }
+    fn arith_rm_val(&mut self, op: Arith, d: u8, a: u8, m: Rm) {
+        match m {
+            Rm::Reg(r) => self.arith(op, d, a, r),
+            Rm::Mem(base, off) => self.arith_mem_raw(op, d, a, base, off),
+            Rm::Const(v) => self.fc(op, d, a, v),
+        }
+    }
+    fn fmadd_rm(&mut self, d: u8, a: u8, other: u8, m: Rm, m_is_addend: bool) {
+        self.touch_xmm(d);
+        if self.fma {
+            if d == other {
+                let form = if m_is_addend { FMA213 } else { FMA231 };
+                self.fma3_rm(form, d, a, m);
+            } else if matches!(m, Rm::Reg(r) if r == d) {
+                let form = if m_is_addend { FMA231 } else { FMA213 };
+                self.fma3_rm(form, d, a, Rm::Reg(other));
+            } else {
+                let form = if m_is_addend { FMA213 } else { FMA132 };
+                self.mov(d, a);
+                self.fma3_rm(form, d, other, m);
+            }
+            return;
+        }
+        if m_is_addend {
+            self.arith(Arith::Mul, d, a, other);
+            self.arith_rm_val(Arith::Add, d, d, m);
+        } else {
+            let prod = if d == other { XMM0 } else { d };
+            self.arith_rm_val(Arith::Mul, prod, a, m);
+            let rhs = if d == other { XMM0 } else { other };
+            self.arith(Arith::Add, d, d, rhs);
         }
     }
     fn madd_impl(&mut self, d: u8, a: u8, b: ExpLnArg<u8>, c: ExpLnArg<u8>) {
@@ -1006,6 +1060,13 @@ const LN_K_OFFSET: u64 = 1 << (u64::BITS - 1 - F64_FRAC_BITS);
 const LN_K_MAGIC: f64 = MAGIC + LN_K_OFFSET as f64;
 
 #[derive(Clone, Copy)]
+enum Rm {
+    Reg(u8),
+    Mem(u8, usize),
+    Const(f64),
+}
+
+#[derive(Clone, Copy)]
 enum Int {
     Add = 0xD4,
     Sub = 0xFB,
@@ -1331,16 +1392,7 @@ impl<const L: usize> Isa for X64<L> {
     fn arith_mem(&mut self, op: Arith, d: u8, a: u8, base: Base, off: usize) {
         self.touch_xmm(d);
         let base = self.base_reg(base);
-        if self.avx {
-            self.vex(Self::PP, VEX_MAP_0F, d, a, base);
-        } else {
-            self.mov(d, a);
-            self.b(Self::PFX);
-            self.rex(false, d, base);
-            self.b(ESCAPE_0F);
-        }
-        self.b(Self::arith_op(op));
-        self.modrm_mem(d, base, off);
+        self.arith_mem_raw(op, d, a, base, off);
     }
     fn const_operands(&self) -> bool {
         true
@@ -1348,6 +1400,26 @@ impl<const L: usize> Isa for X64<L> {
     fn arith_const(&mut self, op: Arith, d: u8, a: u8, c: f64) {
         self.touch_xmm(d);
         self.fc(op, d, a, c);
+    }
+    fn has_fma(&self) -> bool {
+        self.fma
+    }
+    fn fmadd(&mut self, dst: u8, a: u8, b: u8, c: u8) {
+        self.fmadd_rm(dst, a, c, Rm::Reg(b), false);
+    }
+    fn fmadd_mem(&mut self, dst: u8, a: u8, base: Base, off: usize, c: u8) {
+        let base = self.base_reg(base);
+        self.fmadd_rm(dst, a, c, Rm::Mem(base, off), false);
+    }
+    fn fmadd_add_mem(&mut self, dst: u8, a: u8, b: u8, base: Base, off: usize) {
+        let base = self.base_reg(base);
+        self.fmadd_rm(dst, a, b, Rm::Mem(base, off), true);
+    }
+    fn fmadd_const(&mut self, dst: u8, a: u8, b: f64, c: u8) {
+        self.fmadd_rm(dst, a, c, Rm::Const(b), false);
+    }
+    fn fmadd_add_const(&mut self, dst: u8, a: u8, b: u8, c: f64) {
+        self.fmadd_rm(dst, a, b, Rm::Const(c), true);
     }
     const MINMAX: bool = true;
     // https://github.com/milanofthe/rsdag/issues/240

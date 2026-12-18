@@ -267,6 +267,7 @@ impl Forest {
                     }
                 }
                 Node::Add(a, b) => {
+                    let in_the_phase_of_the_sum = |px: usize| pure[px] == pure[i];
                     let product_or_neg = |x: ExprId, fused: &[Option<u32>]| {
                         let px = bp(x);
                         single_use(px, fused)
@@ -274,7 +275,9 @@ impl Forest {
                                 Node::Neg(_) => true,
                                 Node::Mul(y, z) => {
                                     let p = Some(px as u32);
-                                    fused[bp(y)] != p && fused[bp(z)] != p
+                                    in_the_phase_of_the_sum(px)
+                                        && fused[bp(y)] != p
+                                        && fused[bp(z)] != p
                                 }
                                 _ => false,
                             }

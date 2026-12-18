@@ -1,17 +1,20 @@
 //! The dense kernels behind [`crate::semantics`]. The dot-fold kernels
 //! (four accumulators, merged as `(0 + 1) + (2 + 3)`, then the tail in
-//! order: the fold of [`crate::semantics::reduce_slice`] over the
-//! products) are written once over a four-lane vector [`Quad`] whose lane
-//! `l` is accumulator `l`. Every product and every sum rounds once, nothing
-//! is fused, so no result depends on the vector width.
+//! order) are written once over a four-lane vector [`Quad`] whose lane
+//! `l` is accumulator `l`. Where the CPU has hardware FMA (x86-64 with
+//! AVX2 and FMA unless `RSDAG_SSE2` is set; AArch64 NEON always), each
+//! accumulate step is a single fused multiply-add; otherwise every product
+//! and every sum rounds separately.
 //!
 //! A `Quad` is one 256-bit AVX register on x86-64 CPUs that have AVX
 //! (detected at run time), else a pair of two-lane vectors: NEON on
 //! AArch64, SSE2 on x86-64, two scalars elsewhere. `RSDAG_SSE2` set in the
-//! environment keeps x86-64 to SSE2 (here and in the JIT), so both paths
-//! can be tested on one machine.
+//! environment keeps x86-64 to non-FMA SSE2 (here and in the JIT), so both
+//! paths can be tested on one machine.
 
-use crate::constants::{FOLD_LANES, GEMM_COL_BLOCK, GEMM_ROW_BLOCK, GEMV_ROW_BLOCK};
+use crate::constants::{
+    FOLD_LANES, GEMM_COL_BLOCK, GEMM_COL_PANEL, GEMM_ROW_BLOCK, GEMV_ROW_BLOCK,
+};
 
 const LANES: usize = FOLD_LANES;
 
@@ -20,8 +23,10 @@ trait Quad: Copy {
     /// # Safety
     /// `p` points at four readable `f64`.
     unsafe fn load(p: *const f64) -> Self;
-    fn add(self, o: Self) -> Self;
-    fn mul(self, o: Self) -> Self;
+    /// `self * b + c`, fused where the target provides hardware FMA.
+    fn mul_add(self, b: Self, c: Self) -> Self;
+    /// Scalar tail step `a * b + c`, matching [`mul_add`](Self::mul_add).
+    fn scalar_mul_add(a: f64, b: f64, c: f64) -> f64;
     /// Horizontal reduction in the exact order `(l0 + l1) + (l2 + l3)`.
     fn sum4(self) -> f64;
     #[inline(always)]
@@ -53,12 +58,12 @@ impl V2 {
         V2(std::arch::aarch64::vld1q_f64(p))
     }
     #[inline(always)]
-    fn add(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::aarch64::vaddq_f64(self.0, o.0)) }
+    fn mul_add(self, b: V2, c: V2) -> V2 {
+        unsafe { V2(std::arch::aarch64::vfmaq_f64(c.0, self.0, b.0)) }
     }
     #[inline(always)]
-    fn mul(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::aarch64::vmulq_f64(self.0, o.0)) }
+    fn scalar_mul_add(a: f64, b: f64, c: f64) -> f64 {
+        a.mul_add(b, c)
     }
     #[inline(always)]
     fn sum_pair(self, hi: V2) -> f64 {
@@ -82,12 +87,15 @@ impl V2 {
         V2(std::arch::x86_64::_mm_loadu_pd(p))
     }
     #[inline(always)]
-    fn add(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::x86_64::_mm_add_pd(self.0, o.0)) }
+    fn mul_add(self, b: V2, c: V2) -> V2 {
+        unsafe {
+            let p = std::arch::x86_64::_mm_mul_pd(self.0, b.0);
+            V2(std::arch::x86_64::_mm_add_pd(p, c.0))
+        }
     }
     #[inline(always)]
-    fn mul(self, o: V2) -> V2 {
-        unsafe { V2(std::arch::x86_64::_mm_mul_pd(self.0, o.0)) }
+    fn scalar_mul_add(a: f64, b: f64, c: f64) -> f64 {
+        a * b + c
     }
     #[inline(always)]
     fn sum_pair(self, hi: V2) -> f64 {
@@ -112,12 +120,12 @@ impl V2 {
         V2([*p, *p.add(1)])
     }
     #[inline(always)]
-    fn add(self, o: V2) -> V2 {
-        V2([self.0[0] + o.0[0], self.0[1] + o.0[1]])
+    fn mul_add(self, b: V2, c: V2) -> V2 {
+        V2([self.0[0] * b.0[0] + c.0[0], self.0[1] * b.0[1] + c.0[1]])
     }
     #[inline(always)]
-    fn mul(self, o: V2) -> V2 {
-        V2([self.0[0] * o.0[0], self.0[1] * o.0[1]])
+    fn scalar_mul_add(a: f64, b: f64, c: f64) -> f64 {
+        a * b + c
     }
     #[inline(always)]
     fn sum_pair(self, hi: V2) -> f64 {
@@ -138,12 +146,12 @@ impl Quad for Pair {
         Pair(V2::load(p), V2::load(p.add(2)))
     }
     #[inline(always)]
-    fn add(self, o: Pair) -> Pair {
-        Pair(self.0.add(o.0), self.1.add(o.1))
+    fn mul_add(self, b: Pair, c: Pair) -> Pair {
+        Pair(self.0.mul_add(b.0, c.0), self.1.mul_add(b.1, c.1))
     }
     #[inline(always)]
-    fn mul(self, o: Pair) -> Pair {
-        Pair(self.0.mul(o.0), self.1.mul(o.1))
+    fn scalar_mul_add(a: f64, b: f64, c: f64) -> f64 {
+        V2::scalar_mul_add(a, b, c)
     }
     #[inline(always)]
     fn sum4(self) -> f64 {
@@ -153,28 +161,43 @@ impl Quad for Pair {
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-struct Avx(std::arch::x86_64::__m256d);
+struct Avx<const FMA: bool>(std::arch::x86_64::__m256d);
 
 #[cfg(target_arch = "x86_64")]
-// SAFETY: an `Avx` is only made inside the AVX instances of `entry!`, which
-// run after `avx()` found that the CPU has AVX, and loads are the
+// SAFETY: an `Avx<false>` is only made inside the AVX instances of `entry!`
+// (after `avx()` detected AVX), an `Avx<true>` only inside the AVX2+FMA
+// instances (after `avx2_fma()` detected AVX2 and FMA), and loads are the
 // caller's contract.
-impl Quad for Avx {
+impl<const FMA: bool> Quad for Avx<FMA> {
     #[inline(always)]
-    fn splat(v: f64) -> Avx {
+    fn splat(v: f64) -> Self {
         unsafe { Avx(std::arch::x86_64::_mm256_set1_pd(v)) }
     }
     #[inline(always)]
-    unsafe fn load(p: *const f64) -> Avx {
+    unsafe fn load(p: *const f64) -> Self {
         Avx(std::arch::x86_64::_mm256_loadu_pd(p))
     }
     #[inline(always)]
-    fn add(self, o: Avx) -> Avx {
-        unsafe { Avx(std::arch::x86_64::_mm256_add_pd(self.0, o.0)) }
+    fn mul_add(self, b: Self, c: Self) -> Self {
+        if FMA {
+            unsafe { Avx(std::arch::x86_64::_mm256_fmadd_pd(self.0, b.0, c.0)) }
+        } else {
+            unsafe {
+                let p = std::arch::x86_64::_mm256_mul_pd(self.0, b.0);
+                Avx(std::arch::x86_64::_mm256_add_pd(p, c.0))
+            }
+        }
     }
     #[inline(always)]
-    fn mul(self, o: Avx) -> Avx {
-        unsafe { Avx(std::arch::x86_64::_mm256_mul_pd(self.0, o.0)) }
+    fn scalar_mul_add(a: f64, b: f64, c: f64) -> f64 {
+        if FMA {
+            unsafe {
+                use std::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
+                _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
+            }
+        } else {
+            a * b + c
+        }
     }
     #[inline(always)]
     fn sum4(self) -> f64 {
@@ -184,6 +207,16 @@ impl Quad for Avx {
             lo.sum_pair(hi)
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx2_fma() -> bool {
+    static AVX2_FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2_FMA.get_or_init(|| {
+        !sse2_baseline()
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -198,20 +231,32 @@ pub fn sse2_baseline() -> bool {
     *BASELINE.get_or_init(|| std::env::var_os("RSDAG_SSE2").is_some())
 }
 
-/// `fn $name` running `$imp::<Avx>` compiled for AVX where [`avx`] holds,
-/// `$imp::<Pair>` otherwise. `$imp` and everything it calls inline into
-/// it, so the whole kernel is one AVX function. A closure does not inherit
-/// the feature: one holding a [`Quad`] operation would call every AVX
-/// intrinsic out of line, so none does.
+/// `fn $name` running `$imp::<Avx<true>>` compiled for AVX2+FMA where
+/// [`avx2_fma`] holds, `$imp::<Avx<false>>` compiled for AVX where [`avx`]
+/// holds, and `$imp::<Pair>` otherwise. `$imp` and everything it calls
+/// inline into it, so the whole kernel is one wide function. A closure does
+/// not inherit the feature: one holding a [`Quad`] operation would call
+/// every wide intrinsic out of line, so none does.
 macro_rules! entry {
     ($(#[$m:meta])* fn $name:ident<$($g:ident: $b:path),*>($($a:ident: $t:ty),*) $(-> $r:ty)? = $imp:ident) => {
         $(#[$m])*
         pub(crate) fn $name<$($g: $b),*>($($a: $t),*) $(-> $r)? {
             #[cfg(target_arch = "x86_64")]
+            if avx2_fma() {
+                #[target_feature(enable = "avx2,fma")]
+                fn wide_fma<$($g: $b),*>($($a: $t),*) $(-> $r)? {
+                    $imp::<Avx<true>, $($g),*>($($a),*)
+                }
+                // SAFETY: the CPU has AVX2 and FMA.
+                unsafe {
+                    return wide_fma($($a),*);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
             if avx() {
                 #[target_feature(enable = "avx")]
                 fn wide<$($g: $b),*>($($a: $t),*) $(-> $r)? {
-                    $imp::<Avx, $($g),*>($($a),*)
+                    $imp::<Avx<false>, $($g),*>($($a),*)
                 }
                 // SAFETY: the CPU has AVX.
                 unsafe {
@@ -239,7 +284,7 @@ entry!(
 fn finish<Q: Quad>(acc: Q, a: &[f64], b: &[f64], from: usize) -> f64 {
     let mut s = acc.sum4();
     for l in from..a.len() {
-        s += a[l] * b[l];
+        s = Q::scalar_mul_add(a[l], b[l], s);
     }
     s
 }
@@ -249,12 +294,19 @@ fn dot_q<Q: Quad>(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len();
     assert!(b.len() >= n, "dot operands of one length");
     let ch = n / LANES;
+    if ch == 0 {
+        let mut s = 0.0;
+        for l in 0..n {
+            s = Q::scalar_mul_add(a[l], b[l], s);
+        }
+        return s;
+    }
     let mut acc = Q::zero();
     let (pa, pb) = (a.as_ptr(), b.as_ptr());
     for c in 0..ch {
         let o = LANES * c;
         // SAFETY: `o + 3 < 4 * ch <= n <= a.len(), b.len()`.
-        unsafe { acc = acc.add(Q::load(pa.add(o)).mul(Q::load(pb.add(o)))) }
+        unsafe { acc = Q::load(pa.add(o)).mul_add(Q::load(pb.add(o)), acc) }
     }
     finish(acc, a, b, ch * LANES)
 }
@@ -280,7 +332,7 @@ fn dot_rows4<Q: Quad>(
         unsafe {
             let xv = Q::load(px.add(o));
             for (r, ar) in acc.iter_mut().enumerate() {
-                *ar = ar.add(Q::load(p[r].add(o)).mul(xv));
+                *ar = Q::load(p[r].add(o)).mul_add(xv, *ar);
             }
         }
     }
@@ -293,6 +345,12 @@ fn dot_rows4<Q: Quad>(
 fn gemv_q<Q: Quad, F: FnMut(usize, f64)>(a: &[f64], x: &[f64], m: usize, n: usize, mut st: F) {
     assert!(a.len() >= m * n && x.len() >= n);
     let ch = n / LANES;
+    if ch == 0 {
+        for r in 0..m {
+            st(r, dot_q::<Q>(&a[r * n..][..n], x));
+        }
+        return;
+    }
     let mut i = 0;
     while i + GEMV_ROW_BLOCK <= m {
         dot_rows4::<Q>(a, i, n, x, ch, |r, v| st(i + r, v));
@@ -413,7 +471,43 @@ pub(crate) fn gemm_fold(
     fold_with(m * n, c, codes, out, GemmKernel { a, b, m, k, n });
 }
 
-const _: () = assert!(GEMM_COL_BLOCK == 2);
+#[inline(always)]
+fn gemm_tile<Q: Quad, const CB: usize, F: FnMut(usize, f64)>(
+    a: &[f64],
+    b: &[f64],
+    pa: [*const f64; GEMM_ROW_BLOCK],
+    i: usize,
+    j: usize,
+    k: usize,
+    n: usize,
+    ch: usize,
+    st: &mut F,
+) {
+    let pb: [*const f64; CB] = std::array::from_fn(|q| b[(j + q) * k..].as_ptr());
+    let mut acc = [[Q::zero(); CB]; GEMM_ROW_BLOCK];
+    for c in 0..ch {
+        let o = LANES * c;
+        // SAFETY: every row has `k` elements and `o + 3 < k`.
+        unsafe {
+            let bv: [Q; CB] = std::array::from_fn(|q| Q::load(pb[q].add(o)));
+            for (r, ar) in acc.iter_mut().enumerate() {
+                let av = Q::load(pa[r].add(o));
+                for (q, acc_rq) in ar.iter_mut().enumerate() {
+                    *acc_rq = av.mul_add(bv[q], *acc_rq);
+                }
+            }
+        }
+    }
+    for (r, ar) in acc.iter().enumerate() {
+        let ra = &a[(i + r) * k..][..k];
+        for (q, &aq) in ar.iter().enumerate() {
+            st(
+                (i + r) * n + j + q,
+                finish(aq, ra, &b[(j + q) * k..][..k], ch * LANES),
+            );
+        }
+    }
+}
 
 #[inline(always)]
 fn gemm_q<Q: Quad, F: FnMut(usize, f64)>(
@@ -426,48 +520,42 @@ fn gemm_q<Q: Quad, F: FnMut(usize, f64)>(
 ) {
     assert!(a.len() >= m * k && b.len() >= n * k);
     let ch = k / LANES;
-    let mut i = 0;
-    while i + GEMM_ROW_BLOCK <= m {
-        let pa: [*const f64; GEMM_ROW_BLOCK] = std::array::from_fn(|r| a[(i + r) * k..].as_ptr());
-        let mut j = 0;
-        while j + GEMM_COL_BLOCK <= n {
-            let pb0 = b[j * k..].as_ptr();
-            let pb1 = b[(j + 1) * k..].as_ptr();
-            let mut acc = [[Q::zero(); GEMM_COL_BLOCK]; GEMM_ROW_BLOCK];
-            for c in 0..ch {
-                let o = LANES * c;
-                // SAFETY: every row has `k` elements and `o + 3 < k`.
-                unsafe {
-                    let b0 = Q::load(pb0.add(o));
-                    let b1 = Q::load(pb1.add(o));
-                    for (r, ar) in acc.iter_mut().enumerate() {
-                        let av = Q::load(pa[r].add(o));
-                        ar[0] = ar[0].add(av.mul(b0));
-                        ar[1] = ar[1].add(av.mul(b1));
-                    }
-                }
+    if ch == 0 {
+        for r in 0..m {
+            for j in 0..n {
+                st(r * n + j, dot_q::<Q>(&a[r * k..][..k], &b[j * k..][..k]));
             }
-            for (r, ar) in acc.iter().enumerate() {
-                let ra = &a[(i + r) * k..][..k];
-                for (q, &aq) in ar.iter().enumerate() {
-                    st(
-                        (i + r) * n + j + q,
-                        finish(aq, ra, &b[(j + q) * k..][..k], ch * LANES),
-                    );
-                }
-            }
-            j += GEMM_COL_BLOCK;
         }
-        for jj in j..n {
-            dot_rows4::<Q>(a, i, k, &b[jj * k..][..k], ch, |r, v| {
-                st((i + r) * n + jj, v);
-            });
-        }
-        i += GEMM_ROW_BLOCK;
+        return;
     }
-    for r in i..m {
-        for j in 0..n {
-            st(r * n + j, dot_q::<Q>(&a[r * k..][..k], &b[j * k..][..k]));
+    let mut j0 = 0;
+    while j0 < n {
+        let j_end = (j0 + GEMM_COL_PANEL).min(n);
+        let mut i = 0;
+        while i + GEMM_ROW_BLOCK <= m {
+            let pa: [*const f64; GEMM_ROW_BLOCK] =
+                std::array::from_fn(|r| a[(i + r) * k..].as_ptr());
+            let mut j = j0;
+            while j + GEMM_COL_BLOCK <= j_end {
+                gemm_tile::<Q, GEMM_COL_BLOCK, F>(a, b, pa, i, j, k, n, ch, &mut st);
+                j += GEMM_COL_BLOCK;
+            }
+            if j + 2 <= j_end {
+                gemm_tile::<Q, 2, F>(a, b, pa, i, j, k, n, ch, &mut st);
+                j += 2;
+            }
+            for jj in j..j_end {
+                dot_rows4::<Q>(a, i, k, &b[jj * k..][..k], ch, |r, v| {
+                    st((i + r) * n + jj, v);
+                });
+            }
+            i += GEMM_ROW_BLOCK;
         }
+        for r in i..m {
+            for j in j0..j_end {
+                st(r * n + j, dot_q::<Q>(&a[r * k..][..k], &b[j * k..][..k]));
+            }
+        }
+        j0 = j_end;
     }
 }
