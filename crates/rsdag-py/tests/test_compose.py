@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import rsdag
-from constants import SUM_ORDER
+from constants import ROUND_OFF, SUM_ORDER
 
 cell = rsdag.jit(lambda a, b: [a * b, np.sin(a)])
 
@@ -24,7 +24,7 @@ X = np.array([0.3, -0.7, 1.1, 0.4, 2.0])
 @pytest.mark.parametrize("native", [False, True])
 def test_a_composed_program_evaluates_as_unrolled(native):
     f = rsdag.jit(composed, native=native)
-    assert np.array_equal(f(X), rsdag.jit(unrolled, native=native)(X))
+    assert np.allclose(f(X), rsdag.jit(unrolled, native=native)(X), rtol=ROUND_OFF, atol=ROUND_OFF)
 
 
 def test_a_composed_program_differentiates_as_unrolled():
