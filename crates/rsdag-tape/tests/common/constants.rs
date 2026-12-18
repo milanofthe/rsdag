@@ -146,3 +146,13 @@ pub const POLYGAMMA_MPMATH: [(f64, f64, f64); 16] = [
 /// ln 2 - `LN_2` from mpmath 1.3.0 at 40 digits, rounded to the nearest
 /// double, so that `LN_2 + LN2_LO` is ln 2 to 107 bits.
 pub const LN2_LO: f64 = 2.319_046_813_846_299_6e-17;
+
+/// Unit-roundoff weight (in multiples of `u = 2^-53`) for standard `libm`
+/// unary and binary elementary functions in [`central_round_off`]. IEEE 754
+/// arithmetic rounds within `0.5 ulp = 1 u`, whereas glibc/musl `libm`
+/// documents up to `1 ulp = 2 u` for most elementary functions and up to
+/// `4 ulp = 8 u` for `lgamma` and `tgamma`.
+pub const LIBM_ELEMENTARY_U: usize = 2;
+pub const LIBM_GAMMA_U: usize = 8;
+pub const DIGAMMA_U: usize = 80;
+pub const TRIGAMMA_U: usize = 26;

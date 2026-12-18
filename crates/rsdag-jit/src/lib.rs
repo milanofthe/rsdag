@@ -10,15 +10,15 @@
 //! in the work array.
 //!
 //! Hardware FMA is used for `MulAdd` and `Dot` when the CPU supports it
-//! (x86-64 with AVX and FMA, or AArch64), so native results may differ in the
-//! last bits from the unfused interpreter. Domain guards, NaN/Inf handling,
-//! and deterministic repeatability on identical inputs are strict invariants.
-//! The exponential and logarithm run inline by the reference steps
+//! (x86-64 with AVX and FMA, or AArch64) in both the interpreter and native
+//! backends, so `Adaptive` transitions between interpreter and native code stay
+//! bit-for-bit identical. Domain guards, NaN/Inf handling, and deterministic
+//! repeatability on identical inputs are strict invariants. The exponential and
+//! logarithm run inline by the reference steps
 //! ([`exp_with`](rsdag_graph::semantics::exp_with)) and match the reference
 //! bit for bit, and every other transcendental calls the same
 //! [`unary_f64`](rsdag_graph::semantics::unary_f64) host routine. Setting
-//! `RSDAG_SSE2=1` on x86-64 disables AVX/FMA and keeps the native backend
-//! bit-exact against the interpreter.
+//! `RSDAG_SSE2=1` on x86-64 disables AVX/FMA in both backends.
 
 pub use rsdag_tape::constants::CHUNK_OPS;
 

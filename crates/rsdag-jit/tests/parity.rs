@@ -443,3 +443,41 @@ fn native_phases_and_the_adaptive_program_do_not_allocate_once_warm() {
         "the adaptive main phase on native code"
     );
 }
+
+#[test]
+fn muladd_dot_and_sum_are_bit_identical_between_interpreter_and_native() {
+    let mut g = Graph::<F64>::new();
+    let syms: Vec<_> = (0..7).map(|i| sym(&mut g, &format!("x{i}"))).collect();
+    let xs: Vec<_> = syms.iter().map(|&(n, _)| n).collect();
+    let ss: Vec<_> = syms.iter().map(|&(_, s)| s).collect();
+
+    let p0 = g.mul(xs[0], xs[1]);
+    let ma0 = g.add(p0, xs[2]);
+    let p1 = g.mul(ma0, xs[3]);
+    let ma1 = g.add(p1, xs[4]);
+    let dot_short = g.dot(xs[..3].to_vec(), xs[4..7].to_vec());
+    let dot_long = g.dot(
+        xs[..7].to_vec(),
+        vec![xs[6], xs[5], xs[4], xs[3], xs[2], xs[1], xs[0]],
+    );
+    let sum_long = g.reduce(rsdag_graph::node::ReduceOp::Sum, xs.clone());
+    let roots = [ma0, ma1, dot_short, dot_long, sum_long];
+
+    let tape = Tape::compile(&g, &roots, &ss, &rsdag_tape::Cache::new());
+    let native = NativeTape::compile(&tape).expect("compile");
+
+    let inputs = [
+        1.0 + 1e-8,
+        1.0 - 1e-8,
+        -1.0,
+        0.333_333_333_333_333_3,
+        -0.123_456_789_012_345_68,
+        std::f64::consts::E,
+        -std::f64::consts::PI,
+    ];
+    let interp_out = outputs(&tape, &inputs);
+    let mut work = vec![0.0; native.work_len()];
+    let mut native_out = vec![0.0; roots.len()];
+    native.eval_into(&inputs, &mut work, &mut native_out);
+    assert_eq!(bits(&native_out), bits(&interp_out));
+}

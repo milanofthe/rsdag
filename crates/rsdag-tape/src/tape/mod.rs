@@ -26,10 +26,11 @@
 //!   [`rsdag_graph::semantics::dot_slice`] fold with four accumulators merged as
 //!   `(a0 + a1) + (a2 + a3)`, then the tail in order; a kernel is those
 //!   folds row by row.
-//! - **Hardware FMA.** [`Op::MulAdd`] and [`Op::Dot`] may contract a
-//!   multiply-add into a single rounding on backends with hardware FMA, so
-//!   results may differ in the last bits from an unfused evaluation while
-//!   preserving domain guards and NaN/Inf behavior.
+//! - **Hardware FMA.** [`Op::MulAdd`] and [`Op::Dot`] contract a multiply-add
+//!   into a single rounding whenever [`rsdag_graph::semantics::fused`] holds,
+//!   in both the interpreter and native backends, so `Adaptive` transitions
+//!   between interpreter and native code remain bit-identical while preserving
+//!   domain guards and NaN/Inf behavior.
 //! - **The sums of a scatter.** [`Op::Sums`] adds the terms of an entry
 //!   from the left, one after the other ([`sums`]), as the `Add` nodes of
 //!   the entry's expansion do.
@@ -60,9 +61,9 @@ pub enum Op {
     Add(u32, u32),
     Mul(u32, u32),
     /// `a*b + c` as one instruction, emitted by `compile` when an `Add`
-    /// consumes a single-use `Mul` in the same phase. The interpreter rounds
-    /// the product and the sum separately; native backends with hardware FMA
-    /// contract the operation into one rounding.
+    /// consumes a single-use `Mul` in the same phase. Both the interpreter and
+    /// native backends contract it into one rounding when
+    /// [`rsdag_graph::semantics::fused`] holds and round separately otherwise.
     MulAdd(u32, u32, u32),
     /// `a - b`, from an `Add` consuming a single-use `Neg`.
     Sub(u32, u32),
@@ -1581,6 +1582,46 @@ impl Tape {
         sink: &mut S,
         live: L,
     ) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if rsdag_graph::semantics::fused() {
+            #[target_feature(enable = "fma")]
+            unsafe fn run_fma<S: TraceSink, const B: usize, L: LiveLanes>(
+                tape: &Tape,
+                ops: std::ops::Range<usize>,
+                slots: *mut f64,
+                inputs: *const f64,
+                scratch: &mut [f64],
+                sink: &mut S,
+                live: L,
+            ) -> usize {
+                // SAFETY: caller upholds `lanes` contract and CPU has FMA.
+                unsafe { tape.lanes_impl::<S, B, L, true>(ops, slots, inputs, scratch, sink, live) }
+            }
+            // SAFETY: caller upholds `lanes` contract and `semantics::fused()` verified FMA.
+            return unsafe { run_fma::<S, B, L>(self, ops, slots, inputs, scratch, sink, live) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: caller upholds `lanes` contract and AArch64 has hardware FMA.
+            unsafe { self.lanes_impl::<S, B, L, true>(ops, slots, inputs, scratch, sink, live) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        // SAFETY: caller upholds `lanes` contract.
+        unsafe {
+            self.lanes_impl::<S, B, L, false>(ops, slots, inputs, scratch, sink, live)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn lanes_impl<S: TraceSink, const B: usize, L: LiveLanes, const FMA: bool>(
+        &self,
+        ops: std::ops::Range<usize>,
+        slots: *mut f64,
+        inputs: *const f64,
+        scratch: &mut [f64],
+        sink: &mut S,
+        live: L,
+    ) -> usize {
         use rsdag_graph::semantics::{exp_guarded, ln_guarded};
         use std::array::from_fn;
         assert!(scratch.len() >= self.max_args, "scratch buffer too short");
@@ -1614,7 +1655,17 @@ impl Tape {
                 }
                 Code::MulAdd => {
                     let (a, b, c) = (get(x.a), get(x.b), get(x.c));
-                    from_fn(|l| a[l] * b[l] + c[l])
+                    let mut out = [0.0; B];
+                    let mut l = 0;
+                    while l < B {
+                        out[l] = if FMA {
+                            a[l].mul_add(b[l], c[l])
+                        } else {
+                            a[l] * b[l] + c[l]
+                        };
+                        l += 1;
+                    }
+                    out
                 }
                 Code::Sub => {
                     let (a, b) = (get(x.a), get(x.b));

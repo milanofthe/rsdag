@@ -2280,68 +2280,10 @@ impl<'a, I: Isa> Emitter<'a, I> {
         }
     }
 
-    fn init_term(&mut self, op: Arith, a: &[u32], b: Option<&[u32]>, k: usize) -> u8 {
-        match b {
-            None => {
-                let x = self.get(a[k]);
-                let acc = self.fresh();
-                self.isa.mov(acc, x);
-                acc
-            }
-            Some(bb) => {
-                let (ak, bk) = if self.folded_operand(a[k]).is_some()
-                    && self.folded_operand(bb[k]).is_none()
-                {
-                    (bb[k], a[k])
-                } else {
-                    (a[k], bb[k])
-                };
-                let x = self.get(ak);
-                let acc = self.fresh();
-                self.arith_rm(Arith::Mul, acc, x, bk);
-                let _ = op;
-                acc
-            }
-        }
-    }
-
     // https://github.com/milanofthe/rsdag/issues/240
     fn fold(&mut self, op: Arith, ident: f64, a: &[u32], b: Option<&[u32]>) -> u8 {
         let n = a.len();
         let ch = n / FOLD_LANES;
-        if self.isa.has_fma() && n > 0 {
-            if ch == 0 {
-                let s = self.init_term(op, a, b, 0);
-                self.release_except(&[s]);
-                for k in 1..n {
-                    self.term(op, s, a, b, k);
-                    self.release_except(&[s]);
-                }
-                return s;
-            }
-            let mut acc = [0u8; FOLD_LANES];
-            for k in 0..FOLD_LANES {
-                acc[k] = self.init_term(op, a, b, k);
-                self.release_except(&acc[..=k]);
-            }
-            for c in 1..ch {
-                for (k, &ak) in acc.iter().enumerate() {
-                    self.term(op, ak, a, b, FOLD_LANES * c + k);
-                    self.release_except(&acc);
-                }
-            }
-            for k in ch * FOLD_LANES..n {
-                let lane = k - ch * FOLD_LANES;
-                self.term(op, acc[lane], a, b, k);
-                self.release_except(&acc);
-            }
-            let [a0, a1, a2, a3] = acc;
-            self.isa.arith(op, a0, a0, a1);
-            self.isa.arith(op, a2, a2, a3);
-            self.isa.arith(op, a0, a0, a2);
-            self.release_except(&[a0]);
-            return a0;
-        }
         let s = if ch == 0 {
             self.fconst(ident)
         } else {
