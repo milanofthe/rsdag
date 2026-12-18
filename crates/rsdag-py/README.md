@@ -45,10 +45,16 @@ f = jit(friction)                         # three runs, two selects
 ```
 
 `Scope.trace(func, *args)` gives the value of such a function for tracers of
-a scope. `n` independent branches have `2^n` paths and the number of paths
-has a bound, so an elementwise condition over an array is
-`where(cond, a, b)` with `gt`, `lt`, ... . A loop whose count depends on a
-traced value is not traceable.
+a scope. Array arguments passed through `jit`, `trace`, `jacobian`, `grad` and
+`Scope.trace` have type `TracerArray` (an `object` subclass of `numpy.ndarray`),
+so numpy's elementwise `where`, `clip`, `sign`, `heaviside`, `maximum`,
+`minimum` and all six comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) record
+graph select and comparison nodes directly without branching per element. A
+plain `numpy.ndarray` constructed inside a traced function (for example with
+`np.array([...])`) is not a `TracerArray`; wrap it with `TracerArray(...)` or
+call `rsdag.where`, `rsdag.maximum`, ... directly. `n` independent Python
+branches have `2^n` paths and the number of paths has a bound, and a loop whose
+count depends on a traced value is not traceable.
 
 ## Values and sparse derivatives
 

@@ -696,6 +696,13 @@ impl Scope {
         func: &Bound<'py, PyAny>,
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let wrap = func.py().import("rsdag")?.getattr("_wrap_trace_arg")?;
+        let wrapped = PyTuple::new(
+            func.py(),
+            args.iter()
+                .map(|arg| wrap.call1((arg,)))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?;
         let mut runs = Vec::new();
         let mut taken = Vec::new();
         loop {
@@ -703,7 +710,7 @@ impl Scope {
                 return Err(too_many_paths());
             }
             self.g.paths.borrow_mut().push(Path { taken, next: 0 });
-            let value = func.call1(args);
+            let value = func.call1(&wrapped);
             let path = (self.g.paths.borrow_mut().pop()).expect("the path pushed before the call");
             let value = value?;
             if path.next < path.taken.len() {
