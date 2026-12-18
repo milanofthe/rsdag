@@ -18,12 +18,37 @@ fn simd_folds_handle_empty_dimensions_and_odd_columns() {
         let b: Vec<f64> = (0..n)
             .map(|i| ((i as f64) * 0.61 - 9.3) * 10.0_f64.powi((i % 5) - 2))
             .collect();
-        let products: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
-        assert_eq!(
-            dot_slice(&a, &b).to_bits(),
-            reduce_slice(ReduceOp::Sum, &products).to_bits(),
-            "dot_slice vs reduce_slice n={n}"
-        );
+        let got = dot_slice(&a, &b);
+        if !rsdag_graph::semantics::fused() {
+            let products: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
+            assert_eq!(
+                got.to_bits(),
+                reduce_slice(ReduceOp::Sum, &products).to_bits(),
+                "dot_slice vs reduce_slice n={n}"
+            );
+        } else {
+            let mut exact = BigRational::zero();
+            let mut abs_sum = BigRational::zero();
+            for (&x, &y) in a.iter().zip(&b) {
+                let p = BigRational::from_f64(x).unwrap() * BigRational::from_f64(y).unwrap();
+                let ap = if p < BigRational::zero() {
+                    p.neg()
+                } else {
+                    p.clone()
+                };
+                abs_sum += ap;
+                exact += p;
+            }
+            let nu = BigRational::from_i64(n as i64) * BigRational::from_ratio(1, 1 << 53);
+            let bound = (nu.clone() / (BigRational::one() - nu)) * abs_sum;
+            let diff = BigRational::from_f64(got).unwrap() - exact;
+            let err = if diff < BigRational::zero() {
+                diff.neg()
+            } else {
+                diff
+            };
+            assert!(err <= bound, "dot_slice n={n}: got={got:e}");
+        }
     }
 
     for (m, n) in [(1, 1), (4, 5), (7, 13), (9, 17)] {

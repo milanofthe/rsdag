@@ -271,7 +271,19 @@ fn run(gates: usize, card: usize, once: bool, bind: bool, inline_first: bool) {
         let (mut wn, mut on) = (Vec::new(), Vec::new());
         nat.eval_prolog(&x, &mut wn);
         let nat_t = per_call(|| nat.eval_main(&x, &mut wn, &mut on));
-        assert_eq!(hash(&o), hash(&on), "native and interpreter differ");
+        if !rsdag_graph::semantics::fused() {
+            assert_eq!(hash(&o), hash(&on), "native and interpreter differ");
+        } else {
+            assert_eq!(o.len(), on.len());
+            for (&a, &b) in o.iter().zip(&on) {
+                let ok = a.to_bits() == b.to_bits()
+                    || (a.is_nan() && b.is_nan())
+                    || (a.is_finite()
+                        && b.is_finite()
+                        && (a - b).abs() <= 64.0 * f64::EPSILON * (1.0 + a.abs().max(b.abs())));
+                assert!(ok, "native and interpreter differ: {a:e} vs {b:e}");
+            }
+        }
         (interp * 1e6, nat_t * 1e6, hash(&on))
     };
     let (fi, fnat, fh) = eval(&tape_f, &nat_f);

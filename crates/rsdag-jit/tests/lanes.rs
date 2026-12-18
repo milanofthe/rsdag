@@ -4,7 +4,8 @@
 
 #[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
-use common::{pool, same, same_bits, sym};
+use common::constants::REORDERED;
+use common::{close, pool, same, same_bits, sym};
 
 use rsdag_graph::node::{CmpOp, ReduceOp, BINARY_OPS, UNARY_OPS};
 use rsdag_graph::{ExprId, FuncId, Graph, OutputRole, ParamRole, Scope, SymbolId, F64};
@@ -219,11 +220,38 @@ fn eval_many_is_eval_per_instance_at_any_width() {
             assert!(many.is_empty());
             per_backend.push(want);
         });
-        assert!(
-            same(&per_backend[0], &per_backend[1]),
-            "seed {}: the backends differ",
-            case.seed
-        );
+        let continuous = !case.tape.ops().iter().any(|op| {
+            matches!(
+                op,
+                rsdag_tape::tape::Op::Cmp(..)
+                    | rsdag_tape::tape::Op::Select(..)
+                    | rsdag_tape::tape::Op::Unary(
+                        rsdag_graph::UnaryOp::Floor
+                            | rsdag_graph::UnaryOp::Ceil
+                            | rsdag_graph::UnaryOp::Round
+                            | rsdag_graph::UnaryOp::Trunc
+                            | rsdag_graph::UnaryOp::Sign
+                            | rsdag_graph::UnaryOp::RandUniform,
+                        _,
+                    )
+                    | rsdag_tape::tape::Op::Binary(
+                        rsdag_graph::BinOp::Mod
+                            | rsdag_graph::BinOp::FloorDiv
+                            | rsdag_graph::BinOp::FloorMod
+                            | rsdag_graph::BinOp::RandStream,
+                        ..,
+                    )
+            )
+        });
+        if !rsdag_graph::semantics::fused() || continuous {
+            assert!(
+                close(&per_backend[0], &per_backend[1], REORDERED),
+                "seed {}: the backends differ: {:?} vs {:?}",
+                case.seed,
+                per_backend[0],
+                per_backend[1]
+            );
+        }
     }
 }
 

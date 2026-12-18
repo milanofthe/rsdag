@@ -61,13 +61,28 @@ fn row(name: &str, tape: &Tape, ins: &[f64]) {
     let (mut nw, mut no) = (Vec::new(), Vec::new());
     let t_n = per_call(|| native.eval(ins, &mut nw, &mut no)) * 1e9 / n as f64;
     tape.eval(ins, &mut w, &mut o);
-    let equal = o
+    let bits_equal = o
         .iter()
         .zip(&no)
         .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+    let close = bits_equal
+        || (rsdag_graph::semantics::fused()
+            && o.iter().zip(&no).all(|(&a, &b)| {
+                a.to_bits() == b.to_bits()
+                    || (a.is_nan() && b.is_nan())
+                    || (a.is_finite()
+                        && b.is_finite()
+                        && (a - b).abs() <= 1e-11 * (1.0 + a.abs().max(b.abs())))
+            }));
     println!(
         "{name:<22} {n:>8} ops  interp {t_i:>6.2} ns/op  native {t_n:>6.2} ns/op  compile {t_c:>7.1} ns/op  {}",
-        if equal { "bits equal" } else { "MISMATCH" }
+        if bits_equal {
+            "bits equal"
+        } else if close {
+            "fma close"
+        } else {
+            "MISMATCH"
+        }
     );
 }
 

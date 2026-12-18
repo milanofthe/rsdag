@@ -4,8 +4,9 @@
 
 #[path = "../../rsdag-tape/tests/common/mod.rs"]
 mod common;
+use common::constants::REORDERED;
 use common::{
-    bits, circuit, exp_ln_device, identical, pool, ring_network, same, sym, symbol_of,
+    bits, circuit, close, exp_ln_device, identical, pool, ring_network, same, sym, symbol_of,
     two_port_scope, Circuit,
 };
 
@@ -141,7 +142,7 @@ fn stateful_calls_run_natively_and_share_the_state_layout() {
         for t in [0.0, 0.5, -1.25] {
             tape.eval(&ins(t), &mut w, &mut want);
             native.eval_main(&ins(t), &mut nw, &mut got);
-            assert!(identical(&got, &want), "{n}: native at t = {t}");
+            assert!(close(&got, &want, REORDERED), "{n}: native at t = {t}");
         }
         let s = tape.state_len();
         let mut iw = vec![0.0; tape.work_len()];
@@ -151,7 +152,7 @@ fn stateful_calls_run_natively_and_share_the_state_layout() {
         native.eval_main(&ins(0.75), &mut nw2, &mut got);
         tape.eval(&ins(0.75), &mut w, &mut want);
         assert!(
-            identical(&got, &want),
+            close(&got, &want, REORDERED),
             "{n}: interpreter prolog, native main"
         );
         let mut iw2 = vec![f64::NAN; tape.work_len()];
@@ -218,7 +219,7 @@ fn native_calls_read_their_globals() {
         tape.eval_main(&x, &mut w1, &mut o1);
         native.eval_prolog(&x, &mut w2);
         native.eval_main(&x, &mut w2, &mut o2);
-        assert_eq!(bits(&o1), bits(&o2), "split {split}");
+        assert!(close(&o1, &o2, REORDERED), "split {split}");
     }
 }
 

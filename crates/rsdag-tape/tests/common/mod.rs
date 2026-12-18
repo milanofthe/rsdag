@@ -35,6 +35,22 @@ pub fn same(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| same_bits(x, y))
 }
 
+/// Compare two values across backends: bit-exact when hardware FMA is
+/// inactive (for example under `RSDAG_SSE2=1`), otherwise exact on NaN and
+/// infinities and within `tol * (1 + max(|a|, |b|))` on finite values.
+pub fn close_value(a: f64, b: f64, tol: f64) -> bool {
+    if !rsdag_graph::semantics::fused() {
+        return same_bits(a, b);
+    }
+    same_bits(a, b)
+        || (a.is_finite() && b.is_finite() && (a - b).abs() <= tol * (1.0 + a.abs().max(b.abs())))
+}
+
+/// Element-wise [`close_value`] over equal-length slices.
+pub fn close(a: &[f64], b: &[f64], tol: f64) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| close_value(x, y, tol))
+}
+
 pub fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
 }

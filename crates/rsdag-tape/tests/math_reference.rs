@@ -18,7 +18,7 @@ use rsdag_graph::semantics::{
     EXP_AT_LIMIT, EXP_LIMIT, LN_AT_FLOOR, LN_FLOOR,
 };
 use rsdag_graph::{
-    differentiate, gradient, BigRational, BinOp, Elementary, ExprId, Graph, Node, ReduceOp,
+    differentiate, gradient, BigRational, BinOp, Elementary, ExprId, Field, Graph, Node, ReduceOp,
     SymbolId, UnaryOp, F64,
 };
 use rsdag_tape::eval::eval;
@@ -421,12 +421,37 @@ fn simd_dense_kernels_match_fold_reference() {
     let mut rng = rsdag_synth::Spec::new(3).rng();
     for n in 0..70 {
         let (a, b) = (values(&mut rng, n), values(&mut rng, n));
-        let products: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
-        assert_eq!(
-            dot_slice(&a, &b).to_bits(),
-            reduce_slice(ReduceOp::Sum, &products).to_bits(),
-            "dot n={n}"
-        );
+        let got = dot_slice(&a, &b);
+        if !rsdag_graph::semantics::fused() {
+            let products: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
+            assert_eq!(
+                got.to_bits(),
+                reduce_slice(ReduceOp::Sum, &products).to_bits(),
+                "dot n={n}"
+            );
+        } else {
+            let mut exact = BigRational::zero();
+            let mut abs_sum = BigRational::zero();
+            for (&x, &y) in a.iter().zip(&b) {
+                let p = BigRational::from_f64(x).unwrap() * BigRational::from_f64(y).unwrap();
+                let ap = if p < BigRational::zero() {
+                    p.neg()
+                } else {
+                    p.clone()
+                };
+                abs_sum += ap;
+                exact += p;
+            }
+            let nu = BigRational::from_i64(n as i64) * BigRational::from_ratio(1, 1 << 53);
+            let bound = (nu.clone() / (BigRational::one() - nu)) * abs_sum;
+            let diff = BigRational::from_f64(got).unwrap() - exact;
+            let err = if diff < BigRational::zero() {
+                diff.neg()
+            } else {
+                diff
+            };
+            assert!(err <= bound, "dot n={n}: got={got:e}");
+        }
     }
     for (m, n) in (0..11)
         .flat_map(|m| (0..13).map(move |n| (m, n)))

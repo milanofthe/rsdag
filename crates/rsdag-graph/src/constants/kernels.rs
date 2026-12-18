@@ -10,9 +10,14 @@ pub const GEMV_ROW_BLOCK: usize = 4;
 
 /// The rows of the left factor that a dense matrix-matrix product takes at
 /// a time, against [`GEMM_COL_BLOCK`] columns of the right factor. This
-/// gives thirty-two independent accumulators and keeps six operand rows in
-/// the near cache. Every entry folds as its dot product does.
+/// gives twelve four-lane accumulators (48 scalar chains) that stay in the
+/// 16 vector registers on x86-64 without spilling.
 pub const GEMM_ROW_BLOCK: usize = 4;
 
-/// See [`GEMM_ROW_BLOCK`]. The kernels are written out for two.
-pub const GEMM_COL_BLOCK: usize = 2;
+/// See [`GEMM_ROW_BLOCK`].
+pub const GEMM_COL_BLOCK: usize = 3;
+
+/// Number of right-factor rows (columns of the right matrix) processed per
+/// outer panel in [`gemm`](crate::semantics::gemm), keeping the active
+/// panel of the right factor in L2 cache for large `n`.
+pub const GEMM_COL_PANEL: usize = 96;

@@ -27,9 +27,12 @@
 //! frame. The code reads the tape's ops, slots and call plan as they are;
 //! the one lowering of its own is a small product kernel, emitted as the
 //! dots of its entries.
-//! Bit-exactness against the interpreter is the invariant: the same IEEE
-//! operation sequence, reductions folded in the reference order, every
-//! transcendental through the same host function.
+//! Hardware FMA is emitted for `MulAdd` and `Dot` when the target provides
+//! it, so native results may differ from the unfused interpreter in the last
+//! bits while preserving domain guards, NaN/Inf semantics, and deterministic
+//! repeatability. Every transcendental runs through the same reference
+//! algorithm or host function. Under `RSDAG_SSE2=1` on x86-64, native code
+//! stays non-FMA and bit-exact against the interpreter.
 
 use rsdag_graph::node::{BinOp, CmpOp, ReduceOp, UnaryOp};
 use rsdag_graph::ExternBundle;
@@ -1266,6 +1269,11 @@ impl NativeTape {
     }
 }
 
+enum FoldedOp {
+    Mem(Base, usize),
+    Const(f64),
+}
+
 struct Emitter<'a, I: Isa> {
     isa: I,
     tape: &'a Tape,
@@ -1620,23 +1628,7 @@ impl<'a, I: Isa> Emitter<'a, I> {
             Op::Sub(a, b) => self.bin2(Arith::Sub, dst, a, b),
             Op::Div(a, b) => self.bin2(Arith::Div, dst, a, b),
             Op::Mul(a, b) => self.bin2(Arith::Mul, dst, a, b),
-            Op::MulAdd(a, b, c) => {
-                let (a, b) = if self.can_fold_operand(a) && !self.can_fold_operand(b) {
-                    (b, a)
-                } else {
-                    (a, b)
-                };
-                let x = self.get(a);
-                let r = self.fresh_for(dst);
-                self.arith_rm(Arith::Mul, r, x, b);
-                if c == a {
-                    self.release_except(&[r, x]);
-                } else {
-                    self.release_except(&[r]);
-                }
-                self.arith_rm(Arith::Add, r, r, c);
-                self.put(dst, r);
-            }
+            Op::MulAdd(a, b, c) => self.mul_add(dst, a, b, c),
             Op::Neg(a) => self.neg(dst, a),
             Op::Powi(a, n) => match (n, powi_inline(n)) {
                 (-1, _) => {
@@ -2032,26 +2024,128 @@ impl<'a, I: Isa> Emitter<'a, I> {
         self.put(dst, r);
     }
 
-    fn can_fold_operand(&self, slot: u32) -> bool {
+    fn folded_operand(&self, slot: u32) -> Option<FoldedOp> {
         if self.cache_of_slot.contains_key(&slot) {
-            return false;
+            return None;
         }
-        if input_index(slot).is_some() {
-            return self.isa.mem_operands() && I::LANES == 1;
+        if let Some(k) = input_index(slot) {
+            return (self.isa.mem_operands() && I::LANES == 1)
+                .then(|| FoldedOp::Mem(Base::Inputs, Self::slot_off(k)));
         }
         if self.live.death(slot, self.pos, false) != self.pos {
-            return false;
+            return None;
         }
-        if self.const_of_slot.contains_key(&slot) {
-            return self.isa.const_operands();
+        if let Some(&v) = self.const_of_slot.get(&slot) {
+            return self.isa.const_operands().then_some(FoldedOp::Const(v));
         }
-        self.isa.mem_operands()
+        self.isa
+            .mem_operands()
+            .then(|| FoldedOp::Mem(Base::Work, Self::slot_off(slot)))
+    }
+
+    fn reuse_or_fresh(&mut self, dst: u32, candidates: &[(u32, u8)]) -> u8 {
+        let dst_death = self.live.death(dst, self.pos, true);
+        let needs_saved = I::SAVED > 0 && self.next_host_call <= dst_death;
+        for &(slot, reg) in candidates {
+            if input_index(slot).is_some()
+                || self.live.death(slot, self.pos, false) != self.pos
+                || self.reads_left_in_op.contains_key(&slot)
+            {
+                continue;
+            }
+            let i = self.cache_of_reg[reg as usize] as usize;
+            if self.slot_of_cache[i] != Some(slot) || (needs_saved && i >= I::SAVED) {
+                continue;
+            }
+            self.slot_of_cache[i] = None;
+            self.dirty[i] = false;
+            self.cache_of_slot.remove(&slot);
+            self.pinned[i] = true;
+            return reg;
+        }
+        self.fresh_until(dst_death)
+    }
+
+    fn fmadd_with_slot(&mut self, d: u8, x: u8, y: u8, slot: u32, slot_is_addend: bool) {
+        match (self.folded_operand(slot), slot_is_addend) {
+            (Some(FoldedOp::Mem(base, off)), true) => {
+                self.isa.fmadd_add_mem(d, x, y, base, off);
+                self.read_one(slot);
+            }
+            (Some(FoldedOp::Const(v)), true) => {
+                self.isa.fmadd_add_const(d, x, y, v);
+                self.read_one(slot);
+            }
+            (Some(FoldedOp::Mem(base, off)), false) => {
+                self.isa.fmadd_mem(d, x, base, off, y);
+                self.read_one(slot);
+            }
+            (Some(FoldedOp::Const(v)), false) => {
+                self.isa.fmadd_const(d, x, v, y);
+                self.read_one(slot);
+            }
+            (None, true) => {
+                let z = self.get(slot);
+                self.isa.fmadd(d, x, y, z);
+            }
+            (None, false) => {
+                let b = self.get(slot);
+                self.isa.fmadd(d, x, b, y);
+            }
+        }
+    }
+
+    fn mul_add(&mut self, dst: u32, a: u32, b: u32, c: u32) {
+        if !self.isa.has_fma() {
+            let (a, b) = if self.folded_operand(a).is_some() && self.folded_operand(b).is_none() {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            let x = self.get(a);
+            let r = self.fresh_for(dst);
+            self.arith_rm(Arith::Mul, r, x, b);
+            if c == a {
+                self.release_except(&[r, x]);
+            } else {
+                self.release_except(&[r]);
+            }
+            self.arith_rm(Arith::Add, r, r, c);
+            self.put(dst, r);
+            return;
+        }
+        let fold_c = c != a && c != b && self.folded_operand(c).is_some();
+        let r = if fold_c {
+            let (x, y) = (self.get(a), self.get(b));
+            let r = self.reuse_or_fresh(dst, &[(a, x), (b, y)]);
+            self.fmadd_with_slot(r, x, y, c, true);
+            r
+        } else {
+            let (a, b) = if self.folded_operand(a).is_some() && self.folded_operand(b).is_none() {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            let fold_b = b != a && b != c && self.folded_operand(b).is_some();
+            if fold_b {
+                let (x, z) = (self.get(a), self.get(c));
+                let r = self.reuse_or_fresh(dst, &[(c, z), (a, x)]);
+                self.fmadd_with_slot(r, x, z, b, false);
+                r
+            } else {
+                let (x, y, z) = (self.get(a), self.get(b), self.get(c));
+                let r = self.reuse_or_fresh(dst, &[(c, z), (a, x), (b, y)]);
+                self.isa.fmadd(r, x, y, z);
+                r
+            }
+        };
+        self.put(dst, r);
     }
 
     fn bin2(&mut self, op: Arith, dst: u32, a: u32, b: u32) {
         let (a, b) = if matches!(op, Arith::Add | Arith::Mul)
-            && self.can_fold_operand(a)
-            && !self.can_fold_operand(b)
+            && self.folded_operand(a).is_some()
+            && self.folded_operand(b).is_none()
         {
             (b, a)
         } else {
@@ -2064,31 +2158,20 @@ impl<'a, I: Isa> Emitter<'a, I> {
     }
 
     fn arith_rm(&mut self, op: Arith, d: u8, a: u8, slot: u32) {
-        if !self.cache_of_slot.contains_key(&slot) {
-            if let Some(k) = input_index(slot) {
-                if self.isa.mem_operands() && I::LANES == 1 {
-                    self.isa
-                        .arith_mem(op, d, a, Base::Inputs, Self::slot_off(k));
-                    self.read_one(slot);
-                    return;
-                }
-            } else if self.live.death(slot, self.pos, false) == self.pos {
-                if let Some(&v) = self.const_of_slot.get(&slot) {
-                    if self.isa.const_operands() {
-                        self.isa.arith_const(op, d, a, v);
-                        self.read_one(slot);
-                        return;
-                    }
-                } else if self.isa.mem_operands() {
-                    self.isa
-                        .arith_mem(op, d, a, Base::Work, Self::slot_off(slot));
-                    self.read_one(slot);
-                    return;
-                }
+        match self.folded_operand(slot) {
+            Some(FoldedOp::Mem(base, off)) => {
+                self.isa.arith_mem(op, d, a, base, off);
+                self.read_one(slot);
+            }
+            Some(FoldedOp::Const(v)) => {
+                self.isa.arith_const(op, d, a, v);
+                self.read_one(slot);
+            }
+            None => {
+                let b = self.get(slot);
+                self.isa.arith(op, d, a, b);
             }
         }
-        let b = self.get(slot);
-        self.isa.arith(op, d, a, b);
     }
 
     fn unary(&mut self, dst: u32, uop: UnaryOp, a: u32) {
@@ -2177,46 +2260,112 @@ impl<'a, I: Isa> Emitter<'a, I> {
         }
     }
 
+    fn init_term(&mut self, op: Arith, a: &[u32], b: Option<&[u32]>, k: usize) -> u8 {
+        match b {
+            None => {
+                let x = self.get(a[k]);
+                let acc = self.fresh();
+                self.isa.mov(acc, x);
+                acc
+            }
+            Some(bb) => {
+                let (ak, bk) = if self.folded_operand(a[k]).is_some()
+                    && self.folded_operand(bb[k]).is_none()
+                {
+                    (bb[k], a[k])
+                } else {
+                    (a[k], bb[k])
+                };
+                let x = self.get(ak);
+                let acc = self.fresh();
+                self.arith_rm(Arith::Mul, acc, x, bk);
+                let _ = op;
+                acc
+            }
+        }
+    }
+
     // https://github.com/milanofthe/rsdag/issues/240
     fn fold(&mut self, op: Arith, ident: f64, a: &[u32], b: Option<&[u32]>) -> u8 {
         let n = a.len();
         let ch = n / FOLD_LANES;
-        let mut s = if ch == 0 {
+        if self.isa.has_fma() && n > 0 {
+            if ch == 0 {
+                let s = self.init_term(op, a, b, 0);
+                self.release_except(&[s]);
+                for k in 1..n {
+                    self.term(op, s, a, b, k);
+                    self.release_except(&[s]);
+                }
+                return s;
+            }
+            let mut acc = [0u8; FOLD_LANES];
+            for k in 0..FOLD_LANES {
+                acc[k] = self.init_term(op, a, b, k);
+                self.release_except(&acc[..=k]);
+            }
+            for c in 1..ch {
+                for (k, &ak) in acc.iter().enumerate() {
+                    self.term(op, ak, a, b, FOLD_LANES * c + k);
+                    self.release_except(&acc);
+                }
+            }
+            for k in ch * FOLD_LANES..n {
+                let lane = k - ch * FOLD_LANES;
+                self.term(op, acc[lane], a, b, k);
+                self.release_except(&acc);
+            }
+            let [a0, a1, a2, a3] = acc;
+            self.isa.arith(op, a0, a0, a1);
+            self.isa.arith(op, a2, a2, a3);
+            self.isa.arith(op, a0, a0, a2);
+            self.release_except(&[a0]);
+            return a0;
+        }
+        let s = if ch == 0 {
             self.fconst(ident)
         } else {
             let acc: [u8; FOLD_LANES] = std::array::from_fn(|_| self.fconst(ident));
             for c in 0..ch {
                 for (k, &ak) in acc.iter().enumerate() {
-                    self.term(op, ak, ak, a, b, FOLD_LANES * c + k);
+                    self.term(op, ak, a, b, FOLD_LANES * c + k);
                     self.release_except(&acc);
                 }
             }
             let [a0, a1, a2, a3] = acc;
-            let l = self.fresh();
-            self.isa.arith(op, l, a0, a1);
-            let r = self.fresh();
-            self.isa.arith(op, r, a2, a3);
-            let s = self.fresh();
-            self.isa.arith(op, s, l, r);
-            s
+            self.isa.arith(op, a0, a0, a1);
+            self.isa.arith(op, a2, a2, a3);
+            self.isa.arith(op, a0, a0, a2);
+            self.release_except(&[a0]);
+            a0
         };
         for k in ch * FOLD_LANES..n {
-            let s2 = self.fresh();
-            self.term(op, s2, s, a, b, k);
-            s = s2;
+            self.term(op, s, a, b, k);
             self.release_except(&[s]);
         }
         s
     }
 
-    fn term(&mut self, op: Arith, d: u8, acc: u8, a: &[u32], b: Option<&[u32]>, k: usize) {
+    fn term(&mut self, op: Arith, acc: u8, a: &[u32], b: Option<&[u32]>, k: usize) {
         match b {
-            None => self.arith_rm(op, d, acc, a[k]),
+            None => self.arith_rm(op, acc, acc, a[k]),
             Some(bb) => {
-                let x = self.get(a[k]);
+                let (ak, bk) = if self.folded_operand(a[k]).is_some()
+                    && self.folded_operand(bb[k]).is_none()
+                {
+                    (bb[k], a[k])
+                } else {
+                    (a[k], bb[k])
+                };
+                if self.isa.has_fma() && op == Arith::Add {
+                    let x = self.get(ak);
+                    self.fmadd_with_slot(acc, x, acc, bk, false);
+                    return;
+                }
+                let x = self.get(ak);
                 let p = self.fresh();
-                self.arith_rm(Arith::Mul, p, x, bb[k]);
-                self.isa.arith(op, d, acc, p);
+                self.arith_rm(Arith::Mul, p, x, bk);
+                self.isa.arith(op, acc, acc, p);
             }
         }
     }

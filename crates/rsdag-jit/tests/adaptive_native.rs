@@ -40,6 +40,35 @@ fn drift(rng: &mut Rng, ins: &mut [f64], pure: &[bool], params_too: bool) {
     }
 }
 
+fn matches_episode_main(
+    reference: &Tape,
+    native_ref: &NativeTape,
+    ins: &[f64],
+    iw: &[f64],
+    got: &[f64],
+    native_ready: bool,
+) -> bool {
+    let (mut rw, mut ro) = (Vec::new(), Vec::new());
+    reference.eval(ins, &mut rw, &mut ro);
+    if !rsdag_graph::semantics::fused() || !native_ready {
+        return same(got, &ro);
+    }
+    if same(got, &ro) {
+        return true;
+    }
+    let (mut rnw, mut rno) = (Vec::new(), Vec::new());
+    native_ref.eval(ins, &mut rnw, &mut rno);
+    if same(got, &rno) {
+        return true;
+    }
+    let s = reference.state_len();
+    let mut mix_w = vec![0.0; native_ref.work_len()];
+    mix_w[..s].copy_from_slice(&iw[..s]);
+    let mut mix_o = vec![0.0; native_ref.out_len()];
+    native_ref.eval_main_into(ins, &mut mix_w, &mut mix_o);
+    same(got, &mix_o)
+}
+
 #[test]
 fn every_rung_is_the_interpreter() {
     let mut seen_flip = false;
@@ -56,23 +85,47 @@ fn every_rung_is_the_interpreter() {
         };
         let a = Adaptive::new(tape, policy, Some(rsdag_jit::compiler()));
         let reference = a.tape();
+        let native_ref = NativeTape::compile(reference).expect("native reference");
         let mut rng = Rng::new(seed + 100);
-        let (mut w, mut o, mut rw, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut w, mut o, mut rw, mut ro, mut rnw, mut rno) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut iw = vec![0.0; reference.work_len()];
         for episode in 0..60 {
             drift(&mut rng, &mut ins, &pure, true);
             if episode % 3 == 0 {
                 a.eval(&ins, &mut w, &mut o);
                 reference.eval(&ins, &mut rw, &mut ro);
-                assert!(same(&o, &ro), "seed {seed} episode {episode}: eval");
+                if !rsdag_graph::semantics::fused() || a.native().is_none() {
+                    assert!(same(&o, &ro), "seed {seed} episode {episode}: eval");
+                } else {
+                    native_ref.eval(&ins, &mut rnw, &mut rno);
+                    assert!(
+                        same(&o, &ro) || same(&o, &rno),
+                        "seed {seed} episode {episode}: eval"
+                    );
+                }
                 continue;
             }
             let mut ep = a.eval_prolog(&ins, &mut w);
+            reference.eval_prolog_into(&ins, &mut iw);
             for it in 0..8 {
                 drift(&mut rng, &mut ins, &pure, false);
                 a.eval_main(&mut ep, &ins, &mut w, &mut o);
-                reference.eval(&ins, &mut rw, &mut ro);
                 assert!(
-                    same(&o, &ro),
+                    matches_episode_main(
+                        reference,
+                        &native_ref,
+                        &ins,
+                        &iw,
+                        &o,
+                        a.native().is_some(),
+                    ),
                     "seed {seed} episode {episode} iteration {it}"
                 );
             }
@@ -174,34 +227,59 @@ fn adaptive_and_session_into_match_vec_paths_with_native_code() {
     };
     let a = Adaptive::new(tape, policy, Some(rsdag_jit::compiler()));
     let reference = a.tape();
+    let native_ref = NativeTape::compile(reference).expect("native reference");
     let mut rng = Rng::new(77);
     let mut work = vec![0.0; a.work_len()];
     let mut out = vec![0.0; a.out_len()];
-    let (mut rw, mut ro) = (Vec::new(), Vec::new());
+    let (mut rw, mut ro, mut rnw, mut rno) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut iw = vec![0.0; reference.work_len()];
     let mut session = rsdag_tape::Session::new(&a, ins.clone());
     for episode in 0..30 {
         drift(&mut rng, &mut ins, &pure, true);
         if episode % 3 == 0 {
             a.eval_into(&ins, &mut work, &mut out);
             reference.eval(&ins, &mut rw, &mut ro);
-            assert!(same(&out, &ro), "episode {episode}: eval_into");
+            if !rsdag_graph::semantics::fused() || a.native().is_none() {
+                assert!(same(&out, &ro), "episode {episode}: eval_into");
+            } else {
+                native_ref.eval(&ins, &mut rnw, &mut rno);
+                assert!(
+                    same(&out, &ro) || same(&out, &rno),
+                    "episode {episode}: eval_into"
+                );
+            }
             continue;
         }
         let mut ep = a.eval_prolog_into(&ins, &mut work);
+        reference.eval_prolog_into(&ins, &mut iw);
         session.inputs_mut().copy_from_slice(&ins);
         session.eval_prolog_into(&a);
         for it in 0..6 {
             drift(&mut rng, &mut ins, &pure, false);
             a.eval_main_into(&mut ep, &ins, &mut work, &mut out);
-            reference.eval(&ins, &mut rw, &mut ro);
             assert!(
-                same(&out, &ro),
+                matches_episode_main(
+                    reference,
+                    &native_ref,
+                    &ins,
+                    &iw,
+                    &out,
+                    a.native().is_some(),
+                ),
                 "episode {episode} iter {it}: eval_main_into"
             );
+            let mut sout = vec![0.0; a.out_len()];
             session.inputs_mut().copy_from_slice(&ins);
-            session.eval_into(&a, &mut out);
+            session.eval_into(&a, &mut sout);
             assert!(
-                same(&out, &ro),
+                matches_episode_main(
+                    reference,
+                    &native_ref,
+                    &ins,
+                    &iw,
+                    &sout,
+                    a.native().is_some(),
+                ),
                 "episode {episode} iter {it}: session.eval_into"
             );
         }
