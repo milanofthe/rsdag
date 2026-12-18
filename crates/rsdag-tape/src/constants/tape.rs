@@ -138,3 +138,11 @@ pub(crate) const LANES_MID: usize = 8;
 pub(crate) const LANES_NARROW: usize = 4;
 /// See [`LANES_WIDE`].
 pub(crate) const LANES_PAIR: usize = 2;
+
+/// Maximum byte size of a flat interpreter instruction (`Code`, `u8` subcode,
+/// and four `u32` fields).
+pub(crate) const INS_MAX_BYTES: usize = 20;
+
+/// Operand count of the inlined three-operand sum and product opcodes (`Sum3`
+/// and `Prod3`) in the flat interpreter stream.
+pub(crate) const TRIPLE_ARITY: u32 = 3;

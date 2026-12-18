@@ -46,7 +46,7 @@ use crate::constants::{
     CODE_ALIGN_BYTES, FLOAT_REG_NUMBERS, HOST_GATHER_MIN_ARGS, KERNEL_OPERANDS_A_XB_ACCUMULATOR,
     LANE_HOST_CALL_VALUES, MAX_LANES,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::constants::{FORCED_LANES_SCALAR_COST, LANE_HOST_CALL_COST_OPS, LANE_MOVE_COST_OPS};
 use crate::host;
 use crate::ops::{inline_product, minmax_inline, powi_inline, routine, Liveness, Trig};
@@ -62,7 +62,7 @@ use crate::isa::{Arg, Arith, Base, IArg, Isa, Round};
 use crate::{Batch, JitError, Lanes, Options};
 
 #[cfg(target_arch = "aarch64")]
-type Arch = crate::aarch64::A64;
+type Arch = crate::aarch64::A64<1>;
 #[cfg(target_arch = "x86_64")]
 type Arch = crate::x86_64::X64<1>;
 
@@ -323,7 +323,7 @@ fn can_run_in_lanes(tape: &Tape) -> bool {
     })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn lane_profile<A: Isa>(tape: &Tape) -> [(usize, usize); 2] {
     let split = tape.prolog_len();
     let lanes = A::LANES;
@@ -341,7 +341,7 @@ fn lane_profile<A: Isa>(tape: &Tape) -> [(usize, usize); 2] {
     phase_ops_and_host_calls
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn lane_costs_from(
     lanes: usize,
     phase_ops_and_host_calls: [(usize, usize); 2],
@@ -379,9 +379,8 @@ impl LaneSet {
         if opts.lanes == Lanes::Never || !can_run_in_lanes(tape) {
             return 1;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            use crate::x86_64::X64;
             let (n, split, sl) = (tape.n_ops(), tape.prolog_len(), tape.state_len());
             let read_counts = [tape.reads(0..split).len(), tape.reads(split..n).len()];
             let check = |w: usize, prof: [(usize, usize); 2]| -> bool {
@@ -397,13 +396,24 @@ impl LaneSet {
                     (0..PHASES).any(|k| block[k] < w * scalar[k])
                 }
             };
-            if crate::x86_64::features().avx2
-                && check(MAX_LANES, lane_profile::<X64<MAX_LANES>>(tape))
+            #[cfg(target_arch = "x86_64")]
             {
-                return MAX_LANES;
+                use crate::x86_64::X64;
+                if crate::x86_64::features().avx2
+                    && check(MAX_LANES, lane_profile::<X64<MAX_LANES>>(tape))
+                {
+                    return MAX_LANES;
+                }
+                if check(2, lane_profile::<X64<2>>(tape)) {
+                    return 2;
+                }
             }
-            if check(2, lane_profile::<X64<2>>(tape)) {
-                return 2;
+            #[cfg(target_arch = "aarch64")]
+            {
+                use crate::aarch64::A64;
+                if check(2, lane_profile::<A64<2>>(tape)) {
+                    return 2;
+                }
             }
         }
         let _ = (tape, opts, n_out, whole_only);
@@ -414,14 +424,13 @@ impl LaneSet {
         if opts.lanes == Lanes::Never || !can_run_in_lanes(tape) {
             return LaneSet::empty();
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = (tape, opts, n_out, whole_only);
             LaneSet::empty()
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            use crate::x86_64::X64;
             let mut scalar = [FORCED_LANES_SCALAR_COST; PHASES];
             let mut lanes_widest_first: Vec<LaneCode> = Vec::new();
             let (n, split, sl) = (tape.n_ops(), tape.prolog_len(), tape.state_len());
@@ -462,14 +471,25 @@ impl LaneSet {
                         }
                     }
                 };
-            if crate::x86_64::features().avx2 {
-                try_width(MAX_LANES, lane_profile::<X64<MAX_LANES>>(tape), |t, o| {
-                    NativeTape::compile_isa::<X64<MAX_LANES>>(t, o, &[], 0, false)
+            #[cfg(target_arch = "x86_64")]
+            {
+                use crate::x86_64::X64;
+                if crate::x86_64::features().avx2 {
+                    try_width(MAX_LANES, lane_profile::<X64<MAX_LANES>>(tape), |t, o| {
+                        NativeTape::compile_isa::<X64<MAX_LANES>>(t, o, &[], 0, false)
+                    });
+                }
+                try_width(2, lane_profile::<X64<2>>(tape), |t, o| {
+                    NativeTape::compile_isa::<X64<2>>(t, o, &[], 0, false)
                 });
             }
-            try_width(2, lane_profile::<X64<2>>(tape), |t, o| {
-                NativeTape::compile_isa::<X64<2>>(t, o, &[], 0, false)
-            });
+            #[cfg(target_arch = "aarch64")]
+            {
+                use crate::aarch64::A64;
+                try_width(2, lane_profile::<A64<2>>(tape), |t, o| {
+                    NativeTape::compile_isa::<A64<2>>(t, o, &[], 0, false)
+                });
+            }
             debug_assert!(lanes_widest_first
                 .windows(2)
                 .all(|w| w[0].tape.lanes > w[1].tape.lanes));
@@ -2802,9 +2822,14 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn lane_code_stays_in_its_work_array() {
+        #[cfg(target_arch = "x86_64")]
+        type TwoLanes = X64<2>;
+        #[cfg(target_arch = "aarch64")]
+        type TwoLanes = crate::aarch64::A64<2>;
+
         let mut g: Graph<F64> = Graph::new();
         let x = g.sym("x");
         let Node::Symbol(s) = *g.node(x) else {
@@ -2812,7 +2837,7 @@ mod tests {
         };
         let roots = [g.floor(x)];
         let t = Tape::compile(&g, &roots, &[s], &rsdag_tape::Cache::new());
-        let code = NativeTape::compile_isa::<X64<2>>(&t, &Options::default(), &[], 0, false)
+        let code = NativeTape::compile_isa::<TwoLanes>(&t, &Options::default(), &[], 0, false)
             .expect("lanes");
         let total = code.layout.total;
         let mark = f64::from_bits(0x7FF8_0000_DEAD_BEEF);
@@ -2839,6 +2864,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn exp_and_ln_inline_are_the_reference_bit_for_bit() {
-        check::<crate::aarch64::A64>();
+        check::<crate::aarch64::A64<1>>();
+        check::<crate::aarch64::A64<2>>();
     }
 }

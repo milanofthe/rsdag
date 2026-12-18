@@ -177,7 +177,8 @@ pub enum Operand<'a> {
     Slots(&'a [u32]),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Code {
     Const,
     Add,
@@ -186,12 +187,37 @@ enum Code {
     Sub,
     Div,
     Neg,
+    Square,
+    Recip,
     Powi,
-    Unary(UnaryOp),
-    Binary(BinOp),
-    Cmp(CmpOp),
+    Exp,
+    Ln,
+    Sqrt,
+    Abs,
+    Sin,
+    Cos,
+    Tanh,
+    Floor,
+    Ceil,
+    Trunc,
+    Sign,
+    UnaryCold,
+    Binary,
+    CmpGt,
+    CmpGe,
+    CmpLt,
+    CmpLe,
+    CmpEq,
+    CmpNe,
     Select,
-    Reduce(ReduceOp),
+    Min2,
+    Max2,
+    Sum3,
+    Prod3,
+    ReduceSum,
+    ReduceProduct,
+    ReduceMin,
+    ReduceMax,
     Dot,
     Kernel,
 }
@@ -199,13 +225,125 @@ enum Code {
 #[derive(Clone, Copy, Debug)]
 struct Ins {
     code: Code,
+    sub: u8,
     a: u32,
     b: u32,
     c: u32,
     d: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<Ins>() <= crate::constants::INS_MAX_BYTES);
 const _: () = assert!(std::mem::size_of::<Ins>() < std::mem::size_of::<Op>());
+const _: () = assert!(rsdag_graph::node::UNARY_OPS.len() <= u8::MAX as usize);
+const _: () = assert!(rsdag_graph::node::BINARY_OPS.len() <= u8::MAX as usize);
+
+#[cold]
+#[inline(never)]
+fn eval_unary_cold(code: u8, x: f64) -> f64 {
+    rsdag_graph::semantics::unary_f64(UnaryOp::from_code(u32::from(code)), x)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_binary_cold(code: u8, x: f64, y: f64) -> f64 {
+    rsdag_graph::semantics::binary_f64(BinOp::from_code(u32::from(code)), x, y)
+}
+
+#[inline(never)]
+fn eval_exp_scalar(x: f64) -> f64 {
+    rsdag_graph::semantics::exp_guarded(x)
+}
+
+#[inline(never)]
+fn eval_ln_scalar(x: f64) -> f64 {
+    rsdag_graph::semantics::ln_guarded(x)
+}
+
+#[inline(always)]
+unsafe fn lane_ptr<const B: usize>(slots: *mut f64, inputs: *const f64, k: u32) -> *const [f64; B] {
+    let base = if (k as i32) < 0 {
+        inputs
+    } else {
+        slots as *const f64
+    };
+    let idx = (k & !INPUT) as usize;
+    unsafe { base.add(idx * B).cast() }
+}
+
+#[inline(always)]
+unsafe fn eval_gathered_lanes<const B: usize, L: LiveLanes>(
+    ks: &[u32],
+    slots: *mut f64,
+    inputs: *const f64,
+    scratch: *mut f64,
+    live: L,
+    mut f: impl FnMut(&[f64]) -> f64,
+) -> [f64; B] {
+    live_lanes::<B, L>(live, |l| {
+        for (idx, &k) in ks.iter().enumerate() {
+            unsafe { *scratch.add(idx) = (*lane_ptr::<B>(slots, inputs, k))[l] };
+        }
+        f(unsafe { std::slice::from_raw_parts(scratch, ks.len()) })
+    })
+}
+
+#[inline(always)]
+unsafe fn eval_reduce_lanes<const B: usize, L: LiveLanes>(
+    op: ReduceOp,
+    ks: &[u32],
+    slots: *mut f64,
+    inputs: *const f64,
+    scratch: *mut f64,
+    live: L,
+) -> [f64; B] {
+    unsafe {
+        eval_gathered_lanes::<B, L>(ks, slots, inputs, scratch, live, |vals| {
+            rsdag_graph::semantics::reduce_slice(op, vals)
+        })
+    }
+}
+
+#[inline(always)]
+unsafe fn eval_dot_lanes<const B: usize, L: LiveLanes>(
+    ks: &[u32],
+    n: usize,
+    slots: *mut f64,
+    inputs: *const f64,
+    scratch: *mut f64,
+    live: L,
+) -> [f64; B] {
+    unsafe {
+        eval_gathered_lanes::<B, L>(ks, slots, inputs, scratch, live, |vals| {
+            let (a, b) = vals.split_at(n);
+            rsdag_graph::semantics::dot_slice(a, b)
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_powi_lanes<const B: usize>(mut base: [f64; B], n: i32) -> [f64; B] {
+    let mut e = n.unsigned_abs();
+    let mut acc: Option<[f64; B]> = None;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = Some(match acc {
+                None => base,
+                Some(a) => std::array::from_fn(|l| a[l] * base[l]),
+            });
+        }
+        e >>= 1;
+        if e > 0 {
+            base = std::array::from_fn(|l| base[l] * base[l]);
+        }
+    }
+    let r = acc.unwrap_or([1.0; B]);
+    if n < 0 {
+        std::array::from_fn(|l| 1.0 / r[l])
+    } else {
+        r
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Interp {
@@ -243,44 +381,140 @@ impl Interp {
             .enumerate()
             .map(|(i, (op, &d))| {
                 checking_main_phase.set(i >= prolog_ops);
-                let ins = |code, a, b, c| Ins { code, a, b, c, d };
+                let ins = |code, sub, a, b, c| Ins {
+                    code,
+                    sub,
+                    a,
+                    b,
+                    c,
+                    d,
+                };
                 let x = match *op {
                     Op::Const(v) => {
                         let bits = v.to_bits();
-                        ins(Code::Const, bits as u32, (bits >> u32::BITS) as u32, 0)
+                        ins(Code::Const, 0, bits as u32, (bits >> u32::BITS) as u32, 0)
                     }
-                    Op::Add(a, b) => ins(Code::Add, a, b, 0),
-                    Op::Mul(a, b) => ins(Code::Mul, a, b, 0),
-                    Op::MulAdd(a, b, c) => ins(Code::MulAdd, a, b, c),
-                    Op::Sub(a, b) => ins(Code::Sub, a, b, 0),
-                    Op::Div(a, b) => ins(Code::Div, a, b, 0),
-                    Op::Neg(a) => ins(Code::Neg, a, 0, 0),
-                    Op::Powi(a, n) => ins(Code::Powi, a, n as u32, 0),
-                    Op::Unary(u, a) => ins(Code::Unary(u), a, 0, 0),
-                    Op::Binary(f, a, b) => ins(Code::Binary(f), a, b, 0),
-                    Op::Cmp(f, a, b) => ins(Code::Cmp(f), a, b, 0),
-                    Op::Select(c, t, e) => ins(Code::Select, c, t, e),
-                    Op::Reduce(r, s, l) => ins(Code::Reduce(r), s, l, 0),
-                    Op::Dot(s, l) => ins(Code::Dot, s, l, 0),
+                    Op::Add(a, b) => ins(Code::Add, 0, a, b, 0),
+                    Op::Mul(a, b) => ins(Code::Mul, 0, a, b, 0),
+                    Op::MulAdd(a, b, c) => ins(Code::MulAdd, 0, a, b, c),
+                    Op::Sub(a, b) => ins(Code::Sub, 0, a, b, 0),
+                    Op::Div(a, b) => ins(Code::Div, 0, a, b, 0),
+                    Op::Neg(a) => ins(Code::Neg, 0, a, 0, 0),
+                    Op::Powi(a, 2) => ins(Code::Square, 0, a, 0, 0),
+                    Op::Powi(a, -1) => ins(Code::Recip, 0, a, 0, 0),
+                    Op::Powi(a, n) => ins(Code::Powi, 0, a, n as u32, 0),
+                    Op::Unary(u, a) => {
+                        let (code, sub) = match u {
+                            UnaryOp::Exp => (Code::Exp, 0),
+                            UnaryOp::Ln => (Code::Ln, 0),
+                            UnaryOp::Sqrt => (Code::Sqrt, 0),
+                            UnaryOp::Abs => (Code::Abs, 0),
+                            UnaryOp::Sin => (Code::Sin, 0),
+                            UnaryOp::Cos => (Code::Cos, 0),
+                            UnaryOp::Tanh => (Code::Tanh, 0),
+                            UnaryOp::Floor => (Code::Floor, 0),
+                            UnaryOp::Ceil => (Code::Ceil, 0),
+                            UnaryOp::Trunc => (Code::Trunc, 0),
+                            UnaryOp::Sign => (Code::Sign, 0),
+                            other => (Code::UnaryCold, other.code() as u8),
+                        };
+                        ins(code, sub, a, 0, 0)
+                    }
+                    Op::Binary(f, a, b) => ins(Code::Binary, f.code() as u8, a, b, 0),
+                    Op::Cmp(f, a, b) => {
+                        let code = match f {
+                            CmpOp::Gt => Code::CmpGt,
+                            CmpOp::Ge => Code::CmpGe,
+                            CmpOp::Lt => Code::CmpLt,
+                            CmpOp::Le => Code::CmpLe,
+                            CmpOp::Eq => Code::CmpEq,
+                            CmpOp::Ne => Code::CmpNe,
+                        };
+                        ins(code, 0, a, b, 0)
+                    }
+                    Op::Select(c, t, e) => ins(Code::Select, 0, c, t, e),
+                    Op::Reduce(ReduceOp::Min, s, 2) => {
+                        let pair = &pool[s as usize..s as usize + 2];
+                        ins(Code::Min2, 0, pair[0], pair[1], 0)
+                    }
+                    Op::Reduce(ReduceOp::Max, s, 2) => {
+                        let pair = &pool[s as usize..s as usize + 2];
+                        ins(Code::Max2, 0, pair[0], pair[1], 0)
+                    }
+                    Op::Reduce(ReduceOp::Sum, s, crate::constants::TRIPLE_ARITY) => {
+                        let tri =
+                            &pool[s as usize..s as usize + crate::constants::TRIPLE_ARITY as usize];
+                        ins(Code::Sum3, 0, tri[0], tri[1], tri[2])
+                    }
+                    Op::Reduce(ReduceOp::Product, s, crate::constants::TRIPLE_ARITY) => {
+                        let tri =
+                            &pool[s as usize..s as usize + crate::constants::TRIPLE_ARITY as usize];
+                        ins(Code::Prod3, 0, tri[0], tri[1], tri[2])
+                    }
+                    Op::Reduce(r, s, l) => {
+                        let code = match r {
+                            ReduceOp::Sum => Code::ReduceSum,
+                            ReduceOp::Product => Code::ReduceProduct,
+                            ReduceOp::Min => Code::ReduceMin,
+                            ReduceOp::Max => Code::ReduceMax,
+                        };
+                        ins(code, 0, s, l, 0)
+                    }
+                    Op::Dot(s, l) => ins(Code::Dot, 0, s, l, 0),
                     _ => {
                         has_kernel = true;
-                        return ins(Code::Kernel, 0, 0, 0);
+                        return ins(Code::Kernel, 0, 0, 0, 0);
                     }
                 };
                 assert!((d as usize) < n_work, "destination past the slots");
                 match x.code {
-                    Code::Const => {}
-                    Code::Reduce(_) => pool[x.a as usize..(x.a + x.b) as usize]
-                        .iter()
-                        .for_each(|&k| check_in_bounds(k)),
-                    Code::Dot => pool[x.a as usize..(x.a + 2 * x.b) as usize]
-                        .iter()
-                        .for_each(|&k| check_in_bounds(k)),
-                    Code::Neg | Code::Powi | Code::Unary(_) => check_in_bounds(x.a),
-                    Code::MulAdd | Code::Select => {
-                        [x.a, x.b, x.c].into_iter().for_each(&mut check_in_bounds)
+                    Code::Const | Code::Kernel => {}
+                    Code::ReduceSum | Code::ReduceProduct | Code::ReduceMin | Code::ReduceMax => {
+                        pool[x.a as usize..(x.a + x.b) as usize]
+                            .iter()
+                            .copied()
+                            .for_each(&mut check_in_bounds);
                     }
-                    _ => [x.a, x.b].into_iter().for_each(&mut check_in_bounds),
+                    Code::Dot => {
+                        pool[x.a as usize..(x.a + 2 * x.b) as usize]
+                            .iter()
+                            .copied()
+                            .for_each(&mut check_in_bounds);
+                    }
+                    Code::Neg
+                    | Code::Square
+                    | Code::Recip
+                    | Code::Powi
+                    | Code::Exp
+                    | Code::Ln
+                    | Code::Sqrt
+                    | Code::Abs
+                    | Code::Sin
+                    | Code::Cos
+                    | Code::Tanh
+                    | Code::Floor
+                    | Code::Ceil
+                    | Code::Trunc
+                    | Code::Sign
+                    | Code::UnaryCold => check_in_bounds(x.a),
+                    Code::MulAdd | Code::Select | Code::Sum3 | Code::Prod3 => {
+                        [x.a, x.b, x.c].into_iter().for_each(&mut check_in_bounds);
+                    }
+                    Code::Add
+                    | Code::Mul
+                    | Code::Sub
+                    | Code::Div
+                    | Code::Binary
+                    | Code::CmpGt
+                    | Code::CmpGe
+                    | Code::CmpLt
+                    | Code::CmpLe
+                    | Code::CmpEq
+                    | Code::CmpNe
+                    | Code::Min2
+                    | Code::Max2 => {
+                        [x.a, x.b].into_iter().for_each(&mut check_in_bounds);
+                    }
                 }
                 x
             })
@@ -1347,26 +1581,27 @@ impl Tape {
         sink: &mut S,
         live: L,
     ) -> usize {
-        use rsdag_graph::semantics::{
-            binary_f64, dot_slice, reduce_slice, unary_f64, unary_is_arithmetic,
-        };
+        use rsdag_graph::semantics::{exp_guarded, ln_guarded};
         use std::array::from_fn;
+        assert!(scratch.len() >= self.max_args, "scratch buffer too short");
         // SAFETY: `Interp::new` checked every operand against the slots and
         // `inputs_read_len`.
-        let at = |k: u32| -> *const [f64; B] {
-            match k & INPUT != 0 {
-                true => unsafe { inputs.add((k & !INPUT) as usize * B) }.cast(),
-                false => unsafe { slots.add(k as usize * B) }.cast(),
-            }
+        let get = |k: u32| unsafe { *lane_ptr::<B>(slots, inputs, k) };
+        let list = |start: u32, len: u32| unsafe {
+            self.arg_pool
+                .get_unchecked(start as usize..(start + len) as usize)
         };
-        let get = |k: u32| unsafe { *at(k) };
-        let list = |start: u32, len: u32| &self.arg_pool[start as usize..(start + len) as usize];
+        let flag = |cond: bool| if cond { 1.0 } else { 0.0 };
+        let scratch_ptr = scratch.as_mut_ptr();
         let (start, end) = (ops.start, ops.end);
-        for (j, x) in self.interp.ins[start..end].iter().enumerate() {
+        for x in &self.interp.ins[start..end] {
             let v: [f64; B] = match x.code {
-                Code::Kernel => return start + j,
+                Code::Kernel => {
+                    return unsafe { (x as *const Ins).offset_from(self.interp.ins.as_ptr()) }
+                        as usize;
+                }
                 Code::Const => {
-                    let bits = u64::from(x.a) | u64::from(x.b) << u32::BITS;
+                    let bits = u64::from(x.a) | (u64::from(x.b) << u32::BITS);
                     [f64::from_bits(bits); B]
                 }
                 Code::Add => {
@@ -1390,41 +1625,45 @@ impl Tape {
                     from_fn(|l| a[l] / b[l])
                 }
                 Code::Neg => get(x.a).map(|a| -a),
-                Code::Powi => {
-                    let n = x.b as i32;
-                    let mut e = n.unsigned_abs();
-                    let mut base = get(x.a);
-                    let mut acc: Option<[f64; B]> = None;
-                    while e > 0 {
-                        if e & 1 == 1 {
-                            acc = Some(match acc {
-                                None => base,
-                                Some(a) => from_fn(|l| a[l] * base[l]),
-                            });
-                        }
-                        e >>= 1;
-                        if e > 0 {
-                            base = from_fn(|l| base[l] * base[l]);
-                        }
-                    }
-                    let r = acc.unwrap_or([1.0; B]);
-                    if n < 0 {
-                        from_fn(|l| 1.0 / r[l])
-                    } else {
-                        r
-                    }
+                Code::Square => {
+                    let a = get(x.a);
+                    from_fn(|l| a[l] * a[l])
                 }
+                Code::Recip => get(x.a).map(|a| 1.0 / a),
+                Code::Powi => eval_powi_lanes(get(x.a), x.b as i32),
                 // https://github.com/milanofthe/rsdag/issues/241
-                Code::Unary(UnaryOp::Exp) => get(x.a).map(|a| unary_f64(UnaryOp::Exp, a)),
-                Code::Unary(UnaryOp::Ln) => get(x.a).map(|a| unary_f64(UnaryOp::Ln, a)),
-                Code::Unary(UnaryOp::Sqrt) => {
-                    get(x.a).map(|a| if a <= 0.0 { 0.0 } else { a.sqrt() })
+                Code::Exp => {
+                    if B == 1 {
+                        get(x.a).map(eval_exp_scalar)
+                    } else {
+                        get(x.a).map(exp_guarded)
+                    }
                 }
-                Code::Unary(UnaryOp::Abs) => get(x.a).map(f64::abs),
-                Code::Unary(UnaryOp::Floor) => get(x.a).map(f64::floor),
-                Code::Unary(UnaryOp::Ceil) => get(x.a).map(f64::ceil),
-                Code::Unary(UnaryOp::Trunc) => get(x.a).map(f64::trunc),
-                Code::Unary(UnaryOp::Sign) => get(x.a).map(|a| {
+                Code::Ln => {
+                    if B == 1 {
+                        get(x.a).map(eval_ln_scalar)
+                    } else {
+                        get(x.a).map(ln_guarded)
+                    }
+                }
+                Code::Sqrt => get(x.a).map(|a| if a <= 0.0 { 0.0 } else { a.sqrt() }),
+                Code::Abs => get(x.a).map(f64::abs),
+                Code::Sin => {
+                    let a = get(x.a);
+                    live_lanes::<B, L>(live, |l| a[l].sin())
+                }
+                Code::Cos => {
+                    let a = get(x.a);
+                    live_lanes::<B, L>(live, |l| a[l].cos())
+                }
+                Code::Tanh => {
+                    let a = get(x.a);
+                    live_lanes::<B, L>(live, |l| a[l].tanh())
+                }
+                Code::Floor => get(x.a).map(f64::floor),
+                Code::Ceil => get(x.a).map(f64::ceil),
+                Code::Trunc => get(x.a).map(f64::trunc),
+                Code::Sign => get(x.a).map(|a| {
                     if a > 0.0 {
                         1.0
                     } else if a < 0.0 {
@@ -1433,28 +1672,39 @@ impl Tape {
                         a
                     }
                 }),
-                Code::Unary(f) if L::ALL || unary_is_arithmetic(f) => {
-                    get(x.a).map(|a| unary_f64(f, a))
-                }
-                Code::Unary(f) => {
+                Code::UnaryCold => {
                     let a = get(x.a);
-                    live_lanes::<B, L>(live, |l| unary_f64(f, a[l]))
+                    let code = x.sub;
+                    live_lanes::<B, L>(live, |l| eval_unary_cold(code, a[l]))
                 }
-                Code::Binary(f) => {
+                Code::Binary => {
                     let (a, b) = (get(x.a), get(x.b));
-                    live_lanes::<B, L>(live, |l| binary_f64(f, a[l], b[l]))
+                    let code = x.sub;
+                    live_lanes::<B, L>(live, |l| eval_binary_cold(code, a[l], b[l]))
                 }
-                Code::Cmp(f) => {
+                Code::CmpGt => {
                     let (a, b) = (get(x.a), get(x.b));
-                    let flag = |cond: bool| if cond { 1.0 } else { 0.0 };
-                    match f {
-                        CmpOp::Gt => from_fn(|l| flag(a[l] > b[l])),
-                        CmpOp::Ge => from_fn(|l| flag(a[l] >= b[l])),
-                        CmpOp::Lt => from_fn(|l| flag(a[l] < b[l])),
-                        CmpOp::Le => from_fn(|l| flag(a[l] <= b[l])),
-                        CmpOp::Eq => from_fn(|l| flag(a[l] == b[l])),
-                        CmpOp::Ne => from_fn(|l| flag(a[l] != b[l])),
-                    }
+                    from_fn(|l| flag(a[l] > b[l]))
+                }
+                Code::CmpGe => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| flag(a[l] >= b[l]))
+                }
+                Code::CmpLt => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| flag(a[l] < b[l]))
+                }
+                Code::CmpLe => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| flag(a[l] <= b[l]))
+                }
+                Code::CmpEq => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| flag(a[l] == b[l]))
+                }
+                Code::CmpNe => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| flag(a[l] != b[l]))
                 }
                 Code::Select => {
                     let (c, t, e) = (get(x.a), get(x.b), get(x.c));
@@ -1468,24 +1718,72 @@ impl Tape {
                         }
                     })
                 }
-                Code::Reduce(f) => {
-                    let ks = list(x.a, x.b);
-                    live_lanes::<B, L>(live, |l| {
-                        for (s, &k) in scratch.iter_mut().zip(ks) {
-                            *s = unsafe { (*at(k))[l] };
-                        }
-                        reduce_slice(f, &scratch[..ks.len()])
-                    })
+                Code::Min2 => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| a[l].min(b[l]))
                 }
-                Code::Dot => {
-                    let (ks, n) = (list(x.a, 2 * x.b), x.b as usize);
-                    live_lanes::<B, L>(live, |l| {
-                        for (s, &k) in scratch.iter_mut().zip(ks) {
-                            *s = unsafe { (*at(k))[l] };
-                        }
-                        dot_slice(&scratch[..n], &scratch[n..2 * n])
-                    })
+                Code::Max2 => {
+                    let (a, b) = (get(x.a), get(x.b));
+                    from_fn(|l| a[l].max(b[l]))
                 }
+                Code::Sum3 => {
+                    let (a, b, c) = (get(x.a), get(x.b), get(x.c));
+                    from_fn(|l| ((0.0 + a[l]) + b[l]) + c[l])
+                }
+                Code::Prod3 => {
+                    let (a, b, c) = (get(x.a), get(x.b), get(x.c));
+                    from_fn(|l| ((1.0 * a[l]) * b[l]) * c[l])
+                }
+                Code::ReduceSum => unsafe {
+                    eval_reduce_lanes::<B, L>(
+                        ReduceOp::Sum,
+                        list(x.a, x.b),
+                        slots,
+                        inputs,
+                        scratch_ptr,
+                        live,
+                    )
+                },
+                Code::ReduceProduct => unsafe {
+                    eval_reduce_lanes::<B, L>(
+                        ReduceOp::Product,
+                        list(x.a, x.b),
+                        slots,
+                        inputs,
+                        scratch_ptr,
+                        live,
+                    )
+                },
+                Code::ReduceMin => unsafe {
+                    eval_reduce_lanes::<B, L>(
+                        ReduceOp::Min,
+                        list(x.a, x.b),
+                        slots,
+                        inputs,
+                        scratch_ptr,
+                        live,
+                    )
+                },
+                Code::ReduceMax => unsafe {
+                    eval_reduce_lanes::<B, L>(
+                        ReduceOp::Max,
+                        list(x.a, x.b),
+                        slots,
+                        inputs,
+                        scratch_ptr,
+                        live,
+                    )
+                },
+                Code::Dot => unsafe {
+                    eval_dot_lanes::<B, L>(
+                        list(x.a, 2 * x.b),
+                        x.b as usize,
+                        slots,
+                        inputs,
+                        scratch_ptr,
+                        live,
+                    )
+                },
             };
             unsafe { *slots.add(x.d as usize * B).cast::<[f64; B]>() = v };
         }
