@@ -16,7 +16,8 @@
 
 mod common;
 use common::constants::{
-    central_round_off, CENTRAL_DIFFERENCE_STEP, RICHARDSON_CENTRAL, TRUNCATION_ESTIMATE_MULTIPLE,
+    central_round_off, CENTRAL_DIFFERENCE_STEP, DIGAMMA_U, LIBM_ELEMENTARY_U, LIBM_GAMMA_U,
+    RICHARDSON_CENTRAL, TRIGAMMA_U, TRUNCATION_ESTIMATE_MULTIPLE,
 };
 use common::reference::reference;
 use common::same_bits;
@@ -25,7 +26,7 @@ use rsdag_tape::Program;
 use std::collections::HashMap;
 
 use rsdag_graph::dot::reachable;
-use rsdag_graph::node::Node;
+use rsdag_graph::node::{Node, UnaryOp};
 use rsdag_graph::BigRational;
 use rsdag_graph::{differentiate, ExprId, Graph, ReduceOp, SymbolId};
 use rsdag_synth::{build_over, Rng, Spec, Vocabulary};
@@ -50,7 +51,16 @@ fn roundings(nodes: &[Node]) -> usize {
         .iter()
         .map(|n| match *n {
             Node::Const(_) | Node::Symbol(_) | Node::Neg(_) | Node::Cmp(..) | Node::Select(..) => 0,
-            Node::Add(..) | Node::Mul(..) | Node::Unary(..) | Node::Binary(..) => 1,
+            Node::Add(..) | Node::Mul(..) => 1,
+            Node::Unary(u, _) => match u {
+                UnaryOp::Abs | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::Sign => 0,
+                UnaryOp::Sqrt => 1,
+                UnaryOp::Lgamma | UnaryOp::Tgamma => LIBM_GAMMA_U,
+                UnaryOp::Digamma => DIGAMMA_U,
+                UnaryOp::Trigamma => TRIGAMMA_U,
+                _ => LIBM_ELEMENTARY_U,
+            },
+            Node::Binary(..) => LIBM_ELEMENTARY_U,
             Node::Pow(_, k) => {
                 let e = k.unsigned_abs();
                 let squarings = e.checked_ilog2().unwrap_or(0) as usize;
