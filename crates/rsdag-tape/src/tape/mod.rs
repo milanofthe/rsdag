@@ -2443,7 +2443,10 @@ impl Tape {
     /// independent regions or gathering the outputs. A batch can always
     /// distribute independent inputs over the pool.
     pub fn may_use_pool(&self) -> bool {
-        self.interp.has_kernel || !self.regions.is_empty() || self.n_outputs() > OUTPUT_BLOCK
+        self.interp.has_kernel
+            || !self.regions.is_empty()
+            || rspool::Work::of(self.n_outputs() as f64, &OUTPUT_GATHER_RATE).time()
+                >= rspool::constants::ASSUMED_SECTION_NS
     }
 
     /// Its stages of independent calls, in op order (see [`Stage`]).
@@ -2457,21 +2460,19 @@ impl Tape {
     }
 }
 
-use crate::constants::OUTPUT_BLOCK;
-
 static INTERPRETED_OP_RATE: rspool::Rate =
     rspool::Rate::new(crate::constants::INTERPRETED_NS_PER_OP);
 static OUTPUT_GATHER_RATE: rspool::Rate = rspool::Rate::new(crate::constants::OUTPUT_NS_PER_VALUE);
 
 /// The program's outputs, the operands `outputs` (slots of `work`, or
-/// tagged inputs), into `out`: in blocks on the installed pool
-/// ([`rspool`]) when there are enough of them (a circuit's
+/// tagged inputs), into `out`: in ranges on the installed pool
+/// ([`rspool`]) when the work is worth splitting (a circuit's
 /// Jacobian entries, gathered from all over the slots), one after the other
 /// otherwise. Native code uses this for outputs that remain in memory.
 #[inline]
 pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f64]) {
     let n = outputs.len().min(out.len());
-    if n <= OUTPUT_BLOCK {
+    if rspool::Work::of(n as f64, &OUTPUT_GATHER_RATE).width(n) < 2 {
         for (o, &k) in out[..n].iter_mut().zip(&outputs[..n]) {
             *o = read(inputs, work, k);
         }
@@ -2483,23 +2484,23 @@ pub fn write_outputs(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f
 #[inline(never)]
 fn write_outputs_parallel(outputs: &[u32], inputs: &[f64], work: &[f64], out: &mut [f64]) {
     let n = outputs.len();
-    let pieces = n.div_ceil(OUTPUT_BLOCK);
-    let dst = Shared::new(out);
-    let piece = |p: usize| {
-        let (lo, hi) = (p * OUTPUT_BLOCK, ((p + 1) * OUTPUT_BLOCK).min(n));
-        // SAFETY: the pieces write disjoint outputs.
-        let slice = unsafe { dst.slice_mut(lo, hi - lo) };
-        for (o, &k) in slice.iter_mut().zip(&outputs[lo..hi]) {
-            *o = read(inputs, work, k);
-        }
-    };
-    rspool::Work::of(n as f64, &OUTPUT_GATHER_RATE).run(pieces, &piece);
+    rspool::chunks_mut(
+        out,
+        1,
+        rspool::Work::of(n as f64, &OUTPUT_GATHER_RATE),
+        |first, slice| {
+            let src = &outputs[first..first + slice.len()];
+            for (o, &k) in slice.iter_mut().zip(src) {
+                *o = read(inputs, work, k);
+            }
+        },
+    );
 }
 
 /// The sums of an [`Op::Sums`] into the slots from `dst` on: entry `j` adds
 /// the operands `terms[counts[j] .. counts[j+1]]` from the left, one after
-/// the other, and is zero where it has none. In blocks of entries on the
-/// installed pool ([`rspool`]) when there are enough of them; an
+/// the other, and is zero where it has none. In ranges of entries on the
+/// installed pool ([`rspool`]) when the work is worth splitting; an
 /// entry is the same sum either way. Every backend computes the entries so.
 ///
 /// # Safety
@@ -2512,20 +2513,15 @@ pub unsafe fn sums(terms: &[u32], counts: &[u32], dst: usize, slots: Shared, inp
         Some(i) => inputs.get(i as usize).copied().unwrap_or(f64::NAN),
         None => unsafe { slots.get(k as usize) },
     };
-    let block = |entries: std::ops::Range<usize>| {
+    let work = rspool::Work::of(terms.len() as f64, &OUTPUT_GATHER_RATE);
+    rspool::ranges(n, work, |entries| {
         for j in entries {
             let mut ks = terms[counts[j] as usize..counts[j + 1] as usize].iter();
             let first = ks.next().map_or(0.0, |&k| value(k));
             let sum = ks.fold(first, |sum, &k| sum + value(k));
             unsafe { slots.set(dst + j, sum) };
         }
-    };
-    let pieces = n.div_ceil(OUTPUT_BLOCK);
-    if pieces <= 1 {
-        return block(0..n);
-    }
-    let piece = |p: usize| block(p * OUTPUT_BLOCK..((p + 1) * OUTPUT_BLOCK).min(n));
-    rspool::Work::of(terms.len() as f64, &OUTPUT_GATHER_RATE).run(pieces, &piece);
+    });
 }
 
 /// The value of an operand: a slot, or an input when tagged (a missing
