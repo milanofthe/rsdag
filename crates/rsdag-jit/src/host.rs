@@ -197,6 +197,7 @@ pub(crate) extern "C" fn h_stage(
     // `layout`; the calls of a stage read nothing another one writes
     // (`rsdag`'s stage planning), their arguments apart.
     hold_panic_past_emitted_frames(|| unsafe {
+        let _s = rsprobe::scope!(TRACE, "stage");
         let (slots, gather, inputs) = layout_regions(l, work, inputs);
         run_stage(calls.len(), |k| calls[k], slots, gather, inputs)
     });

@@ -109,9 +109,6 @@ impl rsdag_tape::Compiler for InterpreterOnACopyOfTheTape {
             tape.specialize(&vec![0; n], &vec![false; n]).into_tape(),
         ))
     }
-    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        rspool::background::submit(job);
-    }
 }
 
 fn select_regions() -> (
@@ -400,4 +397,56 @@ fn specialize_main_guards_and_unpinned_selects() {
         none.tape().eval_main_into(&x, &mut ws, &mut got);
         assert!(same(&got, &want));
     }
+}
+
+#[test]
+fn tape_cost_accounts_for_call_body_ops() {
+    use rsdag_graph::{OutputRole, ParamRole, Scope};
+
+    let mut g: Graph<F64> = Graph::new();
+    let p = g.sym("p");
+    let rsdag_graph::Node::Symbol(ps) = *g.node(p) else {
+        unreachable!()
+    };
+    let mut y = p;
+    for k in 0..16 {
+        let c = g.konst_f64(0.9 + 1e-3 * k as f64);
+        let t = g.sin(y);
+        y = g.mul(c, t);
+    }
+    let mut s = Scope::new(&mut g, "chain");
+    s.param(ps, ParamRole::Free);
+    let f = s.close([(y, OutputRole::Plain)]);
+
+    let n_groups = 12;
+    let xs: Vec<_> = (0..n_groups).map(|k| g.sym(&format!("x{k}"))).collect();
+    let syms: Vec<_> = xs
+        .iter()
+        .map(|&e| match *g.node(e) {
+            rsdag_graph::Node::Symbol(id) => id,
+            _ => unreachable!(),
+        })
+        .collect();
+    let roots: Vec<_> = xs.iter().map(|&x| g.call(f, 0, &[x])).collect();
+    let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
+
+    assert!(
+        tape.bundles().len() == 1,
+        "expected one batched body bundle"
+    );
+    let body = tape.bundles()[0]
+        .body()
+        .expect("compiled function body")
+        .body();
+    let body_ops = body.effective_ops();
+    assert!(body_ops >= 16, "body should not be inlined: {body_ops}");
+    assert!(
+        tape.n_ops() < body_ops,
+        "outer tape should hold a single batched call: {} vs {body_ops}",
+        tape.n_ops()
+    );
+    assert_eq!(tape.effective_ops(), n_groups * body_ops);
+    let expected_ns =
+        tape.effective_ops() as f64 * f64::from(rsdag_tape::constants::INTERPRETED_NS_PER_OP);
+    assert_eq!(tape.cost().time(), expected_ns);
 }

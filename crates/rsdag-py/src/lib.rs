@@ -1614,73 +1614,11 @@ fn emit_into<'py>(
 }
 
 fn effective_ops_split(tape: &Tape) -> (usize, usize, usize) {
-    let split = tape.prolog_len();
-    let prolog = effective_ops_range(tape, 0..split);
-    let main_body = effective_ops_range(tape, split..tape.n_ops());
-    let total = prolog.saturating_add(main_body).max(tape.n_outputs());
+    let prolog = tape.effective_prolog_ops();
+    let main_body = tape.effective_main_ops();
+    let total = tape.effective_ops().max(tape.n_outputs());
     let main = main_body.max(tape.n_outputs());
     (total, prolog, main)
-}
-
-fn effective_ops_range(tape: &Tape, range: std::ops::Range<usize>) -> usize {
-    use rsdag_tape::tape::{Op, NO_STATE};
-    let bundles = tape.bundles();
-    let mut total = 0usize;
-    for op in &tape.ops()[range] {
-        let cost = match *op {
-            Op::Call {
-                bundle,
-                n_groups,
-                state,
-                ..
-            } => {
-                let b = &bundles[bundle as usize];
-                let per = match b.body() {
-                    Some(tb) => {
-                        let body = tb.body();
-                        let start = if state == NO_STATE {
-                            0
-                        } else {
-                            body.prolog_len()
-                        };
-                        effective_ops_range(body, start..body.n_ops()).max(1)
-                    }
-                    None if b.ordered() => 1,
-                    None => rsdag_tape::tape::call_ops(b, op) as usize,
-                };
-                (n_groups as usize).saturating_mul(per)
-            }
-            Op::CallProlog {
-                bundle, n_groups, ..
-            } => {
-                let b = &bundles[bundle as usize];
-                let per = match b.body() {
-                    Some(tb) => {
-                        let body = tb.body();
-                        effective_ops_range(body, 0..body.prolog_len()).max(1)
-                    }
-                    None if b.ordered() => 1,
-                    None => rsdag_tape::tape::call_ops(b, op) as usize,
-                };
-                (n_groups as usize).saturating_mul(per)
-            }
-            Op::Gemv { m, n, .. } => 2usize.saturating_mul(m as usize).saturating_mul(n as usize),
-            Op::Gemm { m, k, n, .. } => 2usize
-                .saturating_mul(m as usize)
-                .saturating_mul(k as usize)
-                .saturating_mul(n as usize),
-            Op::Dot(_, len) => 2usize.saturating_mul(len as usize),
-            Op::Reduce(_, _, len) => len as usize,
-            Op::Sums { counts, n, .. } => {
-                let n = n as usize;
-                let terms = tape.pool(counts, n as u32 + 1)[n] as usize;
-                terms.max(n)
-            }
-            _ => 1,
-        };
-        total = total.saturating_add(cost);
-    }
-    total
 }
 
 fn tape_has_extern(tape: &Tape) -> bool {
@@ -2127,9 +2065,10 @@ impl Program {
             batch: rsdag_jit::Batch::Parallel,
             ..rsdag_jit::Options::default()
         };
-        let c = py
-            .detach(|| rsdag_jit::NativeTape::compile_opts(&self.tape, &opts, &[]))
-            .map_err(|e| PyValueError::new_err(format!("native compile failed: {e:?}")))?;
+        let c = lent(py, || {
+            rsdag_jit::NativeTape::compile_opts(&self.tape, &opts, &[])
+        })?
+        .map_err(|e| PyValueError::new_err(format!("native compile failed: {e:?}")))?;
         let _ = self.native.set(c);
         Ok(())
     }

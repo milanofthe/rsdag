@@ -113,7 +113,7 @@ pub struct NativeTape {
     deferred: Vec<std::ops::Range<usize>>,
     n_out: usize,
     layout: Box<Layout>,
-    n_ops: usize,
+    effective_ops: usize,
     state_len: usize,
     lanes: usize,
     regions: Vec<ChunkRegion>,
@@ -740,7 +740,7 @@ impl RuntimeBundle for NativeBody {
         }
         let work = match self.batch {
             Batch::Always => rspool::Work::ns(f64::INFINITY),
-            _ => rspool::Work::of((n_groups * self.tape.n_ops) as f64, &self.rate),
+            _ => rspool::Work::of((n_groups * self.tape.effective_ops) as f64, &self.rate),
         };
         if self.tape.n_out == 0 {
             self.call_batch_serial(args, n_groups, n_args, out);
@@ -1059,9 +1059,7 @@ impl NativeTape {
             && deferred.is_empty();
         let emitted: Result<Vec<Emitted>, JitError> = {
             let _s = rsprobe::scope!("emit");
-            let node = rsprobe::current();
             rspool::background::map(jobs.len(), |k| {
-                let _node = node.enter();
                 emit_chunk::<A>(
                     tape,
                     jobs[k].clone(),
@@ -1138,7 +1136,7 @@ impl NativeTape {
             deferred,
             n_out,
             layout,
-            n_ops: n,
+            effective_ops: tape.effective_ops(),
             state_len: tape.state_len(),
             lanes,
             regions,
@@ -2578,7 +2576,7 @@ impl rsdag_tape::Program for NativeTape {
         );
     }
     fn cost(&self) -> rspool::Work<'_> {
-        rspool::Work::of(self.n_ops as f64, &NATIVE_REGION_OP_RATE)
+        rspool::Work::of(self.effective_ops as f64, &NATIVE_REGION_OP_RATE)
     }
     fn widest_block(&self) -> usize {
         self.many_widest

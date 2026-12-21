@@ -16,7 +16,7 @@
 //! out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::constants::PERCENT;
 
@@ -79,8 +79,72 @@ pub(crate) enum Outcome {
 
 pub(crate) enum Action<S> {
     None,
-    Trace,
-    Compile(u64, S),
+    Trace(TraceGuard<S>),
+    Compile(CompileGuard<S>, S),
+}
+
+pub(crate) struct TraceGuard<S> {
+    driver: Option<Arc<ChoiceDriver<S>>>,
+}
+
+impl<S> TraceGuard<S> {
+    fn new(driver: Arc<ChoiceDriver<S>>) -> Self {
+        TraceGuard {
+            driver: Some(driver),
+        }
+    }
+
+    pub(crate) fn learn<'t>(
+        mut self,
+        policy: &ChoicePolicy,
+        traces: impl IntoIterator<Item = &'t [u8]>,
+        full: usize,
+        build: impl FnOnce(&[u8], &[bool]) -> (S, usize),
+    ) -> Option<(u64, S)>
+    where
+        S: Clone,
+    {
+        let driver = self.driver.take().expect("trace guard already consumed");
+        driver.learn(policy, traces, full, build)
+    }
+}
+
+impl<S> Drop for TraceGuard<S> {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            driver.cancel_trace();
+        }
+    }
+}
+
+pub(crate) struct CompileGuard<S> {
+    driver: Option<Arc<ChoiceDriver<S>>>,
+    ver: u64,
+}
+
+impl<S> CompileGuard<S> {
+    fn new(driver: Arc<ChoiceDriver<S>>, ver: u64) -> Self {
+        CompileGuard {
+            driver: Some(driver),
+            ver,
+        }
+    }
+
+    pub(crate) fn landed(mut self) -> bool
+    where
+        S: Clone,
+    {
+        let driver = self.driver.take().expect("compile guard already consumed");
+        driver.landed(self.ver)
+    }
+}
+
+impl<S> Drop for CompileGuard<S> {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            driver.cancel_compile();
+        }
+    }
 }
 
 pub(crate) struct ChoiceDriver<S> {
@@ -89,6 +153,22 @@ pub(crate) struct ChoiceDriver<S> {
     has_current: AtomicBool,
     current: RwLock<Option<(u64, S)>>,
     learned: Mutex<Specializer>,
+}
+
+impl<S> ChoiceDriver<S> {
+    fn cancel_trace(&self) {
+        self.learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trace_on_its_way = false;
+    }
+
+    fn cancel_compile(&self) {
+        self.learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .compiling = false;
+    }
 }
 
 impl<S: Clone> ChoiceDriver<S> {
@@ -138,14 +218,14 @@ impl<S: Clone> ChoiceDriver<S> {
             .cool(policy);
     }
 
-    pub(crate) fn landed(&self, ver: u64) -> bool {
+    fn landed(&self, ver: u64) -> bool {
         self.learned
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .landed(ver)
     }
 
-    pub(crate) fn learn<'t>(
+    fn learn<'t>(
         &self,
         policy: &ChoicePolicy,
         traces: impl IntoIterator<Item = &'t [u8]>,
@@ -174,7 +254,7 @@ impl<S: Clone> ChoiceDriver<S> {
     }
 
     pub(crate) fn observe(
-        &self,
+        self: &Arc<Self>,
         policy: &ChoicePolicy,
         outcome: Outcome,
         blocking: bool,
@@ -203,7 +283,7 @@ impl<S: Clone> ChoiceDriver<S> {
                     self.off.store(true, Ordering::Release);
                 }
                 if trace {
-                    Action::Trace
+                    Action::Trace(TraceGuard::new(self.clone()))
                 } else {
                     Action::None
                 }
@@ -219,43 +299,43 @@ impl<S: Clone> ChoiceDriver<S> {
                     return Action::None;
                 }
                 self.compile_due_locked(&mut st, policy, status)
-                    .map_or(Action::None, |(v, s)| Action::Compile(v, s))
+                    .map_or(Action::None, |(g, s)| Action::Compile(g, s))
             }
             Outcome::Full { evals, may_trace } => {
                 st.ran(evals);
                 if may_trace && st.due(policy) {
-                    return Action::Trace;
+                    return Action::Trace(TraceGuard::new(self.clone()));
                 }
                 if !can_compile {
                     return Action::None;
                 }
                 self.compile_due_locked(&mut st, policy, status)
-                    .map_or(Action::None, |(v, s)| Action::Compile(v, s))
+                    .map_or(Action::None, |(g, s)| Action::Compile(g, s))
             }
         }
     }
 
     pub(crate) fn compile_due(
-        &self,
+        self: &Arc<Self>,
         policy: &ChoicePolicy,
         status: impl FnOnce(&S) -> (bool, bool),
-    ) -> Option<(u64, S)> {
+    ) -> Option<(CompileGuard<S>, S)> {
         let mut st = self.learned.lock().unwrap_or_else(|e| e.into_inner());
         self.compile_due_locked(&mut st, policy, status)
     }
 
     fn compile_due_locked(
-        &self,
+        self: &Arc<Self>,
         st: &mut Specializer,
         policy: &ChoicePolicy,
         status: impl FnOnce(&S) -> (bool, bool),
-    ) -> Option<(u64, S)> {
+    ) -> Option<(CompileGuard<S>, S)> {
         st.current()?;
         let (at, spec) = self.current()?;
         let (compiled, serves) = status(&spec);
         let have = compiled.then_some(at);
         let ver = st.compile_due(policy, have, serves)?;
-        Some((ver, spec))
+        Some((CompileGuard::new(self.clone(), ver), spec))
     }
 }
 
