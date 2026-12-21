@@ -450,3 +450,148 @@ fn tape_cost_accounts_for_call_body_ops() {
         tape.effective_ops() as f64 * f64::from(rsdag_tape::constants::INTERPRETED_NS_PER_OP);
     assert_eq!(tape.cost().time(), expected_ns);
 }
+
+struct FailingCompiler;
+
+impl rsdag_tape::Compiler for FailingCompiler {
+    fn compile(&self, _tape: &Tape, _live: &[u32]) -> Option<Box<dyn rsdag_tape::Program>> {
+        None
+    }
+}
+
+#[test]
+fn adaptive_tally_records_expected_levels_and_compile_failure_warns() {
+    use rsprobe::{Context, Level, Tally};
+    use std::sync::Arc;
+
+    let (g, roots, syms) = select_regions();
+    let ok_tally = Tally::default();
+    let ok_ctx = Context::builder()
+        .threshold(Level::TRACE)
+        .sink(ok_tally.clone())
+        .build();
+    let ok_stats = {
+        let _on = ok_ctx.enter();
+        let _root = rsprobe::scope!("adaptive ok");
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
+        let a = Adaptive::new(
+            tape,
+            Policy {
+                kick_after: 2,
+                ..Policy::default()
+            },
+            Some(Arc::new(InterpreterOnACopyOfTheTape)),
+        );
+        rspool::install_lent(common::pool(2), || {
+            let (mut w, mut o) = (Vec::new(), Vec::new());
+            for k in 0..80 {
+                let x = 0.01 * (k % 5) as f64;
+                a.eval(&[x], &mut w, &mut o);
+                if k % 16 == 7 {
+                    rspool::background::drain();
+                }
+            }
+            rspool::background::drain();
+        });
+        a.stats()
+    };
+    assert!(ok_stats.native, "background compile landed: {ok_stats:?}");
+    assert_eq!(
+        ok_tally.at(Level::ERROR),
+        0,
+        "unexpected ERROR events: {:?}",
+        ok_tally.sites(Level::ERROR)
+    );
+    assert_eq!(
+        ok_tally.at(Level::WARN),
+        0,
+        "unexpected WARN events: {:?}",
+        ok_tally.sites(Level::WARN)
+    );
+    assert_eq!(
+        ok_tally.at(Level::INFO),
+        0,
+        "unexpected INFO events: {:?}",
+        ok_tally.sites(Level::INFO)
+    );
+    let ok_record = ok_ctx.record();
+    if ok_record.find(&["adaptive ok"]).is_some() {
+        assert!(
+            ok_record.warnings.is_empty(),
+            "warnings: {:?}",
+            ok_record.warnings
+        );
+        let debug_count = ok_tally.at(Level::DEBUG);
+        assert!(
+            (1..=8).contains(&debug_count),
+            "expected bounded DEBUG events, got {debug_count}: {:?}",
+            ok_tally.sites(Level::DEBUG)
+        );
+        assert_eq!(
+            ok_tally.at(Level::TRACE),
+            0,
+            "unexpected TRACE events: {:?}",
+            ok_tally.sites(Level::TRACE)
+        );
+    }
+
+    let fail_tally = Tally::default();
+    let fail_ctx = Context::builder()
+        .threshold(Level::TRACE)
+        .sink(fail_tally.clone())
+        .build();
+    let fail_stats = {
+        let _on = fail_ctx.enter();
+        let _root = rsprobe::scope!("adaptive fail");
+        let tape = Tape::compile(&g, &roots, &syms, &rsdag_tape::Cache::new());
+        let a = Adaptive::new(
+            tape,
+            Policy {
+                kick_after: 1,
+                choices: rsdag_tape::ChoicePolicy {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Policy::default()
+            },
+            Some(Arc::new(FailingCompiler)),
+        );
+        rspool::install_lent(common::pool(2), || {
+            let (mut w, mut o) = (Vec::new(), Vec::new());
+            for _ in 0..4 {
+                a.eval(&[0.25], &mut w, &mut o);
+            }
+            rspool::background::drain();
+        });
+        a.stats()
+    };
+    assert!(!fail_stats.native, "failing compiler must stay interpreted");
+    assert_eq!(
+        fail_tally.at(Level::ERROR),
+        0,
+        "unexpected ERROR events: {:?}",
+        fail_tally.sites(Level::ERROR)
+    );
+    assert_eq!(
+        fail_tally.at(Level::INFO),
+        0,
+        "unexpected INFO events: {:?}",
+        fail_tally.sites(Level::INFO)
+    );
+    assert_eq!(
+        fail_tally.at(Level::DEBUG),
+        0,
+        "unexpected DEBUG events: {:?}",
+        fail_tally.sites(Level::DEBUG)
+    );
+    let fail_record = fail_ctx.record();
+    if fail_record.find(&["adaptive fail"]).is_some() {
+        assert_eq!(
+            fail_tally.at(Level::WARN),
+            1,
+            "expected one WARN event from failed compile: {:?}",
+            fail_tally.sites(Level::WARN)
+        );
+        assert_eq!(fail_record.warnings.len(), 1);
+    }
+}

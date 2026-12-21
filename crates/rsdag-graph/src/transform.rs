@@ -495,6 +495,7 @@ pub fn substitute<K: Field>(
     roots: &[ExprId],
     map: &HashMap<SymbolId, ExprId>,
 ) -> Vec<ExprId> {
+    let _s = rsprobe::scope!(DEBUG, "substitute");
     substitute_in(ctx, roots, map, false)
 }
 

@@ -563,3 +563,141 @@ fn variant_body_runs_natively_in_whole_phase_and_steady_state_prolog_allocates_n
     });
     assert_eq!(main_allocs, 0, "steady-state VariantBody main allocated");
 }
+
+#[test]
+fn native_compile_and_background_jobs_record_scopes_under_caller_context() {
+    use rsprobe::{Context, Level, Tally};
+    use std::sync::Arc;
+
+    let (tape, ins, _) = program(0);
+    let opts = Options {
+        chunk_ops: 64,
+        lanes: Lanes::Always,
+        ..Options::default()
+    };
+
+    let direct_tally = Tally::default();
+    let direct_ctx = Context::builder()
+        .threshold(Level::DEBUG)
+        .sink(direct_tally.clone())
+        .build();
+    let widest_block = {
+        let _on = direct_ctx.enter();
+        let _root = rsprobe::scope!("direct jit");
+        rspool::install_lent(variants::common::pool(4), || {
+            let native = NativeTape::compile_opts(&tape, &opts, &[]).expect("native");
+            let n = 4;
+            let many: Vec<f64> = (0..n).flat_map(|_| ins.iter().copied()).collect();
+            let mut work = vec![0.0; native.work_len()];
+            let mut outs = vec![0.0; n * native.out_len()];
+            native.eval_many_chunk(&many, ins.len(), &mut work, &mut outs);
+            native.widest_block()
+        })
+    };
+    assert_eq!(direct_tally.at(Level::WARN), 0);
+    assert_eq!(direct_tally.at(Level::ERROR), 0);
+    let direct = direct_ctx.record();
+    if direct.find(&["direct jit"]).is_some() {
+        assert!(
+            direct.threads >= 2,
+            "direct parallel emit should run across pool workers: threads={}",
+            direct.threads
+        );
+        let native_id = direct
+            .find(&["direct jit", "native"])
+            .expect("native scope under direct jit");
+        let native_node = &direct.nodes[native_id as usize];
+        assert!(native_node.get("ops") > 0);
+        assert!(
+            native_node.get("chunks") >= 2,
+            "expected multi-chunk compile: chunks={}",
+            native_node.get("chunks")
+        );
+        assert!(native_node.get("code bytes") > 0);
+        assert!(direct.find(&["direct jit", "native", "bundles"]).is_some());
+        let emit_id = direct
+            .find(&["direct jit", "native", "emit"])
+            .expect("emit scope under native");
+        assert!(
+            direct.nodes[emit_id as usize].get("tasks") >= 1,
+            "rspool::background::map should propagate origin to emit tasks"
+        );
+        assert!(direct.find(&["direct jit", "native", "map"]).is_some());
+        if widest_block > 1 {
+            assert!(
+                direct.find(&["direct jit", "compile lanes"]).is_some(),
+                "lazy LaneSet::compile should record compile lanes scope"
+            );
+        }
+    }
+
+    let bg_tally = Tally::default();
+    let bg_ctx = Context::builder()
+        .threshold(Level::DEBUG)
+        .sink(bg_tally.clone())
+        .build();
+    let compiler: Arc<dyn rsdag_tape::Compiler> = Arc::new(rsdag_jit::Jit { options: opts });
+    let bg_stats = {
+        let _on = bg_ctx.enter();
+        let _root = rsprobe::scope!("adaptive jit");
+        let adaptive = Adaptive::new(
+            tape,
+            Policy {
+                kick_after: 1,
+                choices: rsdag_tape::ChoicePolicy {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Policy::default()
+            },
+            Some(compiler),
+        );
+        rspool::install_lent(variants::common::pool(4), || {
+            let (mut work, mut out) = (Vec::new(), Vec::new());
+            for _ in 0..2 {
+                adaptive.eval(&ins, &mut work, &mut out);
+            }
+            rspool::background::drain();
+        });
+        adaptive.stats()
+    };
+    assert!(bg_stats.native, "background native compile landed");
+    assert_eq!(bg_tally.at(Level::WARN), 0);
+    assert_eq!(bg_tally.at(Level::ERROR), 0);
+    let bg = bg_ctx.record();
+    if bg.find(&["adaptive jit"]).is_some() {
+        assert!(
+            bg.threads >= 2,
+            "background compile should run on pool worker: threads={}",
+            bg.threads
+        );
+        let bg_id = bg
+            .find(&["adaptive jit", "background"])
+            .expect("background scope under adaptive jit");
+        assert!(
+            bg.nodes[bg_id as usize].get("worker_calls") >= 1,
+            "background job should record worker calls"
+        );
+        let native_id = bg
+            .find(&["adaptive jit", "background", "native"])
+            .expect("native scope under adaptive jit/background");
+        let native_node = &bg.nodes[native_id as usize];
+        assert!(native_node.get("worker_calls") >= 1);
+        assert!(native_node.get("ops") > 0);
+        assert!(native_node.get("chunks") >= 2);
+        assert!(native_node.get("code bytes") > 0);
+        for child in ["bundles", "emit", "map"] {
+            let id = bg
+                .find(&["adaptive jit", "background", "native", child])
+                .unwrap_or_else(|| panic!("missing {child} scope under background native"));
+            assert!(
+                bg.nodes[id as usize].get("worker_calls") >= 1,
+                "{child} should record worker calls"
+            );
+        }
+        assert!(
+            bg_tally.at(Level::DEBUG) >= 1,
+            "background compile should deliver DEBUG event to caller Tally"
+        );
+    }
+}
