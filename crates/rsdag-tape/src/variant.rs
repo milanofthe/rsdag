@@ -44,7 +44,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::choices::{Action, ChoiceDriver, ChoicePolicy, Outcome};
+use crate::choices::{Action, ChoiceDriver, ChoicePolicy, CompileGuard, Outcome, TraceGuard};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -128,16 +128,19 @@ fn form(
 
 impl Shared {
     fn body(&self, v: u32) -> Arc<InterpretedBody> {
-        self.bodies.read().unwrap()[v as usize].clone()
+        self.bodies.read().unwrap_or_else(|e| e.into_inner())[v as usize].clone()
     }
 
     fn choice(&self, v: usize) -> Arc<Choice> {
-        self.choices.read().unwrap()[v].clone()
+        self.choices.read().unwrap_or_else(|e| e.into_inner())[v].clone()
     }
 
     fn keep(&self, body: InterpretedBody) -> u32 {
-        let mut bodies = self.bodies.write().unwrap();
-        self.choices.write().unwrap().push(new_choice(&body));
+        let mut bodies = self.bodies.write().unwrap_or_else(|e| e.into_inner());
+        self.choices
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(new_choice(&body));
         bodies.push(Arc::new(body));
         bodies.len() as u32 - 1
     }
@@ -157,24 +160,30 @@ impl Shared {
     }
 
     fn variant_of(&self, ps: &ParamSelects, pattern: &[bool], max: usize) -> u32 {
-        let built = |s: &Shared| s.variant_of_pattern.lock().unwrap().get(pattern).copied();
+        let built = |s: &Shared| {
+            s.variant_of_pattern
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pattern)
+                .copied()
+        };
         if let Some(v) = built(self) {
             return v;
         }
-        let _building = self.build_lock.lock().unwrap();
+        let _building = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = built(self) {
             return v;
         }
         let v = self.build(ps, pattern, max);
         self.variant_of_pattern
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(pattern.into(), v);
         v
     }
 
     fn build(&self, ps: &ParamSelects, pattern: &[bool], max: usize) -> u32 {
-        if self.bodies.read().unwrap().len() >= max {
+        if self.bodies.read().unwrap_or_else(|e| e.into_inner()).len() >= max {
             if !self.exhaustion_reported.swap(true, Ordering::Relaxed) {
                 rsprobe::info!("a body keeps {max} variants; later patterns run it whole");
             }
@@ -191,12 +200,17 @@ impl Shared {
         self.keep(InterpretedBody::new(decided, n_out, pure))
     }
 
-    fn learn(&self, v: usize, traces: &[Vec<u8>], policy: &ChoicePolicy) {
-        let choice = self.choice(v);
+    fn learn(
+        &self,
+        v: usize,
+        guard: TraceGuard<Arc<InterpretedBody>>,
+        traces: &[Vec<u8>],
+        policy: &ChoicePolicy,
+    ) {
         let body = self.body(v as u32);
         let t = &body.tape;
         let traces = traces.iter().map(Vec::as_slice);
-        choice.learn(policy, traces, main_ops(t), |trace, pin| {
+        guard.learn(policy, traces, main_ops(t), |trace, pin| {
             let spec = t.specialize_main(trace, pin, Guards::Count);
             let ops = main_ops(spec.tape());
             let (n_out, pure) = (body.n_outputs() + 1, body.pure_args().to_vec());
@@ -254,6 +268,44 @@ struct Pending {
     queued: bool,
 }
 
+struct ClearQueued(Option<Arc<Form>>);
+
+impl ClearQueued {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ClearQueued {
+    fn drop(&mut self) {
+        if let Some(form) = self.0.take() {
+            let mut p = form.pending.lock().unwrap_or_else(|e| e.into_inner());
+            p.queued = false;
+            form.queued.store(false, Ordering::Release);
+            p.seen.clear();
+        }
+    }
+}
+
+struct ClearMaking {
+    form: Option<Arc<Form>>,
+    v: usize,
+}
+
+impl ClearMaking {
+    fn disarm(&mut self) {
+        self.form = None;
+    }
+}
+
+impl Drop for ClearMaking {
+    fn drop(&mut self) {
+        if let Some(form) = self.form.take() {
+            form.making[self.v].store(false, Ordering::Release);
+        }
+    }
+}
+
 impl Form {
     fn ready(&self, pure: &[f64]) -> Option<u32> {
         let Some(found) = self.shared.found.get()? else {
@@ -270,7 +322,7 @@ impl Form {
                 .shared
                 .variant_of_pattern
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(pattern.as_slice())? as usize;
             if v >= self.made.len() {
                 return Some(FULL_BODY);
@@ -303,7 +355,7 @@ impl Form {
     }
 
     fn defer(self: &Arc<Self>, pure: &[f64], submit: &crate::Submit) {
-        let mut p = self.pending.lock().unwrap();
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if p.seen.insert(pure.iter().map(|x| x.to_bits()).collect()) {
             p.rows.push(pure.into());
         }
@@ -312,14 +364,16 @@ impl Form {
         }
         self.queued.store(true, Ordering::Release);
         drop(p);
-        let form = self.clone();
+        let mut guard = ClearQueued(Some(self.clone()));
         submit(Box::new(move || loop {
+            let form = guard.0.as_ref().expect("queued guard still armed").clone();
             let rows = {
-                let mut p = form.pending.lock().unwrap();
+                let mut p = form.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if p.rows.is_empty() {
                     p.queued = false;
                     form.queued.store(false, Ordering::Release);
                     p.seen.clear();
+                    guard.disarm();
                     return;
                 }
                 std::mem::take(&mut p.rows)
@@ -355,16 +409,14 @@ impl Form {
 
     fn compile_job(
         &self,
-        v: usize,
-        ver: u64,
+        guard: CompileGuard<Arc<InterpretedBody>>,
         body: Arc<InterpretedBody>,
     ) -> Option<impl FnOnce() + Send + 'static> {
         let compile = self.compile.clone()?;
-        let choice = self.shared.choice(v);
         let key = self.key;
         Some(move || {
             form(&body, key, &*compile);
-            choice.landed(ver);
+            guard.landed();
         })
     }
 
@@ -451,7 +503,13 @@ impl VariantBody {
             backends: BackendCache::default(),
         };
         let _ = v.interp[FULL_BODY as usize].set(v.full.clone());
-        let built = v.shared.bodies.read().unwrap().len().min(n);
+        let built = v
+            .shared
+            .bodies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            .min(n);
         for k in 0..built {
             v.form.make(k);
         }
@@ -507,8 +565,16 @@ impl VariantBody {
         if self.backend.compile.is_none() || self.form.making[v].swap(true, Ordering::AcqRel) {
             return;
         }
-        let form = self.form.clone();
-        self.run_then_move_epoch(now, move || form.make(v));
+        let mut guard = ClearMaking {
+            form: Some(self.form.clone()),
+            v,
+        };
+        self.run_then_move_epoch(now, move || {
+            if let Some(form) = &guard.form {
+                form.make(v);
+            }
+            guard.disarm();
+        });
     }
 
     fn bundle(&self, v: usize) -> &dyn RuntimeBundle {
@@ -619,18 +685,21 @@ impl VariantBody {
             self.form.compile.is_some(),
             |body| self.form.spec_status(v, body),
         );
-        let traced: Vec<u32> = match action {
+        let (trace_guard, traced): (TraceGuard<Arc<InterpretedBody>>, Vec<u32>) = match action {
             Action::None => return,
-            Action::Compile(ver, body) => {
-                if let Some(job) = self.form.compile_job(v, ver, body) {
+            Action::Compile(guard, body) => {
+                if let Some(job) = self.form.compile_job(guard, body) {
                     self.later_keeping_epoch(job);
                 }
                 return;
             }
-            Action::Trace => match ran {
-                Some((_, failed)) if !failed.is_empty() => spread(failed.len(), |k| failed[k]),
-                _ => spread(at.len(), |k| at.at(k) as u32),
-            },
+            Action::Trace(guard) => {
+                let traced = match ran {
+                    Some((_, failed)) if !failed.is_empty() => spread(failed.len(), |k| failed[k]),
+                    _ => spread(at.len(), |k| at.at(k) as u32),
+                };
+                (guard, traced)
+            }
         };
         let body = self.shared.body(v as u32);
         let (na, st, sl) = (at.n_args, at.stride, body.state_len());
@@ -658,14 +727,16 @@ impl VariantBody {
                     trace
                 })
                 .collect();
-            form.shared.learn(v, &traces, &policy);
-            if let Some((ver, body)) = form
-                .shared
-                .choice(v)
-                .compile_due(&policy, |b| form.spec_status(v, b))
-            {
-                if let Some(job) = form.compile_job(v, ver, body) {
-                    job();
+            form.shared.learn(v, trace_guard, &traces, &policy);
+            if form.compile.is_some() {
+                if let Some((guard, body)) = form
+                    .shared
+                    .choice(v)
+                    .compile_due(&policy, |b| form.spec_status(v, b))
+                {
+                    if let Some(job) = form.compile_job(guard, body) {
+                        job();
+                    }
                 }
             }
         });

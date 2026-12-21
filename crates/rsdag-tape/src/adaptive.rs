@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use rsprobe::Instant;
 
-use crate::choices::{Action, ChoiceDriver, ChoicePolicy, Outcome};
+use crate::choices::{Action, ChoiceDriver, ChoicePolicy, CompileGuard, Outcome, TraceGuard};
 use crate::{Program, SpecializedTape, Tape};
 
 /// Native code for [`Adaptive`], from outside the core: `rsdag-jit`
@@ -300,16 +300,16 @@ impl Adaptive {
         outcome: Outcome,
         blocking: bool,
         can_compile: bool,
-    ) -> bool {
+    ) -> Option<TraceGuard<Arc<SpecEntry>>> {
         match driver.observe(&self.policy.choices, outcome, blocking, can_compile, |e| {
             (e.native.get().is_some(), self.interpreted_serves(&e.tape))
         }) {
-            Action::Trace => true,
-            Action::Compile(ver, entry) => {
-                self.submit_compile(driver, ver, entry);
-                false
+            Action::Trace(guard) => Some(guard),
+            Action::Compile(guard, entry) => {
+                self.submit_compile(guard, entry);
+                None
             }
-            Action::None => false,
+            Action::None => None,
         }
     }
 
@@ -325,8 +325,8 @@ impl Adaptive {
                 evals: 1,
                 may_trace: true,
             };
-            if self.observe_spec(driver, outcome, false, can_compile) {
-                self.retrace(driver, inputs, work, out);
+            if let Some(guard) = self.observe_spec(driver, outcome, false, can_compile) {
+                self.retrace(guard, inputs, work, out);
             } else {
                 self.eval_full_into(inputs, work, out);
             }
@@ -446,11 +446,9 @@ impl Adaptive {
                     evals: 1,
                     may_trace: true,
                 };
-                if !self.observe_spec(driver, outcome, false, false) {
-                    return None;
-                }
+                let guard = self.observe_spec(driver, outcome, false, false)?;
                 rsdag_graph::scratch::with_len(self.out_len(), 0.0, |o| {
-                    self.retrace(driver, inputs, work, o);
+                    self.retrace(guard, inputs, work, o);
                 });
                 driver.current()?
             }
@@ -600,7 +598,7 @@ impl Adaptive {
 
     fn retrace(
         &self,
-        driver: &ChoiceDriver<Arc<SpecEntry>>,
+        guard: TraceGuard<Arc<SpecEntry>>,
         inputs: &[f64],
         work: &mut [f64],
         out: &mut [f64],
@@ -610,7 +608,7 @@ impl Adaptive {
             rsprobe::add!("evals interpreted", 1);
             self.tape.eval_with_into(inputs, work, out, fresh);
             let tape = &self.tape;
-            driver.learn(&self.policy.choices, [&fresh[..]], tape.n_ops(), |t, p| {
+            guard.learn(&self.policy.choices, [&fresh[..]], tape.n_ops(), |t, p| {
                 let sp = tape.specialize(t, p);
                 let ops = sp.n_ops();
                 (
@@ -648,30 +646,24 @@ impl Adaptive {
             evals,
             flips: 1,
         };
-        if self.observe_spec(driver, outcome, true, false) {
-            self.retrace(driver, inputs, work, out);
+        if let Some(guard) = self.observe_spec(driver, outcome, true, false) {
+            self.retrace(guard, inputs, work, out);
         } else {
             self.eval_full_into(inputs, work, out);
         }
     }
 
     // https://github.com/milanofthe/rspool/pull/39
-    fn submit_compile(
-        &self,
-        driver: &Arc<ChoiceDriver<Arc<SpecEntry>>>,
-        ver: u64,
-        entry: Arc<SpecEntry>,
-    ) {
+    fn submit_compile(&self, guard: CompileGuard<Arc<SpecEntry>>, entry: Arc<SpecEntry>) {
         let Some(compiler) = self.compiler.clone().filter(|_| self.policy.jit) else {
             return;
         };
         let c = compiler.clone();
-        let driver = driver.clone();
         compiler.submit(Box::new(move || {
             let materialized_guard_slots: Vec<u32> =
                 entry.tape.prolog_guards().iter().map(|&(s, _)| s).collect();
             let compiled = c.compile(entry.tape.tape(), &materialized_guard_slots);
-            if let (true, Some(compiled)) = (driver.landed(ver), compiled) {
+            if let (true, Some(compiled)) = (guard.landed(), compiled) {
                 rsprobe::debug!("specialized tape compiled, native backend active");
                 let _ = entry.native.set(Arc::from(compiled));
             }
@@ -711,6 +703,7 @@ impl Adaptive {
         if !self.policy.wait || self.jit.compiled.get().is_some() || remaining >= pass {
             return;
         }
+        let _s = rsprobe::scope!(DEBUG, "await native");
         let _ = self.jit.compiled.wait(pass);
     }
 
@@ -727,7 +720,8 @@ impl Adaptive {
             return;
         }
         let _ = self.jit.kicked_at.set(Instant::now());
-        let (tape, jit) = (self.tape.clone(), self.jit.clone());
+        let tape = self.tape.clone();
+        let guard = SettleJit(Some(self.jit.clone()));
         let c = compiler.clone();
         compiler.submit(Box::new(move || {
             let compiled = c.compile(&tape, &[]);
@@ -735,7 +729,7 @@ impl Adaptive {
                 Some(_) => rsprobe::debug!("hot tape compiled, native backend active"),
                 None => rsprobe::warn!("tape compile failed, staying interpreted"),
             }
-            let _ = jit.compiled.set(compiled.map(Arc::from));
+            guard.settle(compiled.map(Arc::from));
         }));
     }
 }
@@ -845,19 +839,7 @@ impl Session {
 }
 
 fn expected(tape: &Tape) -> (Duration, Duration) {
-    let body = |b: u32| {
-        tape.bundles()[b as usize]
-            .body()
-            .map(crate::tape::TapeBody::body)
-    };
-    let pass: usize = (tape.ops()[tape.prolog_len()..].iter())
-        .map(|op| match *op {
-            crate::tape::Op::Call {
-                bundle, n_groups, ..
-            } => body(bundle).map_or(1, |b| b.n_ops() - b.prolog_len()) * n_groups as usize,
-            _ => 1,
-        })
-        .sum();
+    let pass = tape.effective_main_ops();
     let bodies: usize = tape
         .bundles()
         .iter()
@@ -869,6 +851,24 @@ fn expected(tape: &Tape) -> (Duration, Duration) {
         ns(pass, f64::from(crate::constants::INTERPRETED_NS_PER_OP)),
         ns(tape.n_ops() + bodies, crate::constants::COMPILE_NS_PER_OP),
     )
+}
+
+struct SettleJit(Option<Arc<Jit>>);
+
+impl SettleJit {
+    fn settle(mut self, value: Option<Native>) {
+        if let Some(jit) = self.0.take() {
+            let _ = jit.compiled.set(value);
+        }
+    }
+}
+
+impl Drop for SettleJit {
+    fn drop(&mut self) {
+        if let Some(jit) = self.0.take() {
+            let _ = jit.compiled.set(None);
+        }
+    }
 }
 
 struct Pending<T> {
@@ -903,5 +903,103 @@ impl<T> Pending<T> {
             .set
             .wait_timeout_while(held, timeout, |_| self.value.get().is_none());
         self.value.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn sample_tape() -> Tape {
+        let mut g: rsdag_graph::Graph<rsdag_graph::F64> = rsdag_graph::Graph::new();
+        let x = g.sym("x");
+        let rsdag_graph::Node::Symbol(xs) = *g.node(x) else {
+            unreachable!()
+        };
+        let x2 = g.mul(x, x);
+        let y = g.add(x2, x);
+        Tape::compile(&g, &[y], &[xs], &crate::Cache::new())
+    }
+
+    struct PanickingCompiler {
+        calls: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl Compiler for PanickingCompiler {
+        fn compile(&self, _tape: &Tape, _live: &[u32]) -> Option<Box<dyn Program>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            panic!("simulated compiler panic");
+        }
+
+        fn submit(&self, job: Box<dyn FnOnce() + Send>) {
+            rspool::background::submit(job);
+        }
+    }
+
+    #[test]
+    fn panicking_compiler_does_not_stall_await_native() {
+        let tape = sample_tape();
+        let compiler = Arc::new(PanickingCompiler {
+            calls: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        });
+        let policy = Policy {
+            jit: true,
+            kick_after: 1,
+            wait: true,
+            ..Policy::default()
+        };
+        let a = Adaptive::new(tape, policy, Some(compiler.clone()));
+        let (mut w, mut o) = (Vec::new(), Vec::new());
+        a.eval(&[3.0], &mut w, &mut o);
+        assert_eq!(o, vec![12.0]);
+        rspool::background::drain();
+
+        assert_eq!(compiler.calls.load(Ordering::Relaxed), 1);
+        assert!(a.jit.compiled.get().is_some());
+        assert!(a.native().is_none());
+
+        // Set a large measured pass so an unsettled Pending would stall await_native.
+        let stall_budget = Duration::from_secs(60);
+        a.jit
+            .slowest_interpreted_pass_ns
+            .store(stall_budget.as_nanos() as u64, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        a.eval(&[4.0], &mut w, &mut o);
+        assert_eq!(o, vec![20.0]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn panicking_compiler_wakes_waiter_in_await_native() {
+        let tape = sample_tape();
+        let compiler = Arc::new(PanickingCompiler {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(20),
+        });
+        let policy = Policy {
+            jit: true,
+            kick_after: 1,
+            wait: true,
+            ..Policy::default()
+        };
+        let a = Adaptive::new(tape, policy, Some(compiler.clone()));
+        let stall_budget = Duration::from_secs(60);
+        a.jit
+            .slowest_interpreted_pass_ns
+            .store(stall_budget.as_nanos() as u64, Ordering::Relaxed);
+        let (mut w, mut o) = (Vec::new(), Vec::new());
+        let start = std::time::Instant::now();
+        a.eval(&[3.0], &mut w, &mut o);
+        assert_eq!(o, vec![12.0]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(a.jit.compiled.get().is_some());
+        assert!(a.native().is_none());
+        assert_eq!(compiler.calls.load(Ordering::Relaxed), 1);
     }
 }

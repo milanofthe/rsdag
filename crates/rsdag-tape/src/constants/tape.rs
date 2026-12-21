@@ -146,3 +146,7 @@ pub(crate) const INS_MAX_BYTES: usize = 20;
 /// Operand count of the inlined three-operand sum and product opcodes (`Sum3`
 /// and `Prod3`) in the flat interpreter stream.
 pub(crate) const TRIPLE_ARITY: u32 = 3;
+
+/// Scalar operations (multiply and add) counted per multiply-accumulate in
+/// `Gemv`, `Gemm` and `Dot`.
+pub(crate) const OPS_PER_MAC: usize = 2;

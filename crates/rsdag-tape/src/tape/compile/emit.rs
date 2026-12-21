@@ -4,8 +4,8 @@
 use super::{Inst, Kind, Program, Ref, NO_FUNC};
 use crate::constants::{PIECE_OPS, PLACE_MIN_RUN, REGION_MIN_OPS};
 use crate::tape::{
-    compute_call_contiguous, csr, input_index, plan_stages, Accum, Fold, Interp, Op, Region, Src,
-    Tape, ALL_ARGS, INPUT, NO_STATE,
+    compute_call_contiguous, csr, effective_ops_slice, input_index, plan_stages, Accum, Fold,
+    Interp, Op, Region, Src, Tape, ALL_ARGS, INPUT, NO_STATE,
 };
 
 fn split_state(o: &[u32], stateful: bool) -> (&[u32], u32) {
@@ -753,6 +753,9 @@ impl Program {
         let lent = self.bundles.iter().map(|b| b.work_len()).max().unwrap_or(0);
         let stages = plan_stages(&ops, &dst, &pool.pool, &self.bundles, prolog_ops);
         let call_contiguous = compute_call_contiguous(&ops, &pool.pool);
+        let effective_prolog_ops =
+            effective_ops_slice(&ops[..prolog_ops], &pool.pool, &self.bundles);
+        let effective_main_ops = effective_ops_slice(&ops[prolog_ops..], &pool.pool, &self.bundles);
         Tape {
             interp: Interp::new(
                 &ops,
@@ -765,6 +768,8 @@ impl Program {
             stages,
             regions,
             call_contiguous,
+            effective_prolog_ops,
+            effective_main_ops,
             lent,
             ops,
             n_selects,

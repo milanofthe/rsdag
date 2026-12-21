@@ -664,21 +664,61 @@ impl Region {
     }
 }
 
-use crate::constants::OPAQUE_OPS;
+use crate::constants::{OPAQUE_OPS, OPS_PER_MAC};
 
 /// Ops one instance of `call` runs in its bundle's body: the prolog for a
 /// prolog, the main phase for a call over a state, all of it for a call
-/// without one. A bundle without a body counts 1000 ops.
+/// without one. An ordered bundle without a body counts 1 op, and any other
+/// bundle without a body counts 1000 ops.
 pub fn call_ops(bundle: &Bundle, call: &Op) -> u64 {
     let Some(t) = bundle.body().map(TapeBody::body) else {
-        return OPAQUE_OPS;
+        return if bundle.ordered() { 1 } else { OPAQUE_OPS };
     };
-    let (all, prolog) = (t.n_ops() as u64, t.prolog_len() as u64);
-    match *call {
-        Op::CallProlog { .. } => prolog.max(1),
-        Op::Call { state, .. } if state != NO_STATE => (all - prolog).max(1),
-        _ => all.max(1),
+    let ops = match *call {
+        Op::CallProlog { .. } => t.effective_prolog_ops(),
+        Op::Call { state, .. } if state != NO_STATE => t.effective_main_ops(),
+        _ => t.effective_ops(),
+    };
+    (ops as u64).max(1)
+}
+
+pub(in crate::tape) fn effective_ops_slice(
+    ops: &[Op],
+    arg_pool: &[u32],
+    bundles: &[Bundle],
+) -> usize {
+    let mut total = 0usize;
+    for op in ops {
+        let cost = match *op {
+            Op::Call {
+                bundle, n_groups, ..
+            }
+            | Op::CallProlog {
+                bundle, n_groups, ..
+            } => {
+                let per =
+                    usize::try_from(call_ops(&bundles[bundle as usize], op)).unwrap_or(usize::MAX);
+                (n_groups as usize).saturating_mul(per)
+            }
+            Op::Gemv { m, n, .. } => OPS_PER_MAC
+                .saturating_mul(m as usize)
+                .saturating_mul(n as usize),
+            Op::Gemm { m, k, n, .. } => OPS_PER_MAC
+                .saturating_mul(m as usize)
+                .saturating_mul(k as usize)
+                .saturating_mul(n as usize),
+            Op::Dot(_, len) => OPS_PER_MAC.saturating_mul(len as usize),
+            Op::Reduce(_, _, len) => len as usize,
+            Op::Sums { counts, n, .. } => {
+                let n = n as usize;
+                let terms = arg_pool[counts as usize + n] as usize;
+                terms.max(n)
+            }
+            _ => 1,
+        };
+        total = total.saturating_add(cost);
     }
+    total
 }
 
 /// The operands of a call of `n_groups` instances of `n_in` operands, as
@@ -918,6 +958,8 @@ pub struct Tape {
     stages: Vec<Stage>,
     regions: Vec<Region>,
     call_contiguous: Vec<(u32, calls::Contiguous)>,
+    effective_prolog_ops: usize,
+    effective_main_ops: usize,
 }
 
 /// A compiled program as a solver drives it, whichever backend runs it:
@@ -1113,7 +1155,7 @@ impl Program for Tape {
         self.eval_main_with(inputs, work, out, &mut NoTrace)
     }
     fn cost(&self) -> rspool::Work<'_> {
-        rspool::Work::of(self.n_ops() as f64, &INTERPRETED_OP_RATE)
+        rspool::Work::of(self.effective_ops() as f64, &INTERPRETED_OP_RATE)
     }
     fn widest_block(&self) -> usize {
         // https://github.com/milanofthe/rsdag/issues/241
@@ -2364,6 +2406,37 @@ impl Tape {
     /// [`SpecializedTape::n_ops`] for the shrink factor).
     pub fn n_ops(&self) -> usize {
         self.ops.len()
+    }
+
+    /// Effective scalar op count of the entire tape, expanding calls into
+    /// their bodies and dense kernels into their scalar work.
+    pub fn effective_ops(&self) -> usize {
+        self.effective_prolog_ops
+            .saturating_add(self.effective_main_ops)
+    }
+
+    /// Effective scalar op count of the parameter-pure prolog.
+    pub fn effective_prolog_ops(&self) -> usize {
+        self.effective_prolog_ops
+    }
+
+    /// Effective scalar op count of the main phase.
+    pub fn effective_main_ops(&self) -> usize {
+        self.effective_main_ops
+    }
+
+    /// Effective scalar op count of `ops[range]`.
+    pub fn effective_ops_in(&self, range: std::ops::Range<usize>) -> usize {
+        if range == (0..self.ops.len()) {
+            return self.effective_ops();
+        }
+        if range == (0..self.prolog_ops) {
+            return self.effective_prolog_ops;
+        }
+        if range == (self.prolog_ops..self.ops.len()) {
+            return self.effective_main_ops;
+        }
+        effective_ops_slice(&self.ops[range], &self.arg_pool, &self.bundles)
     }
 
     /// Whether a single evaluation can use a lent pool for calls, kernels,
