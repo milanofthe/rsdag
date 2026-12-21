@@ -260,7 +260,7 @@ impl Shared {
     #[allow(clippy::mut_from_ref)]
     // SAFETY: the caller ensures that no other piece of work reads or writes
     // `at..at + n` while the slice lives.
-    pub(super) unsafe fn slice_mut<'a>(self, at: usize, n: usize) -> &'a mut [f64] {
+    unsafe fn slice_mut<'a>(self, at: usize, n: usize) -> &'a mut [f64] {
         assert!(at + n <= self.1);
         unsafe { std::slice::from_raw_parts_mut(self.0.add(at), n) }
     }

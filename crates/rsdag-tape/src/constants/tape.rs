@@ -63,11 +63,6 @@ pub(crate) const INLINE_MAX_OPS: usize = 8;
 /// 65536 values take 1.00.
 pub const CALL_BLOCK_VALUES: usize = 65536;
 
-/// The outputs that one block of
-/// [`write_outputs`](crate::tape::write_outputs) copies. A program with more
-/// outputs than this copies them in blocks on the installed pool.
-pub(crate) const OUTPUT_BLOCK: usize = 8192;
-
 /// The instances that a batched call of an interpreted body runs side by
 /// side in the lanes of one pass over its ops (`Tape::main_batch`). The
 /// call runs blocks of sixteen while more than eight instances are left.

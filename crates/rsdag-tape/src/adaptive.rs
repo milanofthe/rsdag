@@ -702,7 +702,11 @@ impl Adaptive {
         };
         let pass = self.pass();
         let remaining = self.jit.compile_expected.saturating_sub(kicked.elapsed());
-        if !self.policy.wait || self.jit.compiled.get().is_some() || remaining >= pass {
+        if !self.policy.wait
+            || self.jit.compiled.get().is_some()
+            || remaining >= pass
+            || (rspool::is_lent() && rspool::threads() <= 1)
+        {
             return;
         }
         let _s = rsprobe::scope!(DEBUG, "await native");
@@ -998,5 +1002,59 @@ mod tests {
         assert!(a.jit.compiled.get().is_some());
         assert!(a.native().is_none());
         assert_eq!(compiler.calls.load(Ordering::Relaxed), 1);
+    }
+
+    struct CountingCompiler {
+        calls: AtomicUsize,
+    }
+
+    impl Compiler for CountingCompiler {
+        fn compile(&self, tape: &Tape, _live: &[u32]) -> Option<Box<dyn Program>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Some(Box::new(tape.specialize(&[], &[]).into_tape()))
+        }
+    }
+
+    #[test]
+    fn full_width_outer_section_does_not_stall_await_native() {
+        let tape = sample_tape();
+        let compiler = Arc::new(CountingCompiler {
+            calls: AtomicUsize::new(0),
+        });
+        let policy = Policy {
+            jit: true,
+            kick_after: 1,
+            wait: true,
+            ..Policy::default()
+        };
+        let a = Adaptive::new(tape, policy, Some(compiler.clone()));
+        let stall_budget = Duration::from_secs(60);
+        a.jit
+            .slowest_interpreted_pass_ns
+            .store(stall_budget.as_nanos() as u64, Ordering::Relaxed);
+
+        let pool: Arc<dyn rspool::Pool> =
+            Arc::new(rspool::Workers::new(2).expect("the workers start"));
+        let barrier = std::sync::Barrier::new(2);
+        let start = std::time::Instant::now();
+        rspool::install(pool.clone(), || {
+            rspool::run_width(2, 2, &|i| {
+                barrier.wait();
+                assert!(rspool::is_lent() && rspool::threads() <= 1);
+                let x = 3.0 + i as f64;
+                let (mut w, mut o) = (Vec::new(), Vec::new());
+                a.eval(&[x], &mut w, &mut o);
+                assert_eq!(o, vec![x * x + x]);
+                barrier.wait();
+            });
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        rspool::background::drain();
+        assert_eq!(compiler.calls.load(Ordering::Relaxed), 1);
+        assert!(a.native().is_some());
+        let (mut w, mut o) = (Vec::new(), Vec::new());
+        a.eval(&[5.0], &mut w, &mut o);
+        assert_eq!(o, vec![30.0]);
     }
 }
