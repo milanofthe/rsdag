@@ -61,6 +61,7 @@ impl Plan {
         n_inputs: usize,
         between: &Mutex<HashMap<usize, Arc<Between>>>,
     ) -> Plan {
+        let _s = rsprobe::scope!(DEBUG, "plan");
         let m = t.insts.len();
         let mut consts = vec![f64::NAN];
         let unread = PlanRef::Const(0);

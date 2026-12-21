@@ -2597,10 +2597,16 @@ impl rsdag_tape::Program for NativeTape {
         let mut g0 = 0;
         if n >= 2 && self.many_widest > 1 {
             let lanes = self.many_lanes.get_or_init(|| match &self.many_source {
-                Some((src, opts)) => match src.lock().unwrap().take() {
-                    Some(tape) => LaneSet::compile(&tape, opts, self.n_out, true),
-                    None => LaneSet::empty(),
-                },
+                Some((src, opts)) => {
+                    let tape = src.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match tape {
+                        Some(tape) => {
+                            let _s = rsprobe::scope!(DEBUG, "compile lanes");
+                            LaneSet::compile(&tape, opts, self.n_out, true)
+                        }
+                        None => LaneSet::empty(),
+                    }
+                }
                 None => LaneSet::empty(),
             });
             let at = Instances::first(n, stride, 0);
