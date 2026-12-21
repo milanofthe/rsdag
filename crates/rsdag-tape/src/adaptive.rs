@@ -46,7 +46,9 @@ pub trait Compiler: Send + Sync {
     /// `None` when it cannot be compiled.
     fn compile(&self, tape: &Tape, live: &[u32]) -> Option<Box<dyn Program>>;
     /// Run `job` in the background.
-    fn submit(&self, job: Box<dyn FnOnce() + Send>);
+    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
+        rspool::background::submit(job);
+    }
 }
 
 type Native = Arc<dyn Program>;
@@ -935,10 +937,6 @@ mod tests {
             }
             panic!("simulated compiler panic");
         }
-
-        fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-            rspool::background::submit(job);
-        }
     }
 
     #[test]
@@ -964,7 +962,6 @@ mod tests {
         assert!(a.jit.compiled.get().is_some());
         assert!(a.native().is_none());
 
-        // Set a large measured pass so an unsettled Pending would stall await_native.
         let stall_budget = Duration::from_secs(60);
         a.jit
             .slowest_interpreted_pass_ns

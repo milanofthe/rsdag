@@ -109,9 +109,6 @@ impl rsdag_tape::Compiler for InterpreterOnACopyOfTheTape {
             tape.specialize(&vec![0; n], &vec![false; n]).into_tape(),
         ))
     }
-    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        rspool::background::submit(job);
-    }
 }
 
 fn select_regions() -> (
@@ -451,5 +448,5 @@ fn tape_cost_accounts_for_call_body_ops() {
     assert_eq!(tape.effective_ops(), n_groups * body_ops);
     let expected_ns =
         tape.effective_ops() as f64 * f64::from(rsdag_tape::constants::INTERPRETED_NS_PER_OP);
-    assert!((tape.cost().time() - expected_ns).abs() < 1e-6);
+    assert_eq!(tape.cost().time(), expected_ns);
 }
